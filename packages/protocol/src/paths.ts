@@ -13,9 +13,12 @@ const MAX_PATH_BYTES = 1024
 const MAX_SEGMENT_BYTES = 255
 const MAX_NAME_CANDIDATES = 10_000
 
-/** UTF-8 length through the web platform: this package runs wherever core does, Obsidian included. */
+/** ASCII paths need no allocation; other paths use the web platform encoder. */
 const encoder = new TextEncoder()
-const utf8Length = (s: string): number => encoder.encode(s).length
+const utf8Length = (s: string): number => {
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0x7f) return encoder.encode(s).length
+  return s.length
+}
 
 /** Cut only at code-point boundaries, leaving room for a generated suffix. */
 export function fitGeneratedName(
@@ -92,7 +95,9 @@ export function validatePath(path: string): void {
 
 /** The case-insensitive key a path is stored under: the path_ci column. */
 export function caseKey(path: string): string {
-  return path.normalize('NFC').toLowerCase()
+  for (let i = 0; i < path.length; i++)
+    if (path.charCodeAt(i) > 0x7f) return path.normalize('NFC').toLowerCase()
+  return path.toLowerCase()
 }
 
 /** Splits a path into folder, file name, stem and extension. A leading dot is not an extension. */
