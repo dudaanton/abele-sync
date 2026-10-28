@@ -31,6 +31,8 @@ export interface FileInfo {
   path: string
   size: number
   mtime: number
+  /** Host indexed change time, when available. */
+  ctime?: number
 }
 
 /**
@@ -38,6 +40,10 @@ export interface FileInfo {
  * the daemon over Node's `fs`; the engine and its tests use `MemoryFileSystem`.
  */
 export interface FileSystem extends Partial<StreamingFileSystem> {
+  /** Listing supplies current size, mtime and ctime for every file, including changes
+   * made while the host was stopped. Matching saved verified identities may skip the
+   * rolling content sweep; host events still invalidate ordinary scan observations. */
+  readonly trustedIndexIdentities?: true
   [pathAdmission]?(path: string): PathAdmission
   /** conditionalFile enforces operation.authorize at its mutation boundary. */
   readonly conditionalOwnership?: true

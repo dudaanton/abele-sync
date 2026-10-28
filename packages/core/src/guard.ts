@@ -106,6 +106,7 @@ export function stoppableFileEffects(
     [pathAdmission]: 'read',
     conditionalOwnership: 'read',
     conditionalCapture: 'read',
+    trustedIndexIdentities: 'read',
     pathKey: 'read',
     conditionalFile: 'effect',
     installedFile: 'read',

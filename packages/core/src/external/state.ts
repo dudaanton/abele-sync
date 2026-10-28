@@ -69,6 +69,7 @@ const ledgerSchema = z
             sha: z.string().regex(/^[a-f0-9]{64}$/),
             size: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
             mtime: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+            ctime: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
           })
           .strict()
       )

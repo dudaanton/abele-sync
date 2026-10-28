@@ -891,8 +891,14 @@ class Pusher {
       const entry = await this.state.get(path)
       if (entry === null || entry.sha !== sha) continue
       const read = scan.infos.get(wirePath)
-      if (read === undefined || (read.size === entry.size && read.mtime === entry.mtime)) continue
-      await this.state.put({ ...entry, size: read.size, mtime: read.mtime })
+      if (read === undefined) continue
+      if (
+        read.size === entry.size &&
+        read.mtime === entry.mtime &&
+        (read.ctime === entry.ctime || !scan.verified?.has(wirePath))
+      )
+        continue
+      await this.state.put({ ...entry, size: read.size, mtime: read.mtime, ctime: read.ctime })
     }
   }
 

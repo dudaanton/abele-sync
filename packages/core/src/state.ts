@@ -13,6 +13,8 @@ export interface StateEntry {
   sha: string
   size: number
   mtime: number
+  /** Last verified indexed change time. Older ledger entries omit it. */
+  ctime?: number
 }
 
 /** A commit in flight. Written before the request, cleared once its results are recorded. */

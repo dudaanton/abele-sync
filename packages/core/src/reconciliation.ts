@@ -379,10 +379,12 @@ export async function reconciliationScan(
   for await (const entry of basis.all()) {
     await work.step()
     checkCancellation(signal)
-    if (isEngineOwn(entry.wirePath) || filter.excluded(entry.wirePath, entry.size)) continue
+    if (isEngineOwn(entry.wirePath)) continue
+    const entryExcluded = filter.excluded(entry.wirePath, entry.size)
+    if (entryExcluded) continue
     entries.set(entry.wirePath, entry)
     const info = disk.get(entry.path)
-    if (info && filter.excluded(entry.wirePath, info.size)) continue
+    if (info && info.size !== entry.size && filter.excluded(entry.wirePath, info.size)) continue
     if (!info) {
       absent.push(entry.wirePath)
       if (!staged.has(entry.wirePath)) missing.push(entry.wirePath)
@@ -540,7 +542,24 @@ export async function reconciliationScan(
       skipped: [],
       collisions: [],
     }
-    const selected = await revalidationPaths(files, state, { revalidate: 16, ...scheduling })
+    const sweepCandidates = fs.trustedIndexIdentities
+      ? new Map(
+          [...files].filter(([path, info]) => {
+            const entry = entries.get(path)!
+            return (
+              info.ctime === undefined ||
+              entry.ctime === undefined ||
+              info.ctime !== entry.ctime ||
+              info.size !== entry.size ||
+              info.mtime !== entry.mtime
+            )
+          })
+        )
+      : files
+    const selected = await revalidationPaths(sweepCandidates, state, {
+      revalidate: 16,
+      ...scheduling,
+    })
     const epoch = await scanHintEpoch(state)
     for (const [path, info] of files) {
       await work.step()
@@ -566,7 +585,7 @@ export async function reconciliationScan(
           const after = await fs.stat(info.path)
           // Drain the verified hint for an already-issued read. Cancellation
           // stops the next path; it must not force this same content read on restart.
-          if (after?.size === info.size && after.mtime === info.mtime)
+          if (after?.size === info.size && after.mtime === info.mtime && after.ctime === info.ctime)
             await writeScanHint(state, info, epoch, fingerprint.sha)
         }
         found.hashes.set(path, fingerprint.sha)

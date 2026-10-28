@@ -16,10 +16,17 @@ export async function readScanHint(
   const raw = await state.getMeta?.(scanHintKey(info.path))
   if (!raw) return null
   try {
-    const hint = JSON.parse(raw) as { epoch: string; size: number; mtime: number; sha: string }
+    const hint = JSON.parse(raw) as {
+      epoch: string
+      size: number
+      mtime: number
+      ctime?: number
+      sha: string
+    }
     return hint.epoch === epoch &&
       hint.size === info.size &&
       hint.mtime === info.mtime &&
+      hint.ctime === info.ctime &&
       /^[a-f0-9]{64}$/.test(hint.sha)
       ? hint.sha
       : null
@@ -30,6 +37,6 @@ export async function readScanHint(
 export async function writeScanHint(state: StateStore, info: FileInfo, epoch: string, sha: string) {
   await state.setMeta?.(
     scanHintKey(info.path),
-    JSON.stringify({ epoch, size: info.size, mtime: info.mtime, sha })
+    JSON.stringify({ epoch, size: info.size, mtime: info.mtime, ctime: info.ctime, sha })
   )
 }

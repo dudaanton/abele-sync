@@ -1,5 +1,5 @@
 import { ScanWork, type ScanScheduling } from './scanWork.js'
-import { AbeleError, caseKey, splitPath, validatePath, type CommitOp } from '@abele/sync-protocol'
+import { AbeleError, caseKey, splitPath, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
 import { fingerprintFile } from './fs.js'
 import { MAX_TEXT_BYTES } from './streaming.js'
@@ -70,6 +70,8 @@ export interface ScanResult {
    * time the push gets there, which may already be the next edit.
    */
   infos: Map<string, FileInfo>
+  /** Paths whose content was verified by this read phase or an identity-matched hint. */
+  verified?: Set<string>
   /** Every wire path an op names; a move names both the old path and the new one. */
   dirty: Set<string>
   skipped: SkippedPath[]
@@ -206,7 +208,6 @@ async function walkTree(
       wirePath = localToWire(info.path)
       // Engine-owned paths are not candidates for the wire, even if the wire forbids them.
       if (isEngineOwn(wirePath)) continue
-      validatePath(wirePath)
     } catch (error) {
       skip(info.path, reasonOf(error))
       continue
@@ -231,7 +232,16 @@ async function walkTree(
         continue
       }
     }
-    const eligible = twins.filter((t) => !filter.excluded(wirePath, t.size))
+    const excluded = new Map<FileInfo, boolean>()
+    const isExcluded = (info: FileInfo): boolean => {
+      let decision = excluded.get(info)
+      if (decision === undefined) {
+        decision = filter.excluded(wirePath, info.size)
+        excluded.set(info, decision)
+      }
+      return decision
+    }
+    const eligible = twins.filter((t) => !isExcluded(t))
     const entry = entries.get(wirePath)
     const tracked = entry && twins.find((t) => t.path === entry.path)
     const kept = tracked || chooseTwin(eligible.length ? eligible : twins, entry)
@@ -244,10 +254,10 @@ async function walkTree(
     // Two spellings of one wire path: one is the file, the rest have nowhere on the wire to go.
     for (const twin of twins)
       if (twin !== kept) {
-        if (!filter.excluded(wirePath, twin.size)) skip(twin.path, 'duplicate wire path')
+        if (!isExcluded(twin)) skip(twin.path, 'duplicate wire path')
         collisions.push({ path: twin.path, wirePath, with: kept.path })
       }
-    if (!filter.excluded(wirePath, kept.size)) files.set(wirePath, kept)
+    if (!isExcluded(kept)) files.set(wirePath, kept)
   }
   return files
 }
@@ -439,6 +449,7 @@ export async function scan(
   const hashes = new Map<string, string>()
   const diskPaths = new Map<string, string>()
   const infos = new Map<string, FileInfo>()
+  const verified = new Set<string>()
   const modifies: Array<{ path: string; op: CommitOp }> = []
   const fresh: string[] = []
   let unreadCandidate = false
@@ -458,7 +469,8 @@ export async function scan(
       !opts.verifyPaths?.has(wirePath) &&
       observed?.path === info.path &&
       observed.size === info.size &&
-      observed.mtime === info.mtime
+      observed.mtime === info.mtime &&
+      observed.ctime === info.ctime
         ? opts.known?.hashes.get(wirePath)
         : undefined
     const twin = entry ? undefined : synced.get(caseKey(wirePath))
@@ -473,7 +485,11 @@ export async function scan(
       !revalidate.has(wirePath) &&
       !opts.verifyPaths?.has(wirePath) &&
       entry.size === info.size &&
-      entry.mtime === info.mtime
+      entry.mtime === info.mtime &&
+      (!fs.trustedIndexIdentities ||
+        entry.ctime === undefined ||
+        info.ctime === undefined ||
+        entry.ctime === info.ctime)
     ) {
       hashes.set(wirePath, entry.sha)
       diskPaths.set(wirePath, info.path)
@@ -501,7 +517,7 @@ export async function scan(
           const after = await fs.stat(info.path)
           // Drain the verified hint for an already-issued read. Cancellation
           // stops the next path; it must not force this same content read on restart.
-          if (after?.size === info.size && after.mtime === info.mtime)
+          if (after?.size === info.size && after.mtime === info.mtime && after.ctime === info.ctime)
             await writeScanHint(state, info, hintEpoch, sha)
         }
       }
@@ -516,6 +532,7 @@ export async function scan(
       continue
     }
     await opts.retries?.succeeded(wirePath, 'scan')
+    verified.add(wirePath)
     hashes.set(wirePath, sha)
     diskPaths.set(wirePath, info.path)
     infos.set(wirePath, info)
@@ -664,5 +681,5 @@ export async function scan(
   }
 
   collisions.sort((a, b) => byPath(a.wirePath, b.wirePath))
-  return { ops, hashes, diskPaths, infos, dirty, skipped, collisions }
+  return { ops, hashes, diskPaths, infos, verified, dirty, skipped, collisions }
 }
