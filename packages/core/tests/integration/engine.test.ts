@@ -6,8 +6,12 @@ import {
   DEFAULT_SELECTIVE,
   encodeText,
   EngineError,
+  ExpectedWrites,
   MemoryFileSystem,
   MemoryStateStore,
+  pull,
+  push,
+  scan,
   sha256,
   SyncEngine,
   type ClientOptions,
@@ -247,9 +251,45 @@ describe('the engine over the device facet', () => {
     await d.engine.sync()
     expect((await d.state.get('note.md'))?.ctime).toBe((await fs.stat('note.md'))?.ctime)
     const read = vi.spyOn(fs, 'read')
-    const found = await reconciliationScan(fs, d.state, { excluded: () => false }, 0)
+    const found = await reconciliationScan(
+      fs,
+      d.state,
+      { excluded: () => false },
+      await d.state.getCursor()
+    )
     expect(found.found.ops).toEqual([])
     expect(read).not.toHaveBeenCalled()
+  })
+
+  it('keeps an unverified cached hash eligible for reconciliation after push', async () => {
+    const vault = await ownVault('cached-ctime')
+    const fs = new TrustedIndexFileSystem()
+    const d = device(vault, {}, fs)
+    await d.write('note.md', 'same')
+    await d.state.put({
+      path: 'note.md',
+      wirePath: 'note.md',
+      fileId: 'legacy-file',
+      versionId: 'legacy-version',
+      sha: await shaOfText('same'),
+      size: 4,
+      mtime: 1000,
+    })
+    await d.write('note.md', 'edit')
+    const filter = { excluded: () => false }
+    const first = await scan(fs, d.state, filter)
+    const second = await scan(fs, d.state, filter, { known: first })
+    await push(d.client, fs, d.state, second, { expected: new ExpectedWrites() })
+    expect((await d.state.get('note.md'))?.ctime).toBeUndefined()
+    const read = vi.spyOn(fs, 'read')
+    const found = await reconciliationScan(fs, d.state, filter, await d.state.getCursor())
+    expect(found.found.ops).toContainEqual(
+      expect.objectContaining({
+        op: 'modify',
+        sha: await shaOfText('edit'),
+      })
+    )
+    expect(read).toHaveBeenCalledOnce()
   })
 
   it('records verified ctime after download so an unchanged restart reads no content', async () => {
@@ -259,10 +299,19 @@ describe('the engine over the device facet', () => {
     await seed(vault.client, [
       { op: 'create', path: 'note.md', ...(await blob(vault.client, 'downloaded')), mtime: 1000 },
     ])
-    await d.engine.sync()
+    await pull(d.client, fs, d.state, {
+      filter: { excluded: () => false },
+      dirty: new Set(),
+      expected: new ExpectedWrites(),
+    })
     expect((await d.state.get('note.md'))?.ctime).toBe((await fs.stat('note.md'))?.ctime)
     const read = vi.spyOn(fs, 'read')
-    const found = await reconciliationScan(fs, d.state, { excluded: () => false }, 0)
+    const found = await reconciliationScan(
+      fs,
+      d.state,
+      { excluded: () => false },
+      await d.state.getCursor()
+    )
     expect(found.found.ops).toEqual([])
     expect(read).not.toHaveBeenCalled()
   })
