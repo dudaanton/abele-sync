@@ -7,7 +7,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
-import { bytesFor, settledStat } from './apply.js'
+import { bytesFor, settledStat, verifiedCtime } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
@@ -1080,6 +1080,7 @@ export class PullPlacer {
     await this.settlement()
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
     const have = await settledStat(this.fs, target, sha, wrote, this.hash)
+    const ctime = await verifiedCtime(this.fs, target, sha, have, this.hash)
     const stageId = await this.pending.stageId(change)
     const receiptId = await this.pending.receiptId(change)
     let recorded = false
@@ -1125,6 +1126,7 @@ export class PullPlacer {
           sha,
           size: have.size,
           mtime: have.mtime,
+          ctime,
         })
         if (this.sequenceKnown) await recordPull(tx, change)
         else await tx.setMeta?.(pullHistoryKey(change.file_id), null)

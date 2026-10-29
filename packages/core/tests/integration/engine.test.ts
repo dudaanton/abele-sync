@@ -1,6 +1,7 @@
 import { decorateStateTransactions } from '../helpers/stateTransactions.js'
 import { AbeleError, type CommitOp } from '@abele/sync-protocol'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { reconciliationScan } from '../../src/reconciliation.js'
 import {
   DEFAULT_SELECTIVE,
   encodeText,
@@ -44,6 +45,18 @@ class ClosedDoor {
  */
 
 const decoder = new TextDecoder()
+
+class TrustedIndexFileSystem extends MemoryFileSystem {
+  readonly trustedIndexIdentities = true
+  override async *list() {
+    for await (const info of super.list())
+      yield { ...info, ctime: Number(await this.fileIdentity(info.path)) }
+  }
+  override async stat(path: string) {
+    const info = await super.stat(path)
+    return info === null ? null : { ...info, ctime: Number(await this.fileIdentity(path)) }
+  }
+}
 
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -224,6 +237,34 @@ describe('the engine over the device facet', () => {
     expect(again.push.committed).toBeNull()
     expect(again.secondPull).toBeNull()
     expect(d.commits).toHaveLength(1)
+  })
+
+  it('records verified ctime after upload so an unchanged restart reads no content', async () => {
+    const vault = await ownVault('upload-ctime')
+    const fs = new TrustedIndexFileSystem()
+    const d = device(vault, {}, fs)
+    await d.write('note.md', 'uploaded')
+    await d.engine.sync()
+    expect((await d.state.get('note.md'))?.ctime).toBe((await fs.stat('note.md'))?.ctime)
+    const read = vi.spyOn(fs, 'read')
+    const found = await reconciliationScan(fs, d.state, { excluded: () => false }, 0)
+    expect(found.found.ops).toEqual([])
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('records verified ctime after download so an unchanged restart reads no content', async () => {
+    const vault = await ownVault('download-ctime')
+    const fs = new TrustedIndexFileSystem()
+    const d = device(vault, {}, fs)
+    await seed(vault.client, [
+      { op: 'create', path: 'note.md', ...(await blob(vault.client, 'downloaded')), mtime: 1000 },
+    ])
+    await d.engine.sync()
+    expect((await d.state.get('note.md'))?.ctime).toBe((await fs.stat('note.md'))?.ctime)
+    const read = vi.spyOn(fs, 'read')
+    const found = await reconciliationScan(fs, d.state, { excluded: () => false }, 0)
+    expect(found.found.ops).toEqual([])
+    expect(read).not.toHaveBeenCalled()
   })
 
   it('syncs on the seq frame a server commit sends, and ignores the echo of its own write', async () => {

@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { encodeText, MemoryFileSystem, MemoryStateStore, scan, sha256 } from '../../src/index.js'
 import { reconciliationScan } from '../../src/reconciliation.js'
+import { verifiedCtime } from '../../src/apply.js'
 
 const count = 33_000
 
@@ -68,6 +69,47 @@ it('rechecks a tracked file when its indexed ctime changes', async () => {
   const scanned = await scan(fs, state, { excluded: () => false })
   expect(scanned.ops).toContainEqual(expect.objectContaining({ op: 'modify' }))
   expect(read).toHaveBeenCalledOnce()
+})
+
+it('does not certify indexed ctime from an unverified known hash', async () => {
+  const fs = new TrustedIndexFileSystem()
+  const state = new MemoryStateStore()
+  const path = 'note.md'
+  const same = encodeText('same')
+  await fs.writeAtomic(path, same, 1)
+  await state.put({
+    path,
+    wirePath: path,
+    fileId: path,
+    versionId: 'v1',
+    sha: await sha256(same),
+    size: same.length,
+    mtime: 1,
+  })
+  await fs.writeAtomic(path, encodeText('edit'), 1)
+  const read = vi.spyOn(fs, 'read')
+  const first = await scan(fs, state, { excluded: () => false })
+  const second = await scan(fs, state, { excluded: () => false }, { known: first })
+  expect(read).not.toHaveBeenCalled()
+  expect(second.verified?.has(path)).toBe(false)
+})
+
+it('does not record ctime for bytes that fail content verification', async () => {
+  const fs = new TrustedIndexFileSystem()
+  fs.stat = async (path) => {
+    const info = await MemoryFileSystem.prototype.stat.call(fs, path)
+    return info && { ...info, ctime: 7 }
+  }
+  await fs.writeAtomic('note.md', encodeText('edit'), 1)
+  expect(
+    await verifiedCtime(
+      fs,
+      'note.md',
+      await sha256(encodeText('same')),
+      { size: 4, mtime: 1 },
+      sha256
+    )
+  ).toBeUndefined()
 })
 
 it('decides exclusion once per tracked path in a 33k reconciliation scan', async () => {

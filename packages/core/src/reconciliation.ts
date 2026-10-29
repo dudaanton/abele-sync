@@ -538,6 +538,7 @@ export async function reconciliationScan(
       hashes: new Map(),
       diskPaths: new Map(),
       infos: new Map(),
+      verified: new Set(),
       dirty: new Set(absent),
       skipped: [],
       collisions: [],
@@ -591,6 +592,7 @@ export async function reconciliationScan(
         found.hashes.set(path, fingerprint.sha)
         found.diskPaths.set(path, info.path)
         found.infos.set(path, info)
+        found.verified?.add(path)
         if (fingerprint.sha !== entry.sha) {
           found.dirty.add(path)
           found.ops.push({

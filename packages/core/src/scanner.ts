@@ -85,7 +85,7 @@ export interface ScanOptions extends ScanScheduling {
   /** Durable scan hints only; uploads and pull writes still verify their actual bytes. */
   persistHints?: boolean
   /** Observations from this cycle's read phase, invalidated by intervening disk effects. */
-  known?: Pick<ScanResult, 'hashes' | 'infos'>
+  known?: Pick<ScanResult, 'hashes' | 'infos' | 'verified'>
   /** Status can inspect collisions while another process owns the write lock. */
   readOnly?: boolean
   /** Extra tracked files to hash per scan; `all` forces content reconciliation. */
@@ -497,6 +497,7 @@ export async function scan(
       continue
     }
     let sha: string
+    let contentVerified = false
     try {
       const hint =
         !recreatedPaths.has(wirePath) &&
@@ -507,12 +508,17 @@ export async function scan(
         !(typeof opts.revalidate === 'number' && revalidate.has(wirePath))
           ? await readScanHint(state, info, hintEpoch)
           : null
-      if (known !== undefined) sha = known
-      else if (hint !== null) sha = hint
-      else {
+      if (known !== undefined) {
+        sha = known
+        contentVerified = opts.known?.verified?.has(wirePath) === true
+      } else if (hint !== null) {
+        sha = hint
+        contentVerified = true
+      } else {
         const fingerprint = await fingerprintFile(fs, info.path, hash, opts.signal)
         if (fingerprint.size !== info.size) throw new Error('file changed during scan')
         sha = fingerprint.sha
+        contentVerified = true
         if (opts.persistHints && !opts.readOnly) {
           const after = await fs.stat(info.path)
           // Drain the verified hint for an already-issued read. Cancellation
@@ -532,7 +538,7 @@ export async function scan(
       continue
     }
     await opts.retries?.succeeded(wirePath, 'scan')
-    verified.add(wirePath)
+    if (contentVerified) verified.add(wirePath)
     hashes.set(wirePath, sha)
     diskPaths.set(wirePath, info.path)
     infos.set(wirePath, info)

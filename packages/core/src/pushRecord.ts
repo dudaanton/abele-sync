@@ -4,7 +4,7 @@ import {
   type CommitOpResult,
   type ErrorCode,
 } from '@abele/sync-protocol'
-import { settledStat, writeExpected } from './apply.js'
+import { settledStat, verifiedCtime, writeExpected } from './apply.js'
 import { EngineError } from './errors.js'
 import { scanHintKey } from './scanHints.js'
 import { touchesDeferred } from './defer.js'
@@ -381,6 +381,7 @@ export class VerdictRecorder {
     const have = fromDisk
       ? await settledStat(this.fs, target, sha, { size, mtime }, this.hash)
       : { size, mtime }
+    const ctime = await verifiedCtime(this.fs, target, sha, have, this.hash)
     await this.state.put({
       path: target,
       wirePath: result.path,
@@ -389,6 +390,7 @@ export class VerdictRecorder {
       sha,
       size: have.size,
       mtime: have.mtime,
+      ctime,
     })
   }
 }

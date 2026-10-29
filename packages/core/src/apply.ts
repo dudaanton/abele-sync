@@ -212,6 +212,36 @@ export async function settledStat(
   return { size: wrote.size, mtime: wrote.mtime }
 }
 
+/** Return ctime only when it still identifies the bytes being recorded. */
+export async function verifiedCtime(
+  fs: FileSystem,
+  path: string,
+  sha: string,
+  recorded: { size: number; mtime: number },
+  hash: (bytes: Uint8Array) => Promise<string>
+): Promise<number | undefined> {
+  if (!fs.trustedIndexIdentities) return undefined
+  try {
+    const before = await fs.stat(path)
+    if (
+      before?.ctime === undefined ||
+      before.size !== recorded.size ||
+      before.mtime !== recorded.mtime
+    )
+      return undefined
+    const content = await fingerprintFile(fs, path, hash)
+    if (content.sha !== sha || content.size !== before.size) return undefined
+    const after = await fs.stat(path)
+    return after?.size === before.size &&
+      after.mtime === before.mtime &&
+      after.ctime === before.ctime
+      ? before.ctime
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Run `work` over every item, no more than `limit` of them at once.
  *
