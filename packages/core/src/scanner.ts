@@ -117,7 +117,8 @@ export async function revalidationPaths(
   const work = new ScanWork(opts)
   const candidates: string[] = []
   for (const path of files.keys()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     candidates.push(path)
   }
   candidates.sort(byPath)
@@ -125,14 +126,16 @@ export async function revalidationPaths(
   const later: string[] = [],
     earlier: string[] = []
   for (const path of candidates) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     ;(path > after ? later : earlier).push(path)
   }
   const ordered = [...later, ...earlier]
   const selected: string[] = []
   let bytes = 0
   for (const path of ordered) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (
       opts.revalidate !== 'all' &&
       (selected.length >= (opts.revalidate ?? 0) ||
@@ -198,7 +201,8 @@ async function walkTree(
 ): Promise<Map<string, FileInfo>> {
   const candidates = new Map<string, FileInfo[]>()
   for await (const listed of fs.list()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     // The wire has no time before 1970. A host that reports one would have every batch the
     // file is in refused as a whole, so the clock starts at the epoch here whatever it says.
     const info = listed.mtime < 0 ? { ...listed, mtime: 0 } : listed
@@ -221,7 +225,8 @@ async function walkTree(
   }
   const files = new Map<string, FileInfo>()
   for (const [wirePath, twins] of candidates) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (inventory.blocked(wirePath)) continue
     const known = remembered.get(wirePath)
     if (known && !twins.some((t) => t.path === known.winner)) {
@@ -272,7 +277,8 @@ async function walkTree(
 async function readState(state: StateStore, work: ScanWork): Promise<Map<string, StateEntry>> {
   const entries = new Map<string, StateEntry>()
   for await (const entry of state.all()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (isEngineOwn(entry.wirePath)) continue
     entries.set(entry.wirePath, entry)
   }
@@ -394,7 +400,8 @@ export async function scan(
     ? await state.metadataKeys('pull-source-recreated:')
     : [...entries.values()].map((entry) => `pull-source-recreated:${entry.fileId}`)
   for (const key of recreationKeys) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     const id = key.slice('pull-source-recreated:'.length)
     const entry = await state.byFileId(id)
     const record = entry && (await sourceRecreation(state, entry))
@@ -420,7 +427,8 @@ export async function scan(
     work
   )
   for (const path of remembered.keys()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (!present.has(path)) remembered.delete(path)
   }
   checkCancellation(opts.signal)
@@ -431,7 +439,8 @@ export async function scan(
   // so a case-only rename on a case-sensitive disk is still paired into a move below.
   const synced = new Map<string, string>()
   for (const entry of entries.values()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (present.has(entry.wirePath) && !recreated.has(entry.wirePath))
       synced.set(caseKey(entry.wirePath), entry.wirePath)
   }
@@ -439,7 +448,8 @@ export async function scan(
   const tracked = new Map<string, FileInfo>()
   if (opts.revalidate)
     for (const [path, info] of files) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (entries.has(path)) tracked.set(path, info)
     }
   const revalidate = opts.revalidate
@@ -454,7 +464,8 @@ export async function scan(
   const fresh: string[] = []
   let unreadCandidate = false
   for (const [wirePath, info] of files) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     checkCancellation(opts.signal)
     const entry = recreated.has(wirePath) ? undefined : entries.get(wirePath)
     if (opts.retries && !opts.retries.ready(wirePath, 'scan')) {
@@ -583,7 +594,8 @@ export async function scan(
   }
   const missing: StateEntry[] = []
   for (const entry of entries.values()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (
       !inventory.blocked(entry.wirePath) &&
       (!recreated.has(entry.wirePath) || classified.has(entry.wirePath)) &&

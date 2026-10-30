@@ -22,7 +22,8 @@ async function stagedPaths(
 ): Promise<Set<string>> {
   const paths = new Set<string>()
   for (const record of await new StagedChanges(state).list()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     const entry = await state.byFileId(record.change.file_id)
     for (const path of [
       record.change.path,
@@ -303,17 +304,20 @@ async function comparisonState(
   const work = new ScanWork(opts)
   const entries = new Map<string, StateEntry>()
   for (const entry of retired) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     entries.set(entry.wirePath, entry)
   }
   for await (const entry of state.all()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     entries.set(entry.wirePath, entry)
   }
   const byPath = new Map<string, StateEntry>(),
     byId = new Map<string, StateEntry>()
   for (const entry of entries.values()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     byPath.set(entry.path, entry)
     byId.set(entry.fileId, entry)
   }
@@ -371,13 +375,15 @@ export async function reconciliationScan(
   const files = new Map<string, FileInfo>()
   const disk = new Map<string, FileInfo>()
   for await (const info of fs.list()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     disk.set(info.path, info)
   }
   const older: Array<{ entry: StateEntry; info: FileInfo }> = []
   let reason: string | null = null
   for await (const entry of basis.all()) {
-    await work.step()
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     checkCancellation(signal)
     if (isEngineOwn(entry.wirePath)) continue
     const entryExcluded = filter.excluded(entry.wirePath, entry.size)
@@ -400,7 +406,8 @@ export async function reconciliationScan(
   const changedOlder: typeof older = []
   if (older.length > 1) {
     for (const { entry, info } of older) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       checkCancellation(signal)
       if (retries && !retries.ready(entry.wirePath, 'scan')) continue
       try {
@@ -573,7 +580,8 @@ export async function reconciliationScan(
     })
     const epoch = await scanHintEpoch(state)
     for (const [path, info] of files) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       checkCancellation(signal)
       if (retries && !retries.ready(path, 'scan')) {
         found.dirty.add(path)

@@ -115,20 +115,23 @@ export class ScopeMarks {
         changed = true
       }
       for (const entry of entries) {
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         if (isEngineOwn(entry.wirePath)) continue
         if (filter.excluded(entry.wirePath, entry.size)) mark(entry)
       }
       if (this.state.getMeta !== undefined && raw === null) {
         for (const entry of entries) {
-          await work.step()
+          const checkpoint = work.step()
+          if (checkpoint) await checkpoint
           if (isEngineOwn(entry.wirePath) || marks.has(entry.fileId)) continue
           if ((await fs.stat(entry.path)) === null) mark(entry)
         }
       } else if (previous !== null && canonical(previous) !== canonical(scope)) {
         const before = filterOf(previous)
         for (const entry of entries) {
-          await work.step()
+          const checkpoint = work.step()
+          if (checkpoint) await checkpoint
           if (isEngineOwn(entry.wirePath)) continue
           if (before.excluded(entry.wirePath, entry.size)) mark(entry)
         }
@@ -161,7 +164,8 @@ export class ScopeMarks {
     let changed = false
     let rewound = false
     for (const entry of await this.entries(opts)) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (isEngineOwn(entry.wirePath)) continue
       live.add(entry.fileId)
       if (filter.excluded(entry.wirePath, entry.size)) {
@@ -190,7 +194,8 @@ export class ScopeMarks {
       }
     }
     for (const id of [...marks]) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (live.has(id)) continue
       marks.delete(id)
       changed = true
@@ -207,7 +212,8 @@ export class ScopeMarks {
       let changed = false
       const work = new ScanWork(scanScheduling(this.state))
       for (const id of fileIds) {
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         changed = marks.delete(id) || changed
       }
       if (changed) await this.save(marks)
@@ -219,7 +225,8 @@ export class ScopeMarks {
     const entries: StateEntry[] = []
     const work = new ScanWork(opts)
     for await (const entry of this.state.all()) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       entries.push(entry)
     }
     return entries
@@ -315,7 +322,8 @@ export class AsideMarks {
       let changed = false
       const work = new ScanWork(scanScheduling(this.state))
       for (const [path, wire] of paths) {
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         if (marks.get(path) === wire) continue
         marks.set(path, wire)
         changed = true
@@ -338,7 +346,8 @@ export class AsideMarks {
       let changed = false
       const work = new ScanWork(scanScheduling(this.state))
       for (const [path, wire] of [...marks]) {
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         const have = await fs.stat(path)
         if (have !== null && filter.excluded(wire, have.size)) continue
         if (have === null) walk = true
