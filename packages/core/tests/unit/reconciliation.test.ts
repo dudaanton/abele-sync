@@ -165,6 +165,8 @@ it('keeps an offline folder rename, new folder and file deletion out of review a
     size: removed.length,
   })
   await fs.writeAtomic('deleted.bin', removed, 10)
+  await state.put({ ...entry, path: 'edited.md', wirePath: 'edited.md', fileId: 'edited' })
+  await fs.writeAtomic('edited.md', encodeText('old'), 10)
   for (let index = 0; index < 32; index++)
     await fs.move(`old/child-${index}.md`, `renamed/child-${index}.md`)
   await fs.remove('deleted.bin')
@@ -269,7 +271,7 @@ it('keeps an offline folder rename, new folder and file deletion out of review a
             file_id: op.file_id ?? op.path ?? '',
             version_id: 'sent',
             seq: 13,
-            path: op.to_path ?? op.path ?? '',
+            path: op.to_path ?? op.path ?? (op.file_id === 'edited' ? 'edited.md' : ''),
             sha: op.sha ?? null,
             size: op.size ?? 0,
             mtime: op.mtime ?? 10,
@@ -284,6 +286,11 @@ it('keeps an offline folder rename, new folder and file deletion out of review a
   expect(contentReads).toBeLessThan(32)
   const found = await scan(fs, state, all, { known: result.found })
   expect(found.ops).toContainEqual(expect.objectContaining({ op: 'delete', file_id: 'deleted' }))
+  expect(found.ops).toContainEqual(expect.objectContaining({ op: 'modify', file_id: 'edited' }))
+  expect(found.ops).toContainEqual(expect.objectContaining({ op: 'create', path: 'added.md' }))
+  expect(found.ops).toContainEqual(
+    expect.objectContaining({ op: 'create', path: 'created/inside.md' })
+  )
   await push(client, fs, state, found, { expected: new ExpectedWrites() })
   expect(published).toContain('delete')
 })
