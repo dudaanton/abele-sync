@@ -64,6 +64,12 @@ export interface StateStore {
    * for as long as the process lives. Both hosts' stores have it.
    */
   getMeta?(key: string): Promise<string | null> | string | null
+  /** Optional batch read of metadata. Return one value (including null) for every
+   * requested key, with the same visibility as getMeta at the batch read. A host
+   * may use one storage transaction; missing map keys fall back to getMeta. */
+  getMetaMany?(
+    keys: readonly string[]
+  ): Promise<ReadonlyMap<string, string | null>> | ReadonlyMap<string, string | null>
   /** Files a string under `key`, or removes the key for `null`. */
   setMeta?(key: string, value: string | null): Promise<void> | void
   /** Enumerate durable intent keys when retiring authority after a server restore. */

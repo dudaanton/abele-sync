@@ -125,6 +125,28 @@ it('33k baseline refresh yields a host task inside the cached state iterator', a
   expect(fs.read).not.toHaveBeenCalled()
 })
 
+it('batches pending-write checks in a 33k unchanged async host', async () => {
+  const { fs, state } = await fixture(33000)
+  const single = vi.spyOn(state, 'getMeta')
+  const keys = vi.fn(async (names: readonly string[]) => {
+    await Promise.resolve()
+    return new Map(names.map((name) => [name, null]))
+  })
+  Object.assign(state, { getMetaMany: keys })
+  const before = performance.now()
+  await refreshLocalPaths(fs, state)
+  console.info({
+    phase: 'refreshLocalPaths',
+    paths: 33000,
+    ms: performance.now() - before,
+    singleReads: single.mock.calls.filter(([name]) => name.startsWith('pull-write:')).length,
+    batches: keys.mock.calls.length,
+  })
+  expect(single.mock.calls.filter(([name]) => name.startsWith('pull-write:'))).toHaveLength(0)
+  expect(keys.mock.calls.length).toBeLessThanOrEqual(130)
+  expect(keys.mock.calls.flatMap(([names]) => names)).toHaveLength(33000)
+})
+
 it.each(['pending', 'blocked', 'unchanged'] as const)(
   'baseline %s early continuation observes host cancellation',
   async (kind) => {
@@ -265,6 +287,92 @@ it('33k full cached startup gives every baseline pass a task checkpoint', async 
     await engine.sync()
     expect(passes.filter((p) => p.count >= 256 && !p.checkpoint)).toEqual([])
     expect(fs.read).not.toHaveBeenCalled()
+  } finally {
+    await engine.stop()
+  }
+})
+
+it('counts async host reads and row passes in a 33k unchanged cycle', async () => {
+  const { fs, state } = await fixture(33000)
+  await state.setCursor(1)
+  const originalAll = state.all.bind(state)
+  const passes: number[] = []
+  state.all = async function* () {
+    let rows = 0
+    try {
+      for await (const entry of originalAll()) {
+        rows++
+        yield entry
+      }
+    } finally {
+      passes.push(rows)
+    }
+  }
+  const single = vi.spyOn(state, 'getMeta')
+  const batch = vi.fn(async (keys: readonly string[]) => {
+    await Promise.resolve()
+    return new Map(keys.map((key) => [key, null]))
+  })
+  Object.assign(state, { getMetaMany: batch })
+  const includes = vi.fn(() => true)
+  const engine = new SyncEngine({
+    fs,
+    state,
+    selective: scope.selective,
+    client: {
+      includes,
+      state: async () => ({ head_seq: 1, settings: { max_file_bytes: 10000, quota_bytes: null } }),
+      changes: async () => ({ items: [], next_since: 1, head_seq: 1 }),
+    } as unknown as EngineClient,
+  })
+  const started = performance.now()
+  try {
+    const report = await engine.sync()
+    console.info({
+      phase: 'unchanged-cycle',
+      paths: 33000,
+      ms: performance.now() - started,
+      passes,
+      totalRows: passes.reduce((sum, rows) => sum + rows, 0),
+      singlePullWrites: single.mock.calls.filter(([key]) => key.startsWith('pull-write:')).length,
+      batches: batch.mock.calls.length,
+      scopeDecisions: includes.mock.calls.length,
+    })
+    expect(report).toBeDefined()
+    expect(single.mock.calls.filter(([key]) => key.startsWith('pull-write:'))).toHaveLength(0)
+    expect(batch.mock.calls.length).toBeLessThanOrEqual(130)
+    expect(includes.mock.calls.length).toBeLessThanOrEqual(33100)
+    expect(passes.filter((rows) => rows === 33000)).toHaveLength(7)
+    expect(fs.read).not.toHaveBeenCalled()
+  } finally {
+    await engine.stop()
+  }
+})
+
+it('rechecks scoped paths when the next cycle changes the host scope', async () => {
+  const { fs, state } = await fixture(1)
+  await state.setCursor(1)
+  let included = true
+  const includes = vi.fn(() => included)
+  const engine = new SyncEngine({
+    fs,
+    state,
+    selective: scope.selective,
+    client: {
+      includes,
+      state: async () => ({ head_seq: 1, settings: { max_file_bytes: 10000, quota_bytes: null } }),
+      changes: async () => ({ items: [], next_since: 1, head_seq: 1 }),
+    } as unknown as EngineClient,
+  })
+  try {
+    await engine.sync()
+    const first = includes.mock.calls.length
+    included = false
+    await engine.sync()
+    expect(includes.mock.calls.length).toBeGreaterThan(first)
+    expect(JSON.parse((await state.getMeta('out-of-scope-files')) ?? '[]')).toContain(
+      'folder/file0.bin'
+    )
   } finally {
     await engine.stop()
   }

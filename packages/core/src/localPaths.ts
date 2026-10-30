@@ -4,6 +4,8 @@ import { AbeleError, caseKey, validatePath } from '@abele/sync-protocol'
 import type { FileSystem } from './fs.js'
 import type { StateStore } from './state.js'
 import { z } from 'zod'
+import { checkCancellation } from './cancellation.js'
+import type { StateEntry } from './state.js'
 
 const CollisionSchema = z.array(
   z.tuple([z.string(), z.object({ winner: z.string(), losers: z.array(z.string()) }).strict()])
@@ -54,24 +56,62 @@ export async function refreshLocalPaths(
   const inventory = await LocalPaths.read(fs, state, opts)
   await inventory.rememberDirectories(state, opts)
   const known = await rememberedCollisions(state)
-  for await (const entry of state.all()) {
-    await work.step()
-    if (await state.getMeta?.(`pull-write:${entry.fileId}`)) continue
-    if (inventory.blocked(entry.wirePath)) continue
+  const refresh = (
+    entry: StateEntry,
+    pending: string | null | undefined
+  ): Promise<void> | undefined => {
+    checkCancellation(opts.signal)
+    if (pending || inventory.blocked(entry.wirePath)) return
+    if (inventory.hasPhysicalFile(entry.wirePath, entry.path)) return
     let path: string
     try {
       path = inventory.resolve(entry.wirePath, 'file', entry.path)
     } catch {
-      continue
+      return
     }
-    if (path === entry.path || (await fs.stat(path)) === null) continue
-    if (known.get(entry.wirePath)?.losers.includes(path)) continue
-    const occupant = await state.get(path)
-    if (occupant && occupant.fileId !== entry.fileId) continue
-    await transact(state, async (tx) => {
-      await tx.delete(entry.path)
-      await tx.put({ ...entry, path })
-    })
+    if (path === entry.path) return
+    return (async () => {
+      if ((await fs.stat(path)) === null) return
+      // A batch can precede another writer's intent for a changed spelling.
+      // Recheck only paths whose ledger row would actually move.
+      if (state.getMetaMany && (await state.getMeta?.(`pull-write:${entry.fileId}`))) return
+      if (known.get(entry.wirePath)?.losers.includes(path)) return
+      const occupant = await state.get(path)
+      if (occupant && occupant.fileId !== entry.fileId) return
+      await transact(state, async (tx) => {
+        await tx.delete(entry.path)
+        await tx.put({ ...entry, path })
+      })
+    })()
+  }
+  if (state.getMetaMany) {
+    let batch: StateEntry[] = []
+    const flush = async () => {
+      if (!batch.length) return
+      const keys = batch.map((entry) => `pull-write:${entry.fileId}`)
+      const pending = await state.getMetaMany!(keys)
+      for (let n = 0; n < batch.length; n++) {
+        const pause = work.step()
+        if (pause) await pause
+        const key = keys[n]!
+        const value = pending.has(key) ? pending.get(key) : await state.getMeta?.(key)
+        const changed = refresh(batch[n]!, value)
+        if (changed) await changed
+      }
+      batch = []
+    }
+    for await (const entry of state.all()) {
+      batch.push(entry)
+      if (batch.length === 256) await flush()
+    }
+    await flush()
+    return
+  }
+  for await (const entry of state.all()) {
+    const pause = work.step()
+    if (pause) await pause
+    const changed = refresh(entry, await state.getMeta?.(`pull-write:${entry.fileId}`))
+    if (changed) await changed
   }
 }
 
@@ -89,6 +129,7 @@ export class LocalPaths {
   private readonly entries = new Map<string, Candidate[]>()
   private readonly heldDirectories: Array<{ path: string; wirePath: string; with: string }> = []
   private readonly directoryIdentities = new Map<string, Map<string, Candidate>>()
+  private blockedPrefixes: Set<string> | undefined
   /** Cache portable preflight enumeration for one pull, never the final write recheck. */
   static filePass(fs: FileSystem, state: StateStore): (path: string) => Promise<LocalPaths> {
     let inventory: Promise<LocalPaths> | undefined
@@ -140,7 +181,8 @@ export class LocalPaths {
     let parent = ''
     for (let n = 0; n < segments.length; n++) {
       for (const child of await fs.listChildren(parent)) {
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         result.add(child)
       }
       const prefix = segments.slice(0, n + 1).join('/')
@@ -154,6 +196,14 @@ export class LocalPaths {
   *filePaths(): Iterable<string> {
     for (const [path, candidates] of this.entries)
       if (candidates.some((entry) => entry.kind === 'file')) yield path
+  }
+  /** An exact physical file in this inventory needs no spelling resolution. */
+  hasPhysicalFile(wirePath: string, physicalPath: string): boolean {
+    return (
+      this.entries
+        .get(wirePath.normalize('NFC'))
+        ?.some((candidate) => candidate.kind === 'file' && candidate.path === physicalPath) ?? false
+    )
   }
   directory(path: string): Candidate | undefined {
     return this.entries
@@ -181,12 +231,14 @@ export class LocalPaths {
       for await (const dir of fs.listDirectories()) {
         result.add({ ...dir, kind: 'directory' })
         parents(dir.path)
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
       }
     for await (const file of fs.list()) {
       result.add({ path: file.path, kind: 'file' })
       parents(file.path)
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
     }
     if (state) await result.loadDirectoryHolds(state, opts)
     return result
@@ -198,7 +250,8 @@ export class LocalPaths {
       JSON.parse((await state.getMeta?.('normalization-directory-collisions')) ?? '[]')
     )
     for (const hold of holds) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const candidates = this.entries.get(hold.path) ?? []
       if (hold.winner && !candidates.some((c) => c.path === hold.winner))
         for (const candidate of candidates)
@@ -222,7 +275,8 @@ export class LocalPaths {
       (await state.getMeta?.('v2-directories')) ?? '{"directories":[]}'
     ) as { directories: Array<{ path: string; identity: string }> }
     for (const [path, candidates] of this.entries) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (candidates.length < 2 || !candidates.some((c) => c.kind === 'directory')) continue
       const identity = ledger.directories.find((d) => d.path === path)?.identity
       const winner =
@@ -232,7 +286,8 @@ export class LocalPaths {
       holds.set(path, { path, winner, aliases: candidates.map((c) => c.path) })
     }
     for (const [path, hold] of holds) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const candidates = this.entries.get(path) ?? []
       if (candidates.length > 1) continue
       if (
@@ -254,7 +309,8 @@ export class LocalPaths {
       ...this.heldDirectories,
     ]
     for (const [key, candidates] of this.entries) {
-      await work.step()
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (candidates.length > 1 && candidates.some((c) => c.kind === 'directory'))
         for (const candidate of candidates)
           result.push({
@@ -267,17 +323,15 @@ export class LocalPaths {
   }
   blocked(path: string): boolean {
     path = path.normalize('NFC')
-    if (
-      this.heldDirectories.some(
-        (held) => path === held.wirePath || path.startsWith(held.wirePath + '/')
-      )
-    )
-      return true
-    const parts = path.normalize('NFC').split('/')
-    for (let n = 1; n <= parts.length; n++) {
-      const candidates = this.entries.get(parts.slice(0, n).join('/')) ?? []
-      if (candidates.length > 1 && candidates.some((c) => c.kind === 'directory')) return true
+    if (!this.blockedPrefixes) {
+      const prefixes = new Set(this.heldDirectories.map((held) => held.wirePath))
+      for (const [key, candidates] of this.entries)
+        if (candidates.length > 1 && candidates.some((candidate) => candidate.kind === 'directory'))
+          prefixes.add(key)
+      this.blockedPrefixes = prefixes
     }
+    for (let end = path.length; end > 0; end = path.lastIndexOf('/', end - 1))
+      if (this.blockedPrefixes.has(path.slice(0, end))) return true
     return false
   }
   resolve(path: string, kind: Candidate['kind'], preferred?: string): string {

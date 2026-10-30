@@ -85,6 +85,8 @@ export class SyncCycle {
    */
   private serverCap: number | null = null
   private readonly scanFilter: ScanFilter
+  private readonly localDecisions = new Map<string, Map<number, boolean>>()
+  private readonly scopedDecisions = new Map<string, Map<number, boolean>>()
   /** sha → the refusal the server gave it for good, until the cap or the quota change. */
   private readonly refused = new Map<string, Refusal>()
   /** The cap and the quota the refusals were given under; a change empties the map. */
@@ -126,13 +128,25 @@ export class SyncCycle {
     const scriptsFolder = opts.scriptsFolder ?? DEFAULT_SCRIPTS_FOLDER
     const localFilter: ScanFilter = {
       excluded: (path, size) =>
-        (opts.client.includes !== undefined && !opts.client.includes(path)) ||
-        isExcluded(path, size, opts.selective, scriptsFolder) ||
-        (opts.ignore?.ignores(path) ?? false),
+        this.decide(
+          this.localDecisions,
+          path,
+          size,
+          () =>
+            (opts.client.includes !== undefined && !opts.client.includes(path)) ||
+            isExcluded(path, size, opts.selective, scriptsFolder) ||
+            (opts.ignore?.ignores(path) ?? false)
+        ),
     }
     this.filter = {
       excluded: (path, size) =>
-        (this.serverCap !== null && size > this.serverCap) || localFilter.excluded(path, size),
+        this.decide(
+          this.scopedDecisions,
+          path,
+          size,
+          () =>
+            (this.serverCap !== null && size > this.serverCap) || localFilter.excluded(path, size)
+        ),
     }
     this.scanFilter = opts.client.reportSizeRefusals ? localFilter : this.filter
     // Through the guard like every other state write.
@@ -231,12 +245,19 @@ export class SyncCycle {
    * the push, and the pull after the push brings back what the server made of it all.
    */
   async cycle(): Promise<SyncReport> {
+    this.localDecisions.clear()
+    this.scopedDecisions.clear()
     const { client, fs, state } = this.ctx.opts
     await this.retries.load()
     if (this.retryRefusedDirectories) this.rewind = true
     const scheduling = { signal: this.ctx.signal?.(), yieldTask: this.ctx.opts.yieldTask }
     const work = new ScanWork(scheduling)
     const inventory = scanSnapshot(fs, () => this.ctx.signal?.(), scheduling)
+    const invalidateInventory = () => {
+      inventory.invalidate()
+      this.localDecisions.clear()
+      this.scopedDecisions.clear()
+    }
     const scanningFs = stoppableListings(inventory.fs, () => this.ctx.signal?.())
     const generationBefore = await state.getMeta?.(GENERATION_KEY)
     await client.prepare?.(
@@ -283,7 +304,8 @@ export class SyncCycle {
     )
     if (!state.metadataKeys)
       for await (const entry of state.all()) {
-        await work.step()
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         pendingFiles.add(entry.fileId)
       }
     await recoverPendingPullWrites(fs, state, [...pendingFiles], client, {
@@ -370,6 +392,10 @@ export class SyncCycle {
       }
       const holding = await this.holds.held()
       await this.ctx.watch.examine()
+      if (this.ctx.watch.reported.size) {
+        this.localDecisions.clear()
+        this.scopedDecisions.clear()
+      }
       earlyPull = await this.pull(
         new Set([...this.kept, ...this.unsettled, ...holding, ...this.ctx.watch.reported]),
         scope.recheck,
@@ -419,8 +445,7 @@ export class SyncCycle {
         false,
         this.ctx.opts.defer
       )
-    if (!reconciling && reconciliation && reconciliation.phase !== 'complete')
-      inventory.invalidate()
+    if (!reconciling && reconciliation && reconciliation.phase !== 'complete') invalidateInventory()
     this.ctx.set({ reconciliation })
 
     // Read through the guarded state, and every step it leads to is a guarded write: a daemon
@@ -447,7 +472,7 @@ export class SyncCycle {
     if (replayed?.reconciliationRequired) return this.cycle()
     // Receipt settlement may replace bytes before the resumed pull. Inventory
     // and persisted-hint validation must use those installed source stamps.
-    if (replayed !== null) inventory.invalidate()
+    if (replayed !== null) invalidateInventory()
     this.liveJournalKey = undefined
     for (const path of replayed?.kept ?? []) this.kept.add(path)
     if (!reconciliation || reconciliation.phase === 'complete') await client.syncDirectories?.()
@@ -456,14 +481,20 @@ export class SyncCycle {
     // what the pull must not write over.
     const reported = this.ctx.watch.reported
     await this.ctx.watch.examine()
+    if (this.ctx.watch.reported.size) {
+      this.localDecisions.clear()
+      this.scopedDecisions.clear()
+    }
     const holding = await this.holds.held()
     const protect = new Set([...this.kept, ...reported, ...this.unsettled, ...holding])
-    for await (const entry of state.all()) {
-      await work.step()
-      if (inspection.found.dirty.has(entry.wirePath)) protect.add(entry.wirePath)
-    }
+    if (inspection.found.dirty.size)
+      for await (const entry of state.all()) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        if (inspection.found.dirty.has(entry.wirePath)) protect.add(entry.wirePath)
+      }
     const first = earlyPull ?? (await this.pull(protect, scope.recheck, holding))
-    if (earlyPull === null && first.applied > 0) inventory.invalidate()
+    if (earlyPull === null && first.applied > 0) invalidateInventory()
     if (reconciling)
       await preserveGenerationConflicts(
         client,
@@ -473,7 +504,7 @@ export class SyncCycle {
         first.held,
         this.scanFilter
       )
-    if (reconciling) inventory.invalidate()
+    if (reconciling) invalidateInventory()
     // Content inspection and conflict preservation are durable independently of upload.
     // A later network failure must not request another full content sweep on restart.
     if (reconciliation?.phase === 'requested') {
@@ -483,7 +514,7 @@ export class SyncCycle {
     }
     this.ctx.set({ cursor: first.cursor })
     const releasedStaged = await this.staging.tidy(protect)
-    if (releasedStaged) inventory.invalidate()
+    if (releasedStaged) invalidateInventory()
     // A walk that finished has confirmed every file back in scope, or taken it.
     if (first.bootstrapped) await this.scope.settle(scope.recheck)
 
@@ -726,7 +757,25 @@ export class SyncCycle {
    * The server's cap and quota, as this run heard them. A refusal was given under some cap
    * and some quota; when either moves, the shas refused under the old ones get another try.
    */
+  private decide(
+    cache: Map<string, Map<number, boolean>>,
+    path: string,
+    size: number,
+    compute: () => boolean
+  ): boolean {
+    let sizes = cache.get(path)
+    if (sizes?.has(size)) return sizes.get(size)!
+    const decision = compute()
+    if (!sizes) {
+      sizes = new Map()
+      cache.set(path, sizes)
+    }
+    sizes.set(size, decision)
+    return decision
+  }
+
   private learnLimits(maxFileBytes: number, quotaBytes: number | null): void {
+    if (this.serverCap !== maxFileBytes) this.scopedDecisions.clear()
     this.serverCap = maxFileBytes
     const under = `${this.ctx.opts.selective.maxFileBytes ?? ''}/${maxFileBytes}/${quotaBytes ?? ''}`
     if (this.refusedUnder !== null && this.refusedUnder !== under && this.refused.size > 0) {

@@ -110,6 +110,30 @@ it('atomically refreshes a normalization-only file key while preserving IDs and 
   expect(await state.getMeta('pull-write:id')).toBe('physical provenance')
 })
 
+it('rechecks a changed spelling when a batch predates a pending pull write', async () => {
+  const fs = new MemoryFileSystem(),
+    state = new MemoryStateStore()
+  const path = 'й/ё.md',
+    raw = path.normalize('NFD')
+  await fs.writeAtomic(raw, new Uint8Array([1]), 1)
+  await state.put({
+    path,
+    wirePath: path,
+    fileId: 'id',
+    versionId: 'v1',
+    sha: 'a'.repeat(64),
+    size: 1,
+    mtime: 1,
+  })
+  await state.setMeta('pull-write:id', 'pending')
+  Object.assign(state, {
+    getMetaMany: async (keys: readonly string[]) => new Map(keys.map((key) => [key, null])),
+  })
+  await refreshLocalPaths(fs, state)
+  expect(await state.byFileId('id')).toMatchObject({ path })
+  expect(await state.get(raw)).toBeNull()
+})
+
 it('blocks empty directory twins and file/directory aliases without touching bytes', async () => {
   class Directories extends MemoryFileSystem {
     async *listDirectories() {
