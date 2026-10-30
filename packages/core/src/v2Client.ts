@@ -96,6 +96,7 @@ export class V2EngineClient implements EngineClient {
   private readonly localGroupPaths = new Set<string>()
   private readonly authoredDepartures = new Set<string>()
   private readonly restoreAssets = new Set<string>()
+  private readonly publishedDirectorySeqs = new Set<number>()
   private readonly localNoteCache = new Map<
     string,
     { size: number; mtime: number; sha: string; links: string[] }
@@ -147,8 +148,12 @@ export class V2EngineClient implements EngineClient {
           json: { ops },
           ...idempotency(key),
         })
-        return (await this.http.decode(V2CommitResponseSchema, response, 'POST', '/v2/commit'))
-          .results
+        const results = (
+          await this.http.decode(V2CommitResponseSchema, response, 'POST', '/v2/commit')
+        ).results
+        for (const result of results)
+          if (result.status === 'applied') this.publishedDirectorySeqs.add(result.seq)
+        return results
       },
       signal,
       (path) => !excludeDirectory(path)
@@ -179,6 +184,7 @@ export class V2EngineClient implements EngineClient {
       this.files.clear()
       this.byteSources.clear()
       this.localNoteCache.clear()
+      this.publishedDirectorySeqs.clear()
     }
     this.http.generation = generation
     this.localNoteCache.clear()
@@ -532,6 +538,9 @@ export class V2EngineClient implements EngineClient {
   }
   syncDirectories() {
     return this.directories?.scan() ?? Promise.resolve()
+  }
+  locallyPublishedDirectorySeqs(): ReadonlySet<number> {
+    return this.publishedDirectorySeqs
   }
   async settleDeparture(row: DepartureObligation, signal?: AbortSignal) {
     signal?.throwIfAborted()

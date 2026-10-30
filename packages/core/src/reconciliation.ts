@@ -485,10 +485,20 @@ export async function reconciliationScan(
       }
     }
   }
+  const localDirectorySeqs = client?.locallyPublishedDirectorySeqs?.()
+  const onlyLocalDirectoryAdvances =
+    localDirectorySeqs !== undefined &&
+    head > comparisonCursor &&
+    head - comparisonCursor <= localDirectorySeqs.size &&
+    Array.from(
+      { length: head - comparisonCursor },
+      (_, index) => comparisonCursor + index + 1
+    ).every((seq) => localDirectorySeqs.has(seq))
   if (
     !retiredEntries &&
     !liveJournal &&
     head > comparisonCursor &&
+    !onlyLocalDirectoryAdvances &&
     ((startup && unexplainedAbsence) || destructive)
   )
     reason = 'server advanced while local destructive intent remained; possible restored profile'

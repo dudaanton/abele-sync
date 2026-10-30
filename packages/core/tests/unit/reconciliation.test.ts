@@ -1,13 +1,18 @@
 import { decorateStateTransactions } from '../helpers/stateTransactions.js'
 import { expect, it } from 'vitest'
-import { validatePath } from '@abele/sync-protocol'
+import { encodeAccessToken, validatePath, type V2CommitOp } from '@abele/sync-protocol'
 import {
   encodeText,
   MemoryFileSystem,
   MemoryStateStore,
+  ExpectedWrites,
+  scan,
+  push,
   sha256,
   type EngineClient,
+  type FileSystem,
 } from '../../src/index.js'
+import { V2EngineClient } from '../../src/v2Client.js'
 import {
   fenceRestoredJournal,
   preserveRestoredEdits,
@@ -133,6 +138,176 @@ it('does not interpret a single backdated binary edit as a restored vault on res
   const result = await reconciliationScan(fs, state, all, 11)
   expect(result.reconciliation).toBeNull()
   expect(result.found.ops).toContainEqual(expect.objectContaining({ op: 'modify' }))
+})
+
+it('keeps an offline folder rename, new folder and file deletion out of review after only its own directory commits', async () => {
+  const { fs, state, entry } = await fixture()
+  await state.delete(entry.path)
+  for (let index = 0; index < 32; index++) {
+    const path = `old/child-${index}.md`
+    await fs.writeAtomic(path, encodeText('same'), 10)
+    await state.put({
+      ...entry,
+      path,
+      wirePath: path,
+      fileId: `child-${index}`,
+      sha: await sha256(encodeText('same')),
+      size: 4,
+    })
+  }
+  const removed = encodeText('unique-deleted-bytes')
+  await state.put({
+    ...entry,
+    path: 'deleted.bin',
+    wirePath: 'deleted.bin',
+    fileId: 'deleted',
+    sha: await sha256(removed),
+    size: removed.length,
+  })
+  await fs.writeAtomic('deleted.bin', removed, 10)
+  for (let index = 0; index < 32; index++)
+    await fs.move(`old/child-${index}.md`, `renamed/child-${index}.md`)
+  await fs.remove('deleted.bin')
+  await fs.writeAtomic('created/inside.md', encodeText('new'), 11)
+  await fs.writeAtomic('added.md', encodeText('new'), 11)
+  await fs.writeAtomic('edited.md', encodeText('new'), 11)
+  ;(fs as FileSystem).listDirectories = async function* () {
+    yield { path: 'renamed', identity: 'old-inode', mtime: 10 }
+    yield { path: 'created', identity: 'new-inode', mtime: 11 }
+  }
+  await state.setMeta(
+    'v2-directories',
+    JSON.stringify({
+      directories: [
+        {
+          file_id: 'old-directory',
+          version_id: 'old-version',
+          path: 'old',
+          kind: 'directory',
+          mtime: 10,
+          identity: 'old-inode',
+          localPath: 'old',
+        },
+      ],
+      removals: [],
+    })
+  )
+  const directoryOps: V2CommitOp[] = []
+  const scope = { kind: 'folder' as const, id: 'root', path: '/' }
+  const token = encodeAccessToken({
+    v: 1,
+    address: 'https://local.test',
+    key: 'k'.repeat(43),
+    scope,
+  })
+  const directoryClient = new V2EngineClient(token, {
+    fetch: async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/v2/connection')
+        return Response.json({
+          protocol: 2,
+          token_id: 'local',
+          space_id: 'space',
+          scope,
+          status: 'active',
+          limits: { max_file_bytes: 10000000, quota_bytes: null },
+        })
+      if (url.pathname === '/v2/commit' && init?.method === 'POST') {
+        const op = (JSON.parse(String(init.body)) as { ops: V2CommitOp[] }).ops[0]!
+        directoryOps.push(op)
+        const seq = 10 + directoryOps.length
+        return Response.json({
+          cursor: seq,
+          results: [
+            {
+              status: 'applied',
+              file_id: 'file_id' in op ? op.file_id : 'new-directory',
+              version_id: `directory-${seq}`,
+              seq,
+              path: op.op === 'mkdir' ? op.path : op.op === 'move_directory' ? op.to_path : 'old',
+              sha: null,
+              size: 0,
+              mtime: 11,
+            },
+          ],
+        })
+      }
+      throw new Error(`unexpected ${init?.method} ${url.pathname}`)
+    },
+  })
+  await directoryClient.prepare(fs, state, undefined, undefined, true)
+  await directoryClient.syncDirectories()
+  expect(directoryOps.map((op) => op.op)).toEqual(['move_directory', 'mkdir'])
+  const read = fs.read.bind(fs)
+  let contentReads = 0
+  fs.read = async (path) => {
+    contentReads++
+    return read(path)
+  }
+  const published: string[] = []
+  const client = {
+    locallyPublishedDirectorySeqs: () => directoryClient.locallyPublishedDirectorySeqs(),
+    hasBlob: async () => true,
+    commitRaw: async (
+      ops: Array<{
+        op: string
+        file_id?: string
+        path?: string
+        to_path?: string
+        sha?: string
+        size?: number
+        mtime?: number
+      }>
+    ) => {
+      published.push(...ops.map((op) => op.op))
+      return {
+        replayed: false,
+        body: {
+          head_seq: 13,
+          results: ops.map((op) => ({
+            status: 'applied',
+            file_id: op.file_id ?? op.path ?? '',
+            version_id: 'sent',
+            seq: 13,
+            path: op.to_path ?? op.path ?? '',
+            sha: op.sha ?? null,
+            size: op.size ?? 0,
+            mtime: op.mtime ?? 10,
+          })),
+        },
+      }
+    },
+  } as unknown as EngineClient
+  const result = await reconciliationScan(fs, state, all, 12, undefined, undefined, true, client)
+  expect(result.reconciliation).toBeNull()
+  expect(result.found.hashes.size).toBeLessThan(32)
+  expect(contentReads).toBeLessThan(32)
+  const found = await scan(fs, state, all, { known: result.found })
+  expect(found.ops).toContainEqual(expect.objectContaining({ op: 'delete', file_id: 'deleted' }))
+  await push(client, fs, state, found, { expected: new ExpectedWrites() })
+  expect(published).toContain('delete')
+})
+
+it('still requests review when another device advanced between local directory commits', async () => {
+  const { fs, state } = await fixture()
+  await fs.remove('N.bin')
+  const client = {
+    locallyPublishedDirectorySeqs: () => new Set([11, 13]),
+    versions: async () => [{ version_id: 'old-version' }],
+  } as unknown as EngineClient
+  const result = await reconciliationScan(fs, state, all, 13, undefined, undefined, true, client)
+  expect(result.reconciliation?.phase).toBe('requested')
+})
+
+it('still requests review for an old local profile without live publication receipts', async () => {
+  const { fs, state } = await fixture()
+  await fs.remove('N.bin')
+  const client = {
+    locallyPublishedDirectorySeqs: () => new Set<number>(),
+    versions: async () => [{ version_id: 'old-version' }],
+  } as unknown as EngineClient
+  const result = await reconciliationScan(fs, state, all, 12, undefined, undefined, true, client)
+  expect(result.reconciliation?.phase).toBe('requested')
 })
 
 it('protects a backdated binary divergence even beside unchanged files with backdated timestamps', async () => {
