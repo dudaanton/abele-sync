@@ -134,9 +134,15 @@ export function registerV2SyncRoutes(app: FastifyInstance, deps: AppDeps) {
       q.limit
     )
   })
-  app.post('/v2/commit', async (request) =>
+  app.post('/v2/commit', async (request, reply) =>
     commitWithToken(
-      { ...deps, ...accessDeps(deps, request) },
+      {
+        ...deps,
+        ...accessDeps(deps, request),
+        onCommitBase: (cursor) => {
+          reply.header('abele-commit-base', cursor)
+        },
+      },
       bearerKey(request),
       V2CommitRequestSchema.parse(request.body).ops,
       z.string().min(1).max(200).parse(request.headers['idempotency-key'])

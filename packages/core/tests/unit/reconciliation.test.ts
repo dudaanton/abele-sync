@@ -218,21 +218,24 @@ it('keeps an offline folder rename, new folder and file deletion out of review a
         const op = (JSON.parse(String(init.body)) as { ops: V2CommitOp[] }).ops[0]!
         directoryOps.push(op)
         const seq = 10 + directoryOps.length
-        return Response.json({
-          cursor: seq,
-          results: [
-            {
-              status: 'applied',
-              file_id: 'file_id' in op ? op.file_id : 'new-directory',
-              version_id: `directory-${seq}`,
-              seq,
-              path: op.op === 'mkdir' ? op.path : op.op === 'move_directory' ? op.to_path : 'old',
-              sha: null,
-              size: 0,
-              mtime: 11,
-            },
-          ],
-        })
+        return Response.json(
+          {
+            cursor: seq,
+            results: [
+              {
+                status: 'applied',
+                file_id: 'file_id' in op ? op.file_id : 'new-directory',
+                version_id: `directory-${seq}`,
+                seq,
+                path: op.op === 'mkdir' ? op.path : op.op === 'move_directory' ? op.to_path : 'old',
+                sha: null,
+                size: 0,
+                mtime: 11,
+              },
+            ],
+          },
+          { headers: { 'abele-commit-base': String(seq - 1) } }
+        )
       }
       throw new Error(`unexpected ${init?.method} ${url.pathname}`)
     },

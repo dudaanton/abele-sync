@@ -4,7 +4,7 @@ import { createUser } from '../../src/access/tokens.js'
 import { v2Server, type V2Server } from '../helpers/v2Server.js'
 import { V2SyncClient } from '../helpers/v2SyncClient.js'
 import { hasPgTestDb } from '../helpers/tempDb.js'
-import { V2IssueTokenResponseSchema } from '@abele/sync-protocol'
+import { V2IssueTokenResponseSchema, V2CommitResponseSchema } from '@abele/sync-protocol'
 
 for (const dialect of ['sqlite', 'pg'] as const) {
   describe.skipIf(dialect === 'pg' && !hasPgTestDb)(`unified v2 sync (${dialect})`, () => {
@@ -37,6 +37,57 @@ for (const dialect of ['sqlite', 'pg'] as const) {
         directory: mkdir.results[0]!,
       }
     }
+    it('reports the atomic directory transaction boundary, including descendants, no-ops and replay', async () => {
+      const { owner, directory } = await setup()
+      if (directory.status === 'rejected') throw new Error('directory missing')
+      await owner.create('Shared/a.md', 'a')
+      await owner.create('Shared/b.md', 'b')
+      const base = (await owner.manifest()).cursor
+      const ops = [
+        {
+          op: 'move_directory',
+          file_id: directory.file_id,
+          base_version_id: directory.version_id,
+          to_path: 'Moved',
+        },
+      ]
+      const request = () =>
+        owner.request('/commit', 'POST', { ops }, { 'idempotency-key': 'range-move' })
+      const first = await request()
+      expect(first.headers.get('abele-commit-base')).toBe(String(base))
+      const body = V2CommitResponseSchema.parse(await first.json())
+      expect(body.cursor - base).toBe(3)
+      await owner.commit([{ op: 'mkdir', path: 'After' }])
+      const replay = await request()
+      expect(replay.headers.get('abele-commit-base')).toBe(String(base))
+      expect(await replay.json()).toEqual(body)
+      const current = (await owner.manifest()).cursor
+      const adopted = await owner.request(
+        '/commit',
+        'POST',
+        { ops: [{ op: 'mkdir', path: 'After' }] },
+        { 'idempotency-key': 'adopted-directory' }
+      )
+      expect(adopted.headers.get('abele-commit-base')).toBe(String(current))
+      expect(V2CommitResponseSchema.parse(await adopted.json()).cursor).toBe(current)
+      // Legacy cached answers have no transaction boundary. Keep their wire body exact.
+      const receipt = await server!.db
+        .selectFrom('idempotency')
+        .select(['actor_id', 'response'])
+        .where('key', '=', 'range-move')
+        .executeTakeFirstOrThrow()
+      const cached = JSON.parse(receipt.response)
+      delete cached.commit_base
+      await server!.db
+        .updateTable('idempotency')
+        .set({ response: JSON.stringify(cached) })
+        .where('actor_id', '=', receipt.actor_id)
+        .where('key', '=', 'range-move')
+        .execute()
+      const legacy = await request()
+      expect(legacy.headers.get('abele-commit-base')).toBeNull()
+      expect(await legacy.json()).toEqual(body)
+    })
     it('D-011 stores host-specific file and directory names unchanged on the wire', async () => {
       const { owner } = await setup()
       const names = [

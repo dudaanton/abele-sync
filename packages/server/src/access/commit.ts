@@ -163,7 +163,8 @@ export async function authorizeOp(
 /** ONE authorization boundary around the retained engine and directory operations.
  * Credential checks, replay, visibility and all outputs share the engine transaction. */
 export async function commitWithToken(
-  deps: CommitDeps & AccessDeps,
+  // The boundary is response metadata; the strict V2 JSON body stays unchanged.
+  deps: CommitDeps & AccessDeps & { onCommitBase?: (cursor: number) => void },
   key: string,
   ops: V2CommitOp[],
   idempotencyKey?: string,
@@ -176,6 +177,7 @@ export async function commitWithToken(
 ): Promise<V2CommitResponse> {
   let principal = await authenticateToken(deps, key)
   let processed = 0
+  let commitBase = 0
   const directoryDeletes = new Map<string, string>()
   let keyed: KeyedRun | undefined
   if (idempotencyKey !== undefined) {
@@ -194,7 +196,11 @@ export async function commitWithToken(
         )
         .digest('hex'),
       ttlMs: 0,
-      answer: (response) => ({ cursor: response.head_seq, results: response.results }),
+      answer: (response) => ({
+        cursor: response.head_seq,
+        results: response.results,
+        commit_base: commitBase,
+      }),
       filed: false,
     }
   }
@@ -235,6 +241,7 @@ export async function commitWithToken(
               throw new Error('engine output escaped the authorized scope; roll back the batch')
           }
           processed = await headSeqOf(ctx.trx, ctx.vaultId)
+          commitBase = processed
         },
         authorize: async (ctx, op) => {
           directoryDeletes.clear()
@@ -423,10 +430,20 @@ export async function commitWithToken(
         )
       }
     )
+    deps.onCommitBase?.(commitBase)
     return { cursor: response.head_seq, results: response.results }
   } catch (error) {
     if (error instanceof Replay) {
-      return JSON.parse(error.response) as V2CommitResponse
+      const cached = JSON.parse(error.response) as V2CommitResponse & { commit_base?: number }
+      const base = cached.commit_base
+      if (
+        typeof base === 'number' &&
+        Number.isSafeInteger(base) &&
+        base >= 0 &&
+        base <= cached.cursor
+      )
+        deps.onCommitBase?.(base)
+      return { cursor: cached.cursor, results: cached.results }
     }
     throw error
   }

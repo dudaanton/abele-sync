@@ -93,7 +93,7 @@ export interface EngineClient {
   ): Promise<void>
   scanLocal?(fs: FileSystem, signal?: AbortSignal, changed?: ReadonlySet<string>): Promise<void>
   syncDirectories?(): Promise<void>
-  /** Sequence numbers of directory operations acknowledged to this live client. */
+  /** Sequence numbers proved by directory transaction receipts in this live client. */
   locallyPublishedDirectorySeqs?(): ReadonlySet<number>
   finishPull?(): Promise<void>
   /** Durable per-directory refusals suppress requests for the entire subtree until

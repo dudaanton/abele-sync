@@ -148,11 +148,15 @@ export class V2EngineClient implements EngineClient {
           json: { ops },
           ...idempotency(key),
         })
-        const results = (
-          await this.http.decode(V2CommitResponseSchema, response, 'POST', '/v2/commit')
-        ).results
-        for (const result of results)
-          if (result.status === 'applied') this.publishedDirectorySeqs.add(result.seq)
+        const body = await this.http.decode(V2CommitResponseSchema, response, 'POST', '/v2/commit')
+        const results = body.results
+        // Result sequences omit implicit parents and moved descendants, and an
+        // adopted mkdir can return another writer's version. Only the transaction
+        // boundary proves which advances this request actually authored.
+        const rawBase = response.headers.get('abele-commit-base')
+        const base = rawBase !== null && /^(0|[1-9][0-9]*)$/.test(rawBase) ? Number(rawBase) : NaN
+        if (Number.isSafeInteger(base) && base <= body.cursor)
+          for (let seq = base + 1; seq <= body.cursor; seq++) this.publishedDirectorySeqs.add(seq)
         return results
       },
       signal,

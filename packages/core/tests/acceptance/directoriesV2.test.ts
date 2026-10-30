@@ -4,6 +4,76 @@ import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import { lstat, mkdir, rename, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
+it.each(['local', 'remote-edit', 'remote-mkdir', 'restored-profile'] as const)(
+  'handles an offline deletion after a 32-file directory move and mkdir (%s)',
+  async (mode) => {
+    const f = await acceptanceFixture()
+    try {
+      const a = f.devices[0]!
+      for (let index = 0; index < 32; index++)
+        await a.write(`old/child-${index}.md`, `child ${index}\n`)
+      await a.write('edited.md', 'before\n')
+      await a.write('deleted.bin', 'unique deleted bytes')
+      await a.sync('server-1')
+      await a.restart()
+      await a.fs.moveDirectory('old', 'renamed')
+      await a.write('created/inside.md', 'new inside\n')
+      await a.write('added.md', 'new standalone\n')
+      await a.write('edited.md', 'after\n')
+      await a.delete('deleted.bin')
+      if (mode === 'remote-edit') {
+        const b = f.devices[1]!
+        await b.sync('server-1')
+        await b.write('old/child-1.md', 'another device edited this child\n')
+        await b.sync('server-1')
+      }
+      if (mode === 'remote-mkdir') {
+        const b = f.devices[1]!
+        await b.sync('server-1')
+        await b.fs.mkdir('created')
+        await b.sync('server-1')
+      }
+      const { client, state } = a.connection('server-1').binding
+      const cursor = await state.getCursor()
+      // Resume at the boundary after directory receipts, before the file cycle has settled.
+      await client.prepare!(a.fs, state)
+      await client.syncDirectories!()
+      expect((await client.state()).head_seq - cursor).toBeGreaterThan(32)
+      if (mode === 'restored-profile') await a.restart()
+      await a.sync('server-1')
+      const { engine } = a.connection('server-1').binding
+      if (mode === 'local') {
+        expect(engine.status.reconciliation).toBeNull()
+        expect(engine.status.heldDeletes).toBe(0)
+      } else {
+        expect(engine.status.reconciliation?.phase).toBe('review')
+        // The divergent moved child also remains held in the remote-edit case.
+        expect(engine.status.heldDeletes).toBe(mode === 'remote-edit' ? 2 : 1)
+      }
+      const server = new V2SyncClient(f.roots[0]!.token)
+      const items = (await server.manifest()).items
+      const paths = items.map((item) => item.path)
+      expect(paths.includes('deleted.bin')).toBe(mode !== 'local')
+      expect(paths).not.toContain('old')
+      expect(paths.filter((path) => path.startsWith('renamed/'))).toHaveLength(
+        mode === 'remote-edit' ? 33 : 32
+      )
+      if (mode === 'remote-edit') {
+        const variants = items.filter((item) => item.path.startsWith('renamed/child-1'))
+        const texts = await Promise.all(
+          variants.map(async (item) => (await server.content(item.file_id)).toString())
+        )
+        expect(texts).toContain('another device edited this child\n')
+        expect(texts).toContain('child 1\n')
+      }
+      expect(paths).toContain('created/inside.md')
+      expect(paths).toContain('added.md')
+    } finally {
+      await f.close()
+    }
+  }
+)
+
 it('preserves server files when a canonical directory or file gets a new local inode', async () => {
   const f = await acceptanceFixture()
   try {
