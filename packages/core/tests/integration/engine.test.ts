@@ -267,7 +267,11 @@ describe('the engine over the device facet', () => {
     const d = device(vault, {}, fs)
     for (let i = 0; i < 1000; i++) await d.write(`notes/${i}.md`, `uploaded ${i}`)
     const read = vi.spyOn(fs, 'read')
-    await d.engine.sync()
+    const found = await scan(fs, d.state, { excluded: () => false })
+    await push(d.client, fs, d.state, found, {
+      expected: new ExpectedWrites(),
+      concurrency: 16,
+    })
     // Scan, upload source, and publication check each read once; acknowledgement needs none.
     expect(read).toHaveBeenCalledTimes(3000)
     expect((await d.state.get('notes/999.md'))?.ctime).toBeDefined()
@@ -333,13 +337,20 @@ describe('the engine over the device facet', () => {
     const fs = new TrustedIndexFileSystem()
     const d = device(vault, {}, fs)
     const ops: CommitOp[] = []
-    for (let i = 0; i < 1000; i++)
-      ops.push({
-        op: 'create',
-        path: `notes/${i}.md`,
-        ...(await blob(vault.client, `downloaded ${i}`)),
-        mtime: 1000,
-      })
+    for (let at = 0; at < 1000; at += 32)
+      ops.push(
+        ...(await Promise.all(
+          Array.from({ length: Math.min(32, 1000 - at) }, async (_, offset) => {
+            const i = at + offset
+            return {
+              op: 'create' as const,
+              path: `notes/${i}.md`,
+              ...(await blob(vault.client, `downloaded ${i}`)),
+              mtime: 1000,
+            }
+          })
+        ))
+      )
     for (let i = 0; i < ops.length; i += 100) await seed(vault.client, ops.slice(i, i + 100))
     const read = vi.spyOn(fs, 'read')
     await pull(d.client, fs, d.state, {

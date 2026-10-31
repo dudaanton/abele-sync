@@ -7,7 +7,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
-import { bytesFor, ctimeOfVerifiedIdentity, settledStat, verifiedCtime } from './apply.js'
+import { bytesFor, ctimeOfVerifiedIdentity } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
@@ -40,10 +40,17 @@ import { sourceRecreation, sourceRecreationKey } from './sourceRecreation.js'
  * What the target of a change turned out to be: free to write, held, or already the bytes —
  * with the stat those bytes were hashed under, which is what adopting the file records.
  */
-type Target = { free: FileInfo | null; removed?: true } | 'held' | 'aside' | { have: FileInfo }
+type Target =
+  | { free: FileInfo | null; removed?: true }
+  | 'held'
+  | 'aside'
+  | { have: FileInfo; verified: FileInfo | null }
 
 const sameStat = (a: FileInfo | null, b: FileInfo | null): boolean =>
   a === null || b === null ? a === b : a.size === b.size && a.mtime === b.mtime
+
+const sameIndexedStat = (a: FileInfo | null, b: FileInfo | null): boolean =>
+  sameStat(a, b) && (a === null || b === null || a.ctime === b.ctime)
 
 /** The disk half of one pull: the adapters and the options it runs over. */
 export class PullPlacer {
@@ -173,14 +180,27 @@ export class PullPlacer {
     }
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
-    const sha = (await fingerprintFile(this.fs, pending.target, this.hash)).sha
+    const fingerprint = await fingerprintFile(this.fs, pending.target, this.hash)
+    const sha = fingerprint.sha
     // The rename landed, but the following write did not. Keep its exact intent so
     // recovery can replace only the proven old base at the new target.
     if (sha !== change.sha && pending.from !== null && pending.base?.sha === sha) return false
-    if (sha !== change.sha || have.size !== change.size) return notWritten()
+    if (sha !== change.sha || fingerprint.size !== have.size || have.size !== change.size)
+      return notWritten()
     if (!installed) return notWritten()
-    if (!sameStat(have, await this.fs.stat(pending.target))) return notWritten()
-    return this.remember(change, change.sha, pending.target, have, pending.from, entry)
+    const after = await this.fs.stat(pending.target)
+    if (!sameStat(have, after)) return notWritten()
+    return this.remember(
+      change,
+      change.sha,
+      pending.target,
+      have,
+      pending.from,
+      entry,
+      null,
+      undefined,
+      sameIndexedStat(have, after) ? have : null
+    )
   }
 
   /** A deferred path may adopt bytes already present, but never mutate the filesystem. */
@@ -225,15 +245,18 @@ export class PullPlacer {
       (await this.edited(occupant))
     )
       return false
-    const sha = (await fingerprintFile(this.fs, target, this.hash)).sha
+    const fingerprint = await fingerprintFile(this.fs, target, this.hash)
+    const sha = fingerprint.sha
     if (
       sha !== change.sha ||
+      fingerprint.size !== before.size ||
       (!newest && entry !== null && sha !== entry.sha) ||
       (!newest && occupant !== null && occupant.fileId !== entry?.fileId && sha !== occupant.sha) ||
       (!newest && (await this.unclassified(target, sha)))
     )
       return false
-    if (!sameStat(before, await this.fs.stat(target))) return false
+    const after = await this.fs.stat(target)
+    if (!sameStat(before, after)) return false
     // Absence observed before hashing is not authority to retire the old row:
     // a save can recreate the source while that observation is returning.
     if (from !== null && (await this.fs.stat(from)) !== null) {
@@ -254,7 +277,9 @@ export class PullPlacer {
       before,
       from,
       entry,
-      newest && pending === null ? occupant : null
+      newest && pending === null ? occupant : null,
+      undefined,
+      sameIndexedStat(before, after) ? before : null
     )
   }
 
@@ -511,16 +536,25 @@ export class PullPlacer {
       return this.streamPlace(change, sha, entry, target, from, firstTarget, beforeFrom, local)
     }
     if (entry !== null && (await this.edited(entry, target))) return false
-    const movedBase =
+    const movedBasePossible =
       pending !== null &&
       !pending.stageId &&
       entry !== null &&
       from !== null &&
       pending.from === from &&
       beforeFrom === null &&
-      firstTarget !== null &&
-      (await fingerprintFile(this.fs, target, this.hash)).sha === entry.sha &&
-      sameStat(firstTarget, await this.fs.stat(target))
+      firstTarget !== null
+    const movedBaseFingerprint = movedBasePossible
+      ? await fingerprintFile(this.fs, target, this.hash)
+      : null
+    const movedBaseCandidate =
+      movedBasePossible &&
+      movedBaseFingerprint?.sha === entry?.sha &&
+      movedBaseFingerprint?.size === firstTarget?.size
+    const movedBaseAfter = movedBaseCandidate ? await this.fs.stat(target) : null
+    const movedBase = movedBaseCandidate && sameStat(firstTarget, movedBaseAfter)
+    const movedBaseVerified =
+      movedBase && sameIndexedStat(firstTarget, movedBaseAfter) ? firstTarget : null
     const state = movedBase
       ? { free: firstTarget }
       : await this.clear(target, from, change, sha, firstTarget)
@@ -546,7 +580,17 @@ export class PullPlacer {
       if (from !== null) {
         if (entry === null || !(await this.clearPath(from, entry))) return false
       }
-      return this.remember(change, sha, target, state.have, from, entry)
+      return this.remember(
+        change,
+        sha,
+        target,
+        state.have,
+        from,
+        entry,
+        null,
+        undefined,
+        state.verified
+      )
     }
 
     // The bytes before anything on the disk moves: a server whose blob is not what it says
@@ -656,6 +700,7 @@ export class PullPlacer {
         have.mtime === entry.mtime
       if (current) {
         wrote = { size: entry.size, mtime: entry.mtime }
+        placed = movedBaseVerified
       } else {
         bytes ??= await this.bytesOf(sha, fetched, local)
         if (bytes === null) return false
@@ -1054,9 +1099,11 @@ export class PullPlacer {
     if (this.opts.filter.excluded(change.path, there.size)) return 'aside'
     try {
       if (await this.unclassified(target, sha)) return 'held'
-      return (await fingerprintFile(this.fs, target, this.hash)).sha === sha
-        ? { have: there }
-        : 'held'
+      const found = await fingerprintFile(this.fs, target, this.hash)
+      if (found.sha !== sha || found.size !== there.size) return 'held'
+      const after = await this.fs.stat(target)
+      if (!sameStat(there, after)) return 'held'
+      return { have: there, verified: sameIndexedStat(there, after) ? there : null }
     } catch {
       // It was there a moment ago and cannot be read now: leave it to the next pull.
       return 'held'
@@ -1067,8 +1114,8 @@ export class PullPlacer {
    * Record what is now on disk. The size and mtime are the disk's own: when the bytes were
    * written they are the change's, and when the file was left where it was they are what
    * it still has — either way the next scan compares them against a `stat` and finds them.
-   * Unless the disk answers with something other than `wrote` and other bytes than `sha`:
-   * that is an edit that landed after the write, and `settledStat` keeps it visible.
+   * If a later identity differs from the verified observation, keep ctime unset so
+   * reconciliation can check the file again without another content read here.
    */
   private async remember(
     change: ChangeItem,
@@ -1079,20 +1126,15 @@ export class PullPlacer {
     base: StateEntry | null,
     freshReplacement: StateEntry | null = null,
     liveStage?: AtomicStage,
-    placed?: FileInfo | null
+    verifiedObservation: FileInfo | null = null
   ): Promise<boolean> {
     await this.settlement()
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
     const have =
-      placed === undefined
-        ? await settledStat(this.fs, target, sha, wrote, this.hash)
-        : placed?.size === wrote.size && placed.mtime === wrote.mtime
-          ? placed
-          : wrote
-    const ctime =
-      placed === undefined
-        ? await verifiedCtime(this.fs, target, sha, have, this.hash)
-        : await ctimeOfVerifiedIdentity(this.fs, target, placed, have)
+      verifiedObservation?.size === wrote.size && verifiedObservation.mtime === wrote.mtime
+        ? verifiedObservation
+        : wrote
+    const ctime = await ctimeOfVerifiedIdentity(this.fs, target, verifiedObservation, have)
     const stageId = await this.pending.stageId(change)
     const receiptId = await this.pending.receiptId(change)
     let recorded = false

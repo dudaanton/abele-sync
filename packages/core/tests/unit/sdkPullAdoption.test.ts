@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { SimScheduler } from '../sim/scheduler.js'
+import { PullPlacer } from '../../src/pullPlace.js'
 import {
   ExpectedWrites,
   MemoryFileSystem,
@@ -30,45 +31,59 @@ const source = (bytes: Uint8Array): ChunkSource => ({
   close: async () => {},
 })
 
-it('certifies an equal adopted file from its one verified content read', async () => {
-  class TrustedFileSystem extends MemoryFileSystem {
-    readonly trustedIndexIdentities = true
-    override async stat(path: string) {
-      const info = await super.stat(path)
-      return info && { ...info, ctime: Number(await this.fileIdentity(path)) }
+it.each([false, true])(
+  'uses one adoption fingerprint and leaves changed indexed identity uncertified (drift=%s)',
+  async (drift) => {
+    class TrustedFileSystem extends MemoryFileSystem {
+      readonly trustedIndexIdentities = true
+      ctime = 7
+      override async read(path: string) {
+        const bytes = await super.read(path)
+        if (drift) this.ctime = 8
+        return bytes
+      }
+      async fingerprint(path: string) {
+        const bytes = await this.read(path)
+        return {
+          size: bytes.length,
+          sha: await sha256(bytes),
+          mtime: 1000,
+          generation: (await this.fileIdentity(path)) ?? '',
+        }
+      }
+      override async stat(path: string) {
+        const info = await super.stat(path)
+        return info && { ...info, ctime: this.ctime }
+      }
     }
+    const fs = new TrustedFileSystem()
+    const state = new MemoryStateStore()
+    const bytes = new TextEncoder().encode('already installed')
+    const sha = await sha256(bytes)
+    await fs.writeAtomic('note.md', bytes, 1000)
+    const change: ChangeItem = {
+      seq: 1,
+      file_id: 'file',
+      version_id: 'version',
+      path: 'note.md',
+      prev_path: null,
+      op: 'create',
+      kind: 'note',
+      sha,
+      size: bytes.length,
+      mtime: 1000,
+      actor: { kind: 'system', id: 'test', name: 'test' },
+      at: '',
+    }
+    const read = vi.spyOn(fs, 'read')
+    const fingerprint = vi.spyOn(fs, 'fingerprint')
+    const placer = new PullPlacer({ getBlob: async () => bytes }, fs, state, options(), sha256)
+    expect(await placer.adoptExisting(change, null, true)).toBe(true)
+    expect(fingerprint).toHaveBeenCalledOnce()
+    expect(read).toHaveBeenCalledOnce()
+    expect((await state.get('note.md'))?.ctime).toBe(drift ? undefined : fs.ctime)
   }
-  const fs = new TrustedFileSystem()
-  const state = new MemoryStateStore()
-  const bytes = new TextEncoder().encode('already installed')
-  const sha = await sha256(bytes)
-  await fs.writeAtomic('note.md', bytes, 1000)
-  const change: ChangeItem = {
-    seq: 1,
-    file_id: 'file',
-    version_id: 'version',
-    path: 'note.md',
-    prev_path: null,
-    op: 'create',
-    kind: 'note',
-    sha,
-    size: bytes.length,
-    mtime: 1000,
-    actor: { kind: 'system', id: 'test', name: 'test' },
-    at: '',
-  }
-  const read = vi.spyOn(fs, 'read')
-  const placer = new (await import('../../src/pullPlace.js')).PullPlacer(
-    { getBlob: async () => bytes },
-    fs,
-    state,
-    options(),
-    sha256
-  )
-  expect(await placer.adoptExisting(change, null, true)).toBe(true)
-  expect(read).toHaveBeenCalledOnce()
-  expect((await state.get('note.md'))?.ctime).toBe((await fs.stat('note.md'))?.ctime)
-})
+)
 
 it('applies a feed page before requesting the next page, then adopts an equal move target', async () => {
   const fs = new MemoryFileSystem(),
