@@ -7,7 +7,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
-import { bytesFor, settledStat, verifiedCtime } from './apply.js'
+import { bytesFor, ctimeOfVerifiedIdentity, settledStat, verifiedCtime } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
@@ -618,6 +618,7 @@ export class PullPlacer {
 
     // What the file will be once this is done: as it was, or exactly what gets written.
     let wrote: { size: number; mtime: number }
+    let placed: FileInfo | null = null
     checkCancellation(this.opts.signal)
     try {
       if (from !== null && (await this.fs.stat(from)) !== null) {
@@ -689,6 +690,7 @@ export class PullPlacer {
           return false
         }
         wrote = { size: bytes.length, mtime: change.mtime ?? 0 }
+        placed = await this.fs.stat(target)
       }
     } catch (error) {
       // Operational failure can follow installation (for example its durability
@@ -699,7 +701,7 @@ export class PullPlacer {
       this.opts.log?.(`pull: ${target} cannot be written: ${(error as Error).message}`)
       return false
     }
-    return this.remember(change, sha, target, wrote, from, entry)
+    return this.remember(change, sha, target, wrote, from, entry, null, undefined, placed)
   }
 
   private async streamPlace(
@@ -801,7 +803,8 @@ export class PullPlacer {
         from,
         entry,
         null,
-        stage
+        stage,
+        await this.fs.stat(target)
       )
       if (
         !remembered &&
@@ -1075,12 +1078,21 @@ export class PullPlacer {
     from: string | null,
     base: StateEntry | null,
     freshReplacement: StateEntry | null = null,
-    liveStage?: AtomicStage
+    liveStage?: AtomicStage,
+    placed?: FileInfo | null
   ): Promise<boolean> {
     await this.settlement()
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
-    const have = await settledStat(this.fs, target, sha, wrote, this.hash)
-    const ctime = await verifiedCtime(this.fs, target, sha, have, this.hash)
+    const have =
+      placed === undefined
+        ? await settledStat(this.fs, target, sha, wrote, this.hash)
+        : placed?.size === wrote.size && placed.mtime === wrote.mtime
+          ? placed
+          : wrote
+    const ctime =
+      placed === undefined
+        ? await verifiedCtime(this.fs, target, sha, have, this.hash)
+        : await ctimeOfVerifiedIdentity(this.fs, target, placed, have)
     const stageId = await this.pending.stageId(change)
     const receiptId = await this.pending.receiptId(change)
     let recorded = false

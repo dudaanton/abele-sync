@@ -213,7 +213,7 @@ export async function push(
 ): Promise<PushReport> {
   const report = (await resumeJournal(client, fs, state, opts)) ?? emptyReport()
   if (report.reconciliationRequired) return report
-  const pusher = new Pusher(client, fs, state, opts, report, scan.diskPaths)
+  const pusher = new Pusher(client, fs, state, opts, report, scan.diskPaths, scan)
   await pusher.refresh(scan)
   const newKey = opts.keys ?? (() => crypto.randomUUID())
   const sources = sourcesFromScan(fs, scan, state)
@@ -455,7 +455,8 @@ class Pusher {
     private readonly opts: ResumeOptions,
     private readonly report: PushReport,
     /** wirePath → the on-disk spelling, as the scan found it; empty on a replay. */
-    diskPaths: Map<string, string>
+    diskPaths: Map<string, string>,
+    scan?: ScanResult
   ) {
     this.hash = opts.hash ?? sha256
     this.transferBudget = opts.transferBudget ?? new TransferBudget()
@@ -463,7 +464,16 @@ class Pusher {
     this.refused = opts.refused ?? new Map()
     const disk = new PushDisk(fs, state, opts, this.hash, diskPaths)
     this.planner = new VerdictPlanner(client, fs, state, opts, this.hash, this.concurrency, disk)
-    this.recorder = new VerdictRecorder(fs, state, opts, report, this.hash, this.refused, disk)
+    this.recorder = new VerdictRecorder(
+      fs,
+      state,
+      opts,
+      report,
+      this.hash,
+      this.refused,
+      disk,
+      scan
+    )
   }
 
   async receipt(key: string, row: RetainedReceipt): Promise<void> {

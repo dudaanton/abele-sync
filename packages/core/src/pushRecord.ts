@@ -4,11 +4,12 @@ import {
   type CommitOpResult,
   type ErrorCode,
 } from '@abele/sync-protocol'
-import { settledStat, verifiedCtime, writeExpected } from './apply.js'
+import { ctimeOfVerifiedIdentity, settledStat, writeExpected } from './apply.js'
 import { EngineError } from './errors.js'
 import { scanHintKey } from './scanHints.js'
 import { touchesDeferred } from './defer.js'
-import type { FileSystem } from './fs.js'
+import type { FileInfo, FileSystem } from './fs.js'
+import type { ScanResult } from './scanner.js'
 import { inTheWay, sentBy, type Content, type PushDisk } from './pushDisk.js'
 import type { PushReport, Refusal, ResumeOptions } from './pusher.js'
 import type { Aside, Verdicts } from './pushVerdicts.js'
@@ -36,7 +37,8 @@ export class VerdictRecorder {
     private readonly report: PushReport,
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly refused: Map<string, Refusal>,
-    private readonly disk: PushDisk
+    private readonly disk: PushDisk,
+    private readonly scan?: ScanResult
   ) {}
 
   withState(state: StateStore): VerdictRecorder {
@@ -47,7 +49,8 @@ export class VerdictRecorder {
       this.report,
       this.hash,
       this.refused,
-      this.disk.withState(state)
+      this.disk.withState(state),
+      this.scan
     )
   }
 
@@ -183,9 +186,16 @@ export class VerdictRecorder {
       if (sent === null) {
         throw new EngineError('protocol', `nothing on this disk to record for ${result.path}`)
       }
-      await this.remember(target, result, sent.sha, sent.size, sent.mtime, false)
+      const observed =
+        this.scan?.verified?.has(result.path) &&
+        this.scan.hashes.get(result.path) === sent.sha &&
+        this.scan.diskPaths.get(result.path) === target
+          ? this.scan.infos.get(result.path)
+          : undefined
+      await this.remember(target, result, sent.sha, sent.size, sent.mtime, false, observed)
     } else {
       const stage = verdicts.stages.get(at)
+      let placed: FileInfo | undefined
       if (stage !== undefined) {
         if (!(await this.disk.untouched(op, sent, target))) {
           await stage.discard()
@@ -201,6 +211,7 @@ export class VerdictRecorder {
           this.opts.expected.clear(target)
           throw error
         }
+        placed = (await this.fs.stat(target)) ?? undefined
         await stage.discard()
         verdicts.stages.delete(at)
       }
@@ -223,8 +234,9 @@ export class VerdictRecorder {
           this.count(result)
           return
         }
+        placed = (await this.fs.stat(target)) ?? undefined
       }
-      await this.remember(target, result, incoming, result.size, result.mtime, true)
+      await this.remember(target, result, incoming, result.size, result.mtime, true, placed)
     }
 
     this.count(result)
@@ -376,12 +388,17 @@ export class VerdictRecorder {
     sha: string,
     size: number,
     mtime: number,
-    fromDisk: boolean
+    fromDisk: boolean,
+    observed?: FileInfo | null
   ): Promise<void> {
     const have = fromDisk
-      ? await settledStat(this.fs, target, sha, { size, mtime }, this.hash)
+      ? observed === undefined
+        ? await settledStat(this.fs, target, sha, { size, mtime }, this.hash)
+        : observed?.size === size && observed.mtime === mtime
+          ? observed
+          : { size, mtime }
       : { size, mtime }
-    const ctime = await verifiedCtime(this.fs, target, sha, have, this.hash)
+    const ctime = await ctimeOfVerifiedIdentity(this.fs, target, observed, have)
     await this.state.put({
       path: target,
       wirePath: result.path,

@@ -7,8 +7,7 @@ import {
 } from '@abele/sync-protocol'
 import type { EngineClient } from './engineClient.js'
 import type { ExpectedWrites } from './echo.js'
-import type { FileSystem, FileVersion } from './fs.js'
-import { fingerprintFile } from './fs.js'
+import { fingerprintFile, type FileInfo, type FileSystem, type FileVersion } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 
 /**
@@ -236,6 +235,27 @@ export async function verifiedCtime(
       after.mtime === before.mtime &&
       after.ctime === before.ctime
       ? before.ctime
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Keep the indexed identity only while it still names bytes verified at this observation. */
+export async function ctimeOfVerifiedIdentity(
+  fs: FileSystem,
+  path: string,
+  observed: FileInfo | null | undefined,
+  recorded: { size: number; mtime: number }
+): Promise<number | undefined> {
+  if (!fs.trustedIndexIdentities || observed?.ctime === undefined) return undefined
+  if (observed.size !== recorded.size || observed.mtime !== recorded.mtime) return undefined
+  try {
+    const now = await fs.stat(path)
+    return now?.size === observed.size &&
+      now.mtime === observed.mtime &&
+      now.ctime === observed.ctime
+      ? observed.ctime
       : undefined
   } catch {
     return undefined
