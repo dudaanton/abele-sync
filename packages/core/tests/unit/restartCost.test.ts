@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { encodeText, MemoryFileSystem, MemoryStateStore, scan, sha256 } from '../../src/index.js'
 import { reconciliationScan } from '../../src/reconciliation.js'
-import { verifiedCtime } from '../../src/apply.js'
+import { ctimeOfVerifiedIdentity, verifiedCtime } from '../../src/apply.js'
 
 const count = 33_000
 
@@ -109,6 +109,23 @@ it('does not record ctime for bytes that fail content verification', async () =>
       { size: 4, mtime: 1 },
       sha256
     )
+  ).toBeUndefined()
+})
+
+it('does not certify ctime when identity changes after verified placement', async () => {
+  const fs = new TrustedIndexFileSystem()
+  fs.stat = async (path) => {
+    const info = await MemoryFileSystem.prototype.stat.call(fs, path)
+    return info && { ...info, ctime: fs.listedCtime }
+  }
+  await fs.writeAtomic('note.md', encodeText('same'), 1)
+  const placed = await fs.stat('note.md')
+  fs.listedCtime = 8
+  expect(
+    await ctimeOfVerifiedIdentity(fs, 'note.md', placed, { size: 4, mtime: 1 })
+  ).toBeUndefined()
+  expect(
+    await ctimeOfVerifiedIdentity(fs, 'note.md', placed, { size: 4, mtime: 2 })
   ).toBeUndefined()
 })
 

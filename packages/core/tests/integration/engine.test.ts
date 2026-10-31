@@ -261,6 +261,18 @@ describe('the engine over the device facet', () => {
     expect(read).not.toHaveBeenCalled()
   })
 
+  it('does not read 1,000 uploaded files again to certify ctime', async () => {
+    const vault = await ownVault('upload-ctime-scale')
+    const fs = new TrustedIndexFileSystem()
+    const d = device(vault, {}, fs)
+    for (let i = 0; i < 1000; i++) await d.write(`notes/${i}.md`, `uploaded ${i}`)
+    const read = vi.spyOn(fs, 'read')
+    await d.engine.sync()
+    // Scan, upload source, and publication check each read once; acknowledgement needs none.
+    expect(read).toHaveBeenCalledTimes(3000)
+    expect((await d.state.get('notes/999.md'))?.ctime).toBeDefined()
+  })
+
   it('keeps an unverified cached hash eligible for reconciliation after push', async () => {
     const vault = await ownVault('cached-ctime')
     const fs = new TrustedIndexFileSystem()
@@ -314,6 +326,29 @@ describe('the engine over the device facet', () => {
     )
     expect(found.found.ops).toEqual([])
     expect(read).not.toHaveBeenCalled()
+  })
+
+  it('does not read 1,000 installed files again to certify ctime', async () => {
+    const vault = await ownVault('download-ctime-scale')
+    const fs = new TrustedIndexFileSystem()
+    const d = device(vault, {}, fs)
+    const ops: CommitOp[] = []
+    for (let i = 0; i < 1000; i++)
+      ops.push({
+        op: 'create',
+        path: `notes/${i}.md`,
+        ...(await blob(vault.client, `downloaded ${i}`)),
+        mtime: 1000,
+      })
+    for (let i = 0; i < ops.length; i += 100) await seed(vault.client, ops.slice(i, i + 100))
+    const read = vi.spyOn(fs, 'read')
+    await pull(d.client, fs, d.state, {
+      filter: { excluded: () => false },
+      dirty: new Set(),
+      expected: new ExpectedWrites(),
+    })
+    expect(read).not.toHaveBeenCalled()
+    expect((await d.state.get('notes/999.md'))?.ctime).toBeDefined()
   })
 
   it('syncs on the seq frame a server commit sends, and ignores the echo of its own write', async () => {
