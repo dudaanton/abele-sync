@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest'
+import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { SimScheduler } from '../sim/scheduler.js'
 import {
@@ -27,6 +28,46 @@ const source = (bytes: Uint8Array): ChunkSource => ({
   },
   assertUnchanged: async () => {},
   close: async () => {},
+})
+
+it('certifies an equal adopted file from its one verified content read', async () => {
+  class TrustedFileSystem extends MemoryFileSystem {
+    readonly trustedIndexIdentities = true
+    override async stat(path: string) {
+      const info = await super.stat(path)
+      return info && { ...info, ctime: Number(await this.fileIdentity(path)) }
+    }
+  }
+  const fs = new TrustedFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new TextEncoder().encode('already installed')
+  const sha = await sha256(bytes)
+  await fs.writeAtomic('note.md', bytes, 1000)
+  const change: ChangeItem = {
+    seq: 1,
+    file_id: 'file',
+    version_id: 'version',
+    path: 'note.md',
+    prev_path: null,
+    op: 'create',
+    kind: 'note',
+    sha,
+    size: bytes.length,
+    mtime: 1000,
+    actor: { kind: 'system', id: 'test', name: 'test' },
+    at: '',
+  }
+  const read = vi.spyOn(fs, 'read')
+  const placer = new (await import('../../src/pullPlace.js')).PullPlacer(
+    { getBlob: async () => bytes },
+    fs,
+    state,
+    options(),
+    sha256
+  )
+  expect(await placer.adoptExisting(change, null, true)).toBe(true)
+  expect(read).toHaveBeenCalledOnce()
+  expect((await state.get('note.md'))?.ctime).toBe((await fs.stat('note.md'))?.ctime)
 })
 
 it('applies a feed page before requesting the next page, then adopts an equal move target', async () => {
