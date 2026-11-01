@@ -11,6 +11,7 @@ it('ships only deployment and current-state reference documents', () => {
     'core-v2-engine.md',
     'deploy.md',
     'external-file-cli-state.md',
+    'large-file-pulls.md',
     'local-paths.md',
     'operator.md',
     'protocol-v2.md',
@@ -46,6 +47,8 @@ it('ships one compose example with a digest-pinned PostgreSQL image', () => {
 
 it('keeps only scripts used by package commands or automated tests', () => {
   expect(readdirSync(resolve(root, 'scripts')).sort()).toEqual([
+    'bigfile-cost.bench.ts',
+    'bigfile-cost.config.ts',
     'lease-cost.bench.ts',
     'lease-cost.config.ts',
     'query-cost-analysis.d.mts',
@@ -58,4 +61,6 @@ it('keeps only scripts used by package commands or automated tests', () => {
   const { scripts } = JSON.parse(read('package.json'))
   expect(scripts['bench:lease-cost']).toContain('--config scripts/lease-cost.config.ts')
   expect(read('scripts/lease-cost.config.ts')).toContain("include: ['scripts/lease-cost.bench.ts']")
+  expect(scripts['bench:bigfile-cost']).toContain('--config scripts/bigfile-cost.config.ts')
+  expect(read('scripts/bigfile-cost.config.ts')).toContain("include: ['scripts/bigfile-cost.bench.ts']")
 })
