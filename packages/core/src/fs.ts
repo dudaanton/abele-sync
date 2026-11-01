@@ -89,6 +89,26 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
   listChildren?(
     parent: string
   ): Promise<Array<{ path: string; kind: 'file' | 'directory'; identity?: string }>>
+  /** Optional owner-trusted index lookup for hosts with listChildren fallback.
+   * Each answer is current in the host index,
+   * not necessarily on disk: writes not yet indexed are the same accepted gap as
+   * trustedIndexIdentities. Never reuse an answer after structural index changes.
+   * lookup receives an exact physical directory ('' for root) and one NFC name;
+   * return ALL immediate children with the same protocol caseKey(name), retaining
+   * exact vault-relative spellings and directory identities when available.
+   * [] proves indexed absence; undefined means unindexed/hidden/unsupported and
+   * requires the ordinary enumeration fallback. No content reads are permitted.
+   * lstat is a fresh, contained, non-following disk probe, independent of the index.
+   * Directory identities must use the same representation in lookup and lstat. */
+  readonly trustedPathCandidates?: {
+    lookup(
+      directory: string,
+      name: string
+    ): Promise<Array<{ path: string; kind: 'file' | 'directory'; identity?: string }> | undefined>
+    lstat(
+      path: string
+    ): Promise<{ kind: 'file' | 'directory' | 'symlink' | 'other'; identity?: string } | null>
+  }
   /** A definitive per-path refusal may throw AbeleError (quota_exceeded, leaves_scope,
    * invalid_path, too_large, scripts_forbidden, path_taken, case_collision or forbidden).
    * Ordinary I/O errors must retain their error type and abort the run. */

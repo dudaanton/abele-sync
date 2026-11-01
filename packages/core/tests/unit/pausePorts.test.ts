@@ -11,6 +11,7 @@ const ports = {
   conditionalOwnership: 'read',
   conditionalCapture: 'read',
   trustedIndexIdentities: 'read',
+  trustedPathCandidates: 'read',
   pathKey: 'read',
   conditionalFile: 'effect',
   installedFile: 'read',

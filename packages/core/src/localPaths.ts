@@ -135,7 +135,8 @@ export class LocalPaths {
     let inventory: Promise<LocalPaths> | undefined
     return (path) => {
       const key = wirePath(path)
-      if (fs.listChildren || !mayHaveAliases(key)) return LocalPaths.forFile(fs, key, state)
+      if (fs.trustedPathCandidates || fs.listChildren || !mayHaveAliases(key))
+        return LocalPaths.forFile(fs, key, state)
       return (inventory ??= LocalPaths.read(fs, state))
     }
   }
@@ -165,7 +166,7 @@ export class LocalPaths {
     // ASCII has no alternate canonical spellings except K, ; and `.
     // No raw inventory can change the spelling otherwise.
     // Keep loading persisted directory holds even on this fast path.
-    if (!mayHaveAliases(key)) {
+    if (!fs.trustedPathCandidates && !mayHaveAliases(key)) {
       const result = new LocalPaths()
       if (state) await result.loadDirectoryHolds(state)
       return result
@@ -174,21 +175,44 @@ export class LocalPaths {
   }
   /** Recheck only ancestors on capable hosts; portable adapters retain the safe fallback. */
   static async forPath(fs: FileSystem, path: string, state?: StateStore): Promise<LocalPaths> {
+    const indexed = fs.trustedPathCandidates
     if (!fs.listChildren) return LocalPaths.read(fs, state)
     const result = new LocalPaths()
     const segments = wirePath(path).split('/')
-    const work = new ScanWork(state ? scanScheduling(state) : {})
+    const scheduling = state ? scanScheduling(state) : {}
+    const work = new ScanWork(scheduling)
     let parent = ''
     for (let n = 0; n < segments.length; n++) {
-      for (const child of await fs.listChildren(parent)) {
+      checkCancellation(scheduling.signal)
+      const candidates = indexed ? await indexed.lookup(parent, segments[n]!) : undefined
+      // Unsupported components retain the full physical-spelling fallback.
+      const children = candidates ?? (await fs.listChildren(parent))
+      checkCancellation(scheduling.signal)
+      for (const child of children) {
         const checkpoint = work.step()
         if (checkpoint) await checkpoint
         result.add(child)
       }
       const prefix = segments.slice(0, n + 1).join('/')
       const matches = result.entries.get(prefix) ?? []
+      if (indexed && matches.length === 0 && n < segments.length - 1) {
+        const physical = (parent ? parent + '/' : '') + segments[n]!
+        const live = await indexed.lstat(physical)
+        checkCancellation(scheduling.signal)
+        if (live !== null)
+          throw new AbeleError('path_taken', `directory changed outside the index: ${physical}`)
+      }
       if (matches.length !== 1 || matches[0]!.kind !== 'directory') break
-      parent = matches[0]!.path
+      const directory = matches[0]!
+      if (indexed) {
+        const live = await indexed.lstat(directory.path)
+        checkCancellation(scheduling.signal)
+        if (live?.kind !== 'directory')
+          throw new AbeleError('path_taken', `not a real directory: ${directory.path}`)
+        if (directory.identity !== undefined && directory.identity !== live.identity)
+          throw new AbeleError('path_taken', `directory identity changed: ${directory.path}`)
+      }
+      parent = directory.path
     }
     if (state) await result.loadDirectoryHolds(state)
     return result

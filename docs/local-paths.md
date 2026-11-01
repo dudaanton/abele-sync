@@ -10,6 +10,61 @@ only the affected ancestors. Hosts without that port use a complete inventory as
 fallback. Enumeration must retain normalization twins, including empty directories and
 file/directory aliases. Existing host containment and write guards still apply.
 
+## Optional trusted indexed path lookup
+
+Hosts with `listChildren` may add this capability to their `FileSystem` (all paths
+are vault relative):
+
+```ts
+readonly trustedPathCandidates?: {
+  lookup(directory: string, name: string): Promise<Array<{
+    path: string
+    kind: 'file' | 'directory'
+    identity?: string
+  }> | undefined>
+  lstat(path: string): Promise<{
+    kind: 'file' | 'directory' | 'symlink' | 'other'
+    identity?: string
+  } | null>
+}
+```
+
+`directory` is the exact physical parent spelling (`''` means root). `name` is one
+NFC path component. Return every immediate child whose name has the same protocol
+`caseKey` as `name`, including case and canonical aliases and file/directory twins.
+Each returned `path` is the exact full physical spelling, not just the basename.
+Directory identities, when available, must be comparable with the `lstat` identity.
+An empty array means indexed absence. Return `undefined` for hidden/unindexed
+parents or whenever the host cannot answer from its trusted index. Core then uses
+`listChildren` for that component. Hosts without `listChildren` continue to use the
+existing full inventory fallback and do not use this capability. Errors remain
+errors; they do not mean absence.
+
+This is an explicit owner trust choice: lookup reflects the current **host index**,
+not necessarily the current disk. A host write not yet indexed is the accepted gap,
+just as indexed file rows with matching size/mtime/ctime are trusted under
+`trustedIndexIdentities`. A watcher notification is not required to reach core
+before an index update becomes visible to the next lookup. Core does not retain
+lookup answers across calls. Hosts should maintain per-directory canonical/case
+maps on entry create/rename/remove; child content changes do not change membership
+and need not rebuild those maps. Lookup must avoid sibling enumeration and content
+reads to provide work independent of folder width.
+
+`lstat` is a separate cheap, fresh disk probe. It must enforce vault containment,
+inspect without following symlinks, report a missing path as `null`, and report the
+live kind and identity independently of the trusted index. Core probes directory
+components and refuses a missing/replaced/non-directory ancestor, including a
+symlink hidden behind a stale index. An indexed identity must still equal the live
+identity. Existing conditional mutation and containment checks remain required;
+this lookup does not authorize a write after a later ancestor change.
+
+Migration is additive: implement both methods in the capability object to opt in.
+Existing hosts, persisted state, server versions, and wire formats need no changes.
+Hosts that omit the capability retain the existing enumeration behavior. A host
+may initially return `undefined` for some directories and enable indexed lookup
+only for the directories its index covers. The plugin must implement this port
+on the filesystem adapter supplied to core to gain the indexed path benefit.
+
 The `v2-directories` metadata document now writes `schemaVersion: 2`. Directory `path`
 remains the server NFC path; `localPath` records the physical spelling. Successful old
 records are refreshed by directory identity without resetting their IDs or cursor.
