@@ -62,5 +62,7 @@ it('keeps only scripts used by package commands or automated tests', () => {
   expect(scripts['bench:lease-cost']).toContain('--config scripts/lease-cost.config.ts')
   expect(read('scripts/lease-cost.config.ts')).toContain("include: ['scripts/lease-cost.bench.ts']")
   expect(scripts['bench:bigfile-cost']).toContain('--config scripts/bigfile-cost.config.ts')
-  expect(read('scripts/bigfile-cost.config.ts')).toContain("include: ['scripts/bigfile-cost.bench.ts']")
+  expect(read('scripts/bigfile-cost.config.ts')).toContain(
+    "include: ['scripts/bigfile-cost.bench.ts']"
+  )
 })

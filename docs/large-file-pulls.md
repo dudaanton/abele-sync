@@ -40,7 +40,8 @@ new clients stream suffixes from older servers as well. The server accepts one
 arbitrary-size valid HTTP range; the 1 MiB limit belongs to client stage reads,
 not the server's range parser.
 
-The explicit benchmark is `scripts/bigfile-cost.config.ts`; it is excluded from
+Run the explicit benchmark with `npm run bench:bigfile-cost`. Its configuration
+is `scripts/bigfile-cost.config.ts`; it is excluded from
 normal test runs. It measures 256 MiB by default and records every request,
 durable append, fsync, write, and seal/install fingerprint. Set
 `BIGFILE_BENCH_MIB=1` only for an infrastructure smoke check.
