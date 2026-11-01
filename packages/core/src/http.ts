@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { EngineError, HttpError } from './errors.js'
 import { ExternalStateError } from './external/state.js'
 import { MAX_CHUNK_BYTES, type ChunkSource, type ContentIdentity } from './streaming.js'
+import { downloadSource } from './downloadSource.js'
 
 /**
  * The transport under the client (see `client.ts`): one request made, its token and its query
@@ -27,7 +28,7 @@ export interface ClientOptions {
   userAgent?: string
   /** Above this, `putBlob` uploads in parts rather than in one request. */
   simpleUploadBytes?: number
-  /** Inactivity ceiling for strict ranges; progress resets it (default 30 seconds). */
+  /** Network read inactivity ceiling; progress resets it (default 30 seconds). */
   transferStallMs?: number
 }
 
@@ -231,6 +232,21 @@ export class Http {
         cause
       )
     }
+  }
+
+  /** Stream immutable content from the durable offset, retaining bounded chunks. */
+  openDownload(path: string, expected: ContentIdentity, init: SendInit = {}): ChunkSource {
+    return downloadSource(
+      expected.size,
+      (offset, signal) =>
+        this.send('GET', path, {
+          ...init,
+          signal,
+          headers: { ...init.headers, range: `bytes=${offset}-${expected.size - 1}` },
+        }),
+      init.signal,
+      this.opts.transferStallMs
+    )
   }
 
   /** Immutable content, one strict range at a time; ownership belongs to the caller. */

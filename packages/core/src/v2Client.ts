@@ -797,7 +797,7 @@ export class V2EngineClient implements EngineClient {
     expected: import('./streaming.js').ContentIdentity,
     signal?: AbortSignal
   ) {
-    return this.http.openRange(`/v2/files/${encodeURIComponent(fileId)}/content`, expected, {
+    return this.http.openDownload(`/v2/files/${encodeURIComponent(fileId)}/content`, expected, {
       query: { version_id: versionId },
       ...(signal === undefined ? {} : { signal }),
     })

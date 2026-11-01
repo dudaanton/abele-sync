@@ -20,6 +20,9 @@ import { AbeleError } from '@abele/sync-protocol'
  * A wrong master key does not decrypt to rubbish: the tag check fails.
  */
 export class BlobStore {
+  // Bounded proofs for immutable opened envelopes. A rename, write, or timestamp
+  // change requires authentication again; neither a sha nor a pathname is proof.
+  private readonly authenticated = new Map<string, string>()
   constructor(
     readonly dir: string,
     private readonly masterKey: Buffer
@@ -262,9 +265,10 @@ export class BlobStore {
     return bytes.subarray(from, to)
   }
 
-  /** Authenticate before exposing any plaintext, then replay the same opened envelope.
-   * AES-GCM authenticates the whole envelope, so ranges require a bounded first pass.
-   * The store only replaces envelopes by rename; the open handle pins that version.
+  /** Authenticate before exposing any plaintext, then seek in the same opened envelope.
+   * AES-GCM authenticates the whole envelope: a cold range needs one bounded pass.
+   * A bounded identity proof reuses that pass only for an unchanged file. The
+   * store replaces envelopes by rename; the open handle pins that version.
    */
   async openRange(sha: string, start = 0, end?: number): Promise<Readable> {
     let handle: FileHandle
@@ -276,8 +280,11 @@ export class BlobStore {
       throw error
     }
     try {
-      const stats = await handle.stat()
-      const size = stats.size - SEAL_OVERHEAD
+      const stats = await handle.stat({ bigint: true })
+      const proof = (value: typeof stats) =>
+        [value.dev, value.ino, value.size, value.mtimeNs, value.ctimeNs].join(':')
+      const identity = proof(stats)
+      const size = Number(stats.size) - SEAL_OVERHEAD
       if (size < 0) throw new AbeleError('internal', `blob ${sha} has a truncated envelope`)
       const readExact = async (offset: number, length: number) => {
         const bytes = Buffer.alloc(length)
@@ -291,7 +298,7 @@ export class BlobStore {
         return bytes
       }
       const header = await readExact(0, HEADER_BYTES)
-      const tag = await readExact(stats.size - TAG_BYTES, TAG_BYTES)
+      const tag = await readExact(Number(stats.size) - TAG_BYTES, TAG_BYTES)
       if (!header.subarray(0, MAGIC.length).equals(MAGIC))
         throw new AbeleError('internal', `blob ${sha} is not an envelope this server wrote`)
       const makeDecipher = () => {
@@ -303,34 +310,55 @@ export class BlobStore {
         decipher.setAuthTag(tag)
         return decipher
       }
-      const auth = makeDecipher()
-      const hash = createHash('sha256')
-      for (let offset = 0; offset < size; offset += 64 * 1024)
-        hash.update(
-          auth.update(await readExact(HEADER_BYTES + offset, Math.min(64 * 1024, size - offset)))
-        )
-      try {
-        hash.update(auth.final())
-      } catch {
-        throw new AbeleError('internal', `blob ${sha} could not be decrypted`)
+      if (this.authenticated.get(sha) !== identity) {
+        const auth = makeDecipher()
+        const hash = createHash('sha256')
+        for (let offset = 0; offset < size; offset += 64 * 1024)
+          hash.update(
+            auth.update(await readExact(HEADER_BYTES + offset, Math.min(64 * 1024, size - offset)))
+          )
+        try {
+          hash.update(auth.final())
+        } catch {
+          throw new AbeleError('internal', `blob ${sha} could not be decrypted`)
+        }
+        if (hash.digest('hex') !== sha)
+          throw new AbeleError('internal', `blob ${sha} has a digest mismatch`)
+        if (proof(await handle.stat({ bigint: true })) !== identity)
+          throw new AbeleError('internal', `blob ${sha} changed during authentication`)
+        this.authenticated.delete(sha)
+        this.authenticated.set(sha, identity)
+        if (this.authenticated.size > 128)
+          this.authenticated.delete(this.authenticated.keys().next().value!)
       }
-      if (hash.digest('hex') !== sha)
-        throw new AbeleError('internal', `blob ${sha} has a digest mismatch`)
       const from = Math.max(0, Math.min(start, size))
       const to = Math.max(from, Math.min((end ?? size - 1) + 1, size))
+      if (proof(await handle.stat({ bigint: true })) !== identity)
+        throw new AbeleError('internal', `blob ${sha} changed before streaming`)
+      const key = this.keyFor(sha)
       const stream = Readable.from(
         (async function* () {
           try {
-            const decipher = makeDecipher()
-            for (let offset = 0; offset < size; offset += 64 * 1024) {
+            if (from === to) return
+            // GCM encrypts with CTR starting at nonce || 2. Authentication above
+            // covers the whole envelope; CTR can now seek without decrypting
+            // either the prefix or suffix outside the requested range.
+            const aligned = Math.floor(from / 16) * 16
+            const counter = Buffer.alloc(16)
+            header.copy(counter, 0, MAGIC.length)
+            counter.writeUInt32BE(2 + aligned / 16, 12)
+            const decipher = createDecipheriv('aes-256-ctr', key, counter)
+            for (let offset = aligned; offset < to; offset += 64 * 1024) {
               const bytes = decipher.update(
-                await readExact(HEADER_BYTES + offset, Math.min(64 * 1024, size - offset))
+                await readExact(HEADER_BYTES + offset, Math.min(64 * 1024, to - offset))
               )
               const left = Math.max(0, from - offset)
               const right = Math.min(bytes.length, to - offset)
               if (right > left) yield bytes.subarray(left, right)
             }
             decipher.final()
+            if (proof(await handle.stat({ bigint: true })) !== identity)
+              throw new AbeleError('internal', `blob ${sha} changed during streaming`)
           } finally {
             await handle.close()
           }
