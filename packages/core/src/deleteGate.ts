@@ -52,16 +52,24 @@ export class DeleteGate {
       reconciliation && reconciliation.phase !== 'complete'
         ? { count: 1, floor: 1, share: 0 }
         : (this.ctx.deleteGuard ?? DEFAULT_DELETE_GUARD)
-    const before = new Set((await this.ctx.holds.list()).map((one) => one.fileId))
+    const before = await work.set(await work.map(await this.ctx.holds.list(), (one) => one.fileId))
     const recent = await this.ctx.holds.recent(this.ctx.now(), this.deleteWindow())
-    const { send, held, inScope } = judgeDeletes(ops, entries, this.ctx.filter, confirmed, guard, {
-      sticky: before,
-      recent,
-    })
+    const { send, held, inScope } = await judgeDeletes(
+      ops,
+      entries,
+      this.ctx.filter,
+      confirmed,
+      guard,
+      {
+        sticky: before,
+        recent,
+      },
+      work
+    )
     // A held file back on the disk leaves the hold with no decision. If a walk passed over a
     // change to one, the next run walks the vault again so that change arrives.
-    const now = new Set(held.map((one) => one.fileId))
-    const left = [...before].some((id) => !now.has(id) && !confirmed.has(id))
+    const now = await work.set(await work.map(held, (one) => one.fileId))
+    const left = (await work.collect(before, (id) => !now.has(id) && !confirmed.has(id))).length > 0
     if (left && (await this.ctx.holds.noted())) {
       await this.ctx.holds.setNoted(false)
       this.ctx.rewind()
@@ -87,8 +95,9 @@ export class DeleteGate {
    * decision, since there is nothing left to decide about them.
    */
   async release(fileIds: readonly string[]): Promise<void> {
-    const settled = new Set(fileIds)
-    const rest = (await this.ctx.holds.list()).filter((one) => !settled.has(one.fileId))
+    const work = new ScanWork({ yieldTask: scanScheduling(this.ctx.state).yieldTask })
+    const settled = await work.set(fileIds)
+    const rest = await work.collect(await this.ctx.holds.list(), (one) => !settled.has(one.fileId))
     await this.ctx.holds.record(rest)
     if (rest.length === 0) await this.ctx.holds.setNoted(false)
     this.ctx.onHeld(rest.length)
@@ -100,7 +109,13 @@ export class DeleteGate {
     confirmed: ReadonlySet<string>,
     state: StateStore = this.ctx.state
   ): Promise<void> {
-    const count = ops.filter((op) => op.op === 'delete' && !confirmed.has(op.file_id)).length
+    const work = new ScanWork({ yieldTask: scanScheduling(this.ctx.state).yieldTask })
+    let count = 0
+    for (const op of ops) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (op.op === 'delete' && !confirmed.has(op.file_id)) count++
+    }
     await this.ctx.holds.tally(this.ctx.now(), count, this.deleteWindow(), state)
   }
 
@@ -116,16 +131,19 @@ export class DeleteGate {
    * file back on this disk by now keeps its entry: there is nothing to bring back for it.
    */
   async putBack(decision: DeleteDecision): Promise<void> {
+    const work = new ScanWork(scanScheduling(this.ctx.state))
     let dropped = 0
     for (const fileId of decision.fileIds) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const entry = await this.ctx.state.byFileId(fileId)
       if (entry === null || (await this.ctx.fs.stat(entry.path)) !== null) continue
       await this.ctx.state.delete(entry.path)
       dropped++
     }
     // Only the files decided about leave the hold; the rest wait for a decision of their own.
-    const decided = new Set(decision.fileIds)
-    const rest = (await this.ctx.holds.list()).filter((one) => !decided.has(one.fileId))
+    const decided = await work.set(decision.fileIds)
+    const rest = await work.collect(await this.ctx.holds.list(), (one) => !decided.has(one.fileId))
     await this.ctx.holds.record(rest)
     // The walk this rewinds to brings every change a walk passed over, too.
     await this.ctx.holds.setNoted(false)

@@ -23,15 +23,42 @@ export interface Sources {
 /** Where the scan found each sha. The scan hashed those very bytes, so it is the best index. */
 export function sourcesFromScan(fs: FileSystem, scan: ScanResult, state?: StateStore): Sources {
   const paths = new Map<string, string>()
-  for (const [wirePath, sha] of scan.hashes) {
-    if (!paths.has(sha)) paths.set(sha, scan.diskPaths.get(wirePath) ?? wirePath)
-  }
+  const bySha = new Map<string, string[]>()
+  const work = new ScanWork(scanScheduling(state ?? fs))
+  const source = sourcesAt(fs, paths)
+  let indexing: Promise<void> | undefined
+  const ready = () =>
+    (indexing ??= (async () => {
+      for (const [wirePath, sha] of scan.hashes) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        const path = scan.diskPaths.get(wirePath) ?? wirePath
+        if (!paths.has(sha)) paths.set(sha, path)
+        const bucket = bySha.get(sha)
+        if (bucket) bucket.push(path)
+        else bySha.set(sha, [path])
+      }
+    })())
   return {
-    ...sourcesAt(fs, paths),
+    ...(source.open
+      ? {
+          open: async (sha: string) => {
+            await ready()
+            return source.open!(sha)
+          },
+        }
+      : {}),
+    bytes: async (sha) => {
+      await ready()
+      return source.bytes(sha)
+    },
     invalidate: async (sha) => {
-      for (const [path, digest] of scan.hashes)
-        if (digest === sha)
-          await state?.setMeta?.(scanHintKey(scan.diskPaths.get(path) ?? path), null)
+      await ready()
+      for (const path of bySha.get(sha) ?? []) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        await state?.setMeta?.(scanHintKey(path), null)
+      }
     },
   }
 }
@@ -48,10 +75,16 @@ export async function sourcesFromOps(
 ): Promise<Sources> {
   const work = new ScanWork(scanScheduling(state))
   const moved = new Map<string, string>()
-  for (const op of ops) if (op.op === 'move') moved.set(op.file_id, op.to_path)
+  for (const op of ops) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    if (op.op === 'move') moved.set(op.file_id, op.to_path)
+  }
 
   const paths = new Map<string, string>()
   for (const op of ops) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (!('sha' in op) || paths.has(op.sha)) continue
     if (op.op === 'create') {
       paths.set(op.sha, op.path)

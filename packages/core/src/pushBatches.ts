@@ -1,3 +1,4 @@
+import { ScanWork, runSteps } from './scanWork.js'
 import type { CommitOp, JoinPrefer } from '@abele/sync-protocol'
 
 /**
@@ -9,9 +10,31 @@ import type { CommitOp, JoinPrefer } from '@abele/sync-protocol'
 export const PUSH_BATCH_LIMITS = { operations: 100, bytes: 8 * 1024 * 1024 } as const
 
 /** The ops, with every create carrying the side a joining device chose, if it chose one. */
-export function preferring(ops: CommitOp[], prefer: JoinPrefer | undefined): CommitOp[] {
+export function preferring(ops: CommitOp[], prefer: JoinPrefer | undefined): CommitOp[]
+export function preferring(
+  ops: CommitOp[],
+  prefer: JoinPrefer | undefined,
+  work: ScanWork
+): Promise<CommitOp[]>
+export function preferring(
+  ops: CommitOp[],
+  prefer: JoinPrefer | undefined,
+  work?: ScanWork
+): CommitOp[] | Promise<CommitOp[]> {
+  const steps = preferenceSteps(ops, prefer)
+  return work ? runSteps(steps, work) : runSteps(steps)
+}
+function* preferenceSteps(
+  ops: CommitOp[],
+  prefer: JoinPrefer | undefined
+): Generator<void, CommitOp[]> {
   if (prefer === undefined) return ops
-  return ops.map((op) => (op.op === 'create' ? { ...op, prefer } : op))
+  const out: CommitOp[] = []
+  for (const op of ops) {
+    yield
+    out.push(op.op === 'create' ? { ...op, prefer } : op)
+  }
+  return out
 }
 
 /**
@@ -26,12 +49,20 @@ export function preferring(ops: CommitOp[], prefer: JoinPrefer | undefined): Com
  * scan hands them over, so a rename that came with an edit is drawn up to sit directly
  * behind its move first; everything else keeps the order it had.
  */
-export function batches(ops: CommitOp[]): CommitOp[][] {
-  const paired = pairUp(ops)
+export function batches(ops: CommitOp[]): CommitOp[][]
+export function batches(ops: CommitOp[], work: ScanWork): Promise<CommitOp[][]>
+export function batches(ops: CommitOp[], work?: ScanWork): CommitOp[][] | Promise<CommitOp[][]> {
+  const steps = batchSteps(ops)
+  return work ? runSteps(steps, work) : runSteps(steps)
+}
+
+function* batchSteps(ops: CommitOp[]): Generator<void, CommitOp[][]> {
+  const paired = yield* pairUp(ops)
   const out: CommitOp[][] = []
   let batch: CommitOp[] = [],
     bytes = 0
   for (let at = 0; at < paired.length;) {
+    yield
     const group = paired.slice(at, at + (isPair(paired[at], paired[at + 1]) ? 2 : 1))
     const size = group.reduce((sum, op) => sum + ('size' in op ? op.size : 0), 0)
     if (
@@ -56,14 +87,16 @@ export function batches(ops: CommitOp[]): CommitOp[][] {
  * reordered across anything it depends on: a modify only ever moves earlier, and only to a
  * place after the move of its own file, which the scan already put before every modify.
  */
-function pairUp(ops: CommitOp[]): CommitOp[] {
+function* pairUp(ops: CommitOp[]): Generator<void, CommitOp[]> {
   const modifies = new Map<string, number>()
   for (const [at, op] of ops.entries()) {
+    yield
     if (op.op === 'modify' && !modifies.has(op.file_id)) modifies.set(op.file_id, at)
   }
   const drawn = new Set<number>()
   const out: CommitOp[] = []
   for (const [at, op] of ops.entries()) {
+    yield
     if (!drawn.has(at)) out.push(op)
     if (op.op !== 'move') continue
     const mate = modifies.get(op.file_id)

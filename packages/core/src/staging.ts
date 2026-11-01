@@ -1,3 +1,4 @@
+import { chain, ScanWork, scanScheduling } from './scanWork.js'
 import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
 import { transact } from './stateTransaction.js'
@@ -50,24 +51,32 @@ export interface DeferredKept {
 }
 
 /** The staged records split by whether their current version is one the host showed. */
-function byShown(
+async function byShown(
   list: Staged[],
-  shown: ReadonlySet<string> | null
-): { act: Staged[]; unshown: Staged[] } {
+  shown: ReadonlySet<string> | null,
+  work: ScanWork
+): Promise<{ act: Staged[]; unshown: Staged[] }> {
   if (shown === null) return { act: list, unshown: [] }
   return {
-    act: list.filter(({ change }) => shown.has(change.version_id)),
-    unshown: list.filter(({ change }) => !shown.has(change.version_id)),
+    act: await work.collect(list, ({ change }) => shown.has(change.version_id)),
+    unshown: await work.collect(list, ({ change }) => !shown.has(change.version_id)),
   }
 }
 
 /** Whether one of the ops committed was for this staged change's file. */
-function sentFor(sent: readonly CommitOp[], change: ChangeItem, entry: StateEntry | null): boolean {
-  return sent.some((op) =>
-    op.op === 'create'
-      ? op.path === change.path || op.path === entry?.wirePath
-      : op.file_id === change.file_id
-  )
+async function sentIndex(sent: readonly CommitOp[], work: ScanWork) {
+  const paths = new Set<string>(),
+    ids = new Set<string>()
+  for (const op of sent) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    if (op.op === 'create') paths.add(op.path)
+    else ids.add(op.file_id)
+  }
+  return (change: ChangeItem, entry: StateEntry | null) =>
+    ids.has(change.file_id) ||
+    paths.has(change.path) ||
+    (entry !== null && paths.has(entry.wirePath))
 }
 
 /** What the log says of a staged change that went out of date, and why it did. */
@@ -107,7 +116,10 @@ export class Staging {
 
   /** The changes staged, oldest first, as the server gave them. */
   async list(): Promise<ChangeItem[]> {
-    return (await this.records.list()).map((one) => one.change)
+    return new ScanWork(scanScheduling(this.ctx.state)).map(
+      await this.records.list(),
+      (one) => one.change
+    )
   }
 
   count(): Promise<number> {
@@ -129,9 +141,10 @@ export class Staging {
     dirty: Set<string>,
     shown: ReadonlySet<string> | null = null
   ): Promise<DeferredApplied> {
+    const work = new ScanWork(scanScheduling(this.ctx.state))
     await this.settle(null)
-    const { act: list, unshown } = byShown(await this.records.list(), shown)
-    const rest = shown === null ? {} : { unshown: unshown.map((one) => one.change) }
+    const { act: list, unshown } = await byShown(await this.records.list(), shown, work)
+    const rest = shown === null ? {} : { unshown: await work.map(unshown, (one) => one.change) }
     if (unshown.length > 0) {
       this.ctx.log(
         `sync: ${unshown.length} staged changes were not the ones shown, and stay staged`
@@ -139,16 +152,16 @@ export class Staging {
     }
     if (list.length === 0) return { applied: [], skipped: [], ...rest }
     const held = await this.write(list, dirty)
-    const done = list.filter((one) => !held.has(one.change.file_id))
-    const skipped = list.filter((one) => held.has(one.change.file_id))
-    await this.records.drop(done.map((one) => one.change.file_id))
+    const done = await work.collect(list, (one) => !held.has(one.change.file_id))
+    const skipped = await work.collect(list, (one) => held.has(one.change.file_id))
+    await this.records.drop(await work.map(done, (one) => one.change.file_id))
     this.ctx.log(
       `sync: applied ${done.length} staged changes` +
         (skipped.length === 0 ? '' : `; ${skipped.length} changed here since, and go out as edits`)
     )
     return {
-      applied: done.map((one) => one.change.path),
-      skipped: skipped.map((one) => one.change.path),
+      applied: await work.map(done, (one) => one.change.path),
+      skipped: await work.map(skipped, (one) => one.change.path),
       ...rest,
     }
   }
@@ -166,16 +179,18 @@ export class Staging {
     paths: ReadonlySet<string> | null,
     shown: ReadonlySet<string> | null = null
   ): Promise<DeferredKept> {
+    const work = new ScanWork(scanScheduling(this.ctx.state))
     // One out of date is not kept either: its entry already names a later version, and moving it
     // to the staged one would send this disk as a change on a head that is not the head.
     await this.settle(null)
-    const named = (await this.records.list()).filter(
+    const named = await work.collect(
+      await this.records.list(),
       ({ change }) =>
         paths === null ||
         paths.has(change.path) ||
         (change.prev_path !== null && paths.has(change.prev_path))
     )
-    const { act: list, unshown } = byShown(named, shown)
+    const { act: list, unshown } = await byShown(named, shown, work)
     if (unshown.length > 0) {
       this.ctx.log(
         `sync: ${unshown.length} staged changes were not the ones shown, and stay staged`
@@ -184,11 +199,13 @@ export class Staging {
     const kept: Staged[] = []
     const left: Staged[] = []
     for (const one of list) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const outcome = await this.keepOne(one)
       if (outcome === 'kept') kept.push(one)
       else if (outcome === 'left') left.push(one)
     }
-    await this.records.drop([...kept, ...left].map((one) => one.change.file_id))
+    await this.records.drop(await work.map(chain(kept, left), (one) => one.change.file_id))
     if (kept.length > 0)
       this.ctx.log(`sync: keeping this device's copy of ${kept.length} staged files`)
     if (left.length > 0) {
@@ -197,9 +214,9 @@ export class Staging {
       )
     }
     return {
-      kept: kept.map((one) => one.change.path),
-      left: left.map((one) => one.change.path),
-      ...(shown === null ? {} : { unshown: unshown.map((one) => one.change) }),
+      kept: await work.map(kept, (one) => one.change.path),
+      left: await work.map(left, (one) => one.change.path),
+      ...(shown === null ? {} : { unshown: await work.map(unshown, (one) => one.change) }),
     }
   }
 
@@ -209,12 +226,15 @@ export class Staging {
    * or in scope and no longer deferred by the host, so written now as a pull would.
    */
   async tidy(dirty: Set<string>): Promise<boolean> {
+    const work = new ScanWork(scanScheduling(this.ctx.state))
     await this.settle(null)
     const list = await this.records.list()
     if (list.length === 0) return false
     const outOfScope: string[] = []
     const release: Staged[] = []
     for (const one of list) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const { change } = one
       const entry = await this.ctx.state.byFileId(change.file_id)
       const keepsSource =
@@ -240,9 +260,12 @@ export class Staging {
     if (release.length === 0) return false
     const held = await this.write(release, dirty)
     await this.records.drop(
-      release.filter((one) => !held.has(one.change.file_id)).map((one) => one.change.file_id)
+      await work.map(
+        await work.collect(release, (one) => !held.has(one.change.file_id)),
+        (one) => one.change.file_id
+      )
     )
-    return release.some((one) => !held.has(one.change.file_id))
+    return (await work.collect(release, (one) => !held.has(one.change.file_id))).length > 0
   }
 
   /**
@@ -251,16 +274,20 @@ export class Staging {
    * and record go, and there is nothing for the delete guard to count.
    */
   async settleDeletes(ops: CommitOp[]): Promise<CommitOp[]> {
+    const work = new ScanWork(scanScheduling(this.ctx.state))
     const list = await this.records.list()
     if (list.length === 0) return ops
-    const gone = new Set(
-      list
-        .filter(({ change }) => change.op === 'delete' || change.sha === null)
-        .map(({ change }) => change.file_id)
+    const gone = await work.set(
+      await work.map(
+        await work.collect(list, ({ change }) => change.op === 'delete' || change.sha === null),
+        ({ change }) => change.file_id
+      )
     )
     const waiting = new Set<string>()
     const paths = new Set<string>()
     for (const one of list) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const settled = one.settled
       if (settled === undefined) continue
       const here = await this.ctx.fs.stat(settled.path)
@@ -277,6 +304,8 @@ export class Staging {
     const settled: string[] = []
     const send: CommitOp[] = []
     for (const op of ops) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       // This exact local outcome was already settled by a push. Only a new local edit or
       // an explicit staging decision can send it again; restart and missing history cannot.
       if (op.op === 'create' ? paths.has(op.path) : waiting.has(op.file_id)) continue
@@ -325,14 +354,19 @@ export class Staging {
     // A batch still in the journal has not been recorded: the entries of its files are not yet
     // what its answer makes them, so a change staged against that answer is not out of date.
     // The replay records the batch and settles it then.
+    const work = new ScanWork({ yieldTask: scanScheduling(state).yieldTask })
     const journal = await state.getJournal()
+    const journalHas = await sentIndex(journal?.ops ?? [], work)
+    const sentHas = await sentIndex(sent ?? [], work)
     const superseded: string[] = []
     for (const { change, base } of await this.records.list()) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const entry = await state.byFileId(change.file_id)
       if ((entry?.versionId ?? null) === base) continue
-      if (journal !== null && sentFor(journal.ops, change, entry)) continue
+      if (journal !== null && journalHas(change, entry)) continue
       superseded.push(change.file_id)
-      this.ctx.log(supersededLine(change, entry, sent !== null && sentFor(sent, change, entry)))
+      this.ctx.log(supersededLine(change, entry, sent !== null && sentHas(change, entry)))
     }
     await this.records.drop(superseded)
   }
@@ -343,28 +377,26 @@ export class Staging {
    */
   private async write(list: Staged[], dirty: Set<string>): Promise<Set<string>> {
     const { client, fs, state, filter, expected, log } = this.ctx
+    const work = new ScanWork(scanScheduling(state))
     // A missing tracked source is a later local deletion/rename, except when a losing delete
     // already established that absence as the staged outcome. Check again at placement too.
-    const preserveMissing = new Set(
-      list.filter((one) => one.settled?.sha !== null).map((one) => one.change.file_id)
+    const preserveMissing = await work.set(
+      await work.map(
+        await work.collect(list, (one) => one.settled?.sha !== null),
+        (one) => one.change.file_id
+      )
     )
-    const report = await applyStaged(
-      client,
-      fs,
-      state,
-      list.map((one) => one.change),
-      {
-        filter,
-        dirty,
-        expected,
-        log,
-        preserveMissing,
-        onApplied: this.ctx.onApplied,
-        placementConcurrency: this.ctx.placementConcurrency,
-        signal: this.ctx.signal?.(),
-      }
-    )
-    return new Set(report.held.map((change) => change.file_id))
+    const report = await applyStaged(client, fs, state, await work.map(list, (one) => one.change), {
+      filter,
+      dirty,
+      expected,
+      log,
+      preserveMissing,
+      onApplied: this.ctx.onApplied,
+      placementConcurrency: this.ctx.placementConcurrency,
+      signal: this.ctx.signal?.(),
+    })
+    return work.set(await work.map(report.held, (change) => change.file_id))
   }
 
   /**

@@ -1,3 +1,4 @@
+import { chain, ScanWork, runSteps } from './scanWork.js'
 import { AbeleError, type JoinPrefer } from '@abele/sync-protocol'
 import type { EngineClient } from './engineClient.js'
 import type { DeleteGuard } from './deletes.js'
@@ -63,7 +64,8 @@ export interface EngineStatus {
 export interface EngineOptions {
   /** Local removal retention; 24 h minimum and 7 day maximum are fixed safety bounds. */
   removalRetention?: import('./removalRetention.js').RemovalRetentionPolicy
-  /** Cooperative inventory scheduler: yield a host task; defaults to a posted message. */
+  /** Cooperative scan/push scheduler: yield a host task, not a resolved promise.
+   * SDK collection passes checkpoint at 256 items or 8 ms; defaults to a posted message. */
   yieldTask?: () => Promise<void>
   /** Independent pull placements prepared at once (1..32, default 1). */
   placementConcurrency?: number
@@ -221,11 +223,24 @@ export function classifyFailure(error: unknown): SyncFailure {
 }
 
 /** Two pulls of one sync as one report: what both applied, and what the second still held. */
-export function fold(first: PullReport, again: PullReport): PullReport {
+export function fold(first: PullReport, again: PullReport): PullReport
+export function fold(first: PullReport, again: PullReport, work: ScanWork): Promise<PullReport>
+export function fold(
+  first: PullReport,
+  again: PullReport,
+  work?: ScanWork
+): PullReport | Promise<PullReport> {
+  const steps = foldSteps(first, again)
+  return work ? runSteps(steps, work) : runSteps(steps)
+}
+function* foldSteps(first: PullReport, again: PullReport): Generator<void, PullReport> {
+  const rejected: NonNullable<PullReport['rejected']> = []
+  for (const refusal of chain(first.rejected ?? [], again.rejected ?? [])) {
+    yield
+    rejected.push(refusal)
+  }
   return {
-    ...(first.rejected || again.rejected
-      ? { rejected: [...(first.rejected ?? []), ...(again.rejected ?? [])] }
-      : {}),
+    ...(first.rejected || again.rejected ? { rejected } : {}),
     applied: first.applied + again.applied,
     held: again.held,
     skipped: first.skipped + again.skipped,
@@ -236,16 +251,43 @@ export function fold(first: PullReport, again: PullReport): PullReport {
 }
 
 /** A replayed journal and the push that followed it as one report, as `push` itself would give. */
-export function foldPush(replayed: PushReport | null, pushed: PushReport): PushReport {
+export function foldPush(replayed: PushReport | null, pushed: PushReport): PushReport
+export function foldPush(
+  replayed: PushReport | null,
+  pushed: PushReport,
+  work: ScanWork
+): Promise<PushReport>
+export function foldPush(
+  replayed: PushReport | null,
+  pushed: PushReport,
+  work?: ScanWork
+): PushReport | Promise<PushReport> {
+  const steps = foldPushSteps(replayed, pushed)
+  return work ? runSteps(steps, work) : runSteps(steps)
+}
+function* foldPushSteps(
+  replayed: PushReport | null,
+  pushed: PushReport
+): Generator<void, PushReport> {
   if (replayed === null) return pushed
+  const rejected: PushReport['rejected'] = [],
+    kept: string[] = []
+  for (const refusal of chain(replayed.rejected, pushed.rejected)) {
+    yield
+    rejected.push(refusal)
+  }
+  for (const path of chain(replayed.kept, pushed.kept)) {
+    yield
+    kept.push(path)
+  }
   return {
     committed: pushed.committed ?? replayed.committed,
     applied: replayed.applied + pushed.applied,
     merged: replayed.merged + pushed.merged,
     conflicts: replayed.conflicts + pushed.conflicts,
-    rejected: [...replayed.rejected, ...pushed.rejected],
+    rejected,
     replayed: replayed.replayed || pushed.replayed,
-    kept: [...replayed.kept, ...pushed.kept],
+    kept,
     ...(replayed.deferred === undefined && pushed.deferred === undefined
       ? {}
       : { deferred: (replayed.deferred ?? 0) + (pushed.deferred ?? 0) }),

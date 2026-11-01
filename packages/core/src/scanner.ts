@@ -1,4 +1,4 @@
-import { ScanWork, type ScanScheduling } from './scanWork.js'
+import { chain, ScanWork, type ScanScheduling } from './scanWork.js'
 import { AbeleError, caseKey, splitPath, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
 import { fingerprintFile } from './fs.js'
@@ -121,7 +121,7 @@ export async function revalidationPaths(
     if (checkpoint) await checkpoint
     candidates.push(path)
   }
-  candidates.sort(byPath)
+  await work.sort(candidates, byPath)
   const after = (await state.getMeta?.('content-sweep-after')) ?? ''
   const later: string[] = [],
     earlier: string[] = []
@@ -130,7 +130,7 @@ export async function revalidationPaths(
     if (checkpoint) await checkpoint
     ;(path > after ? later : earlier).push(path)
   }
-  const ordered = [...later, ...earlier]
+  const ordered = chain(later, earlier)
   const selected: string[] = []
   let bytes = 0
   for (const path of ordered) {
@@ -150,7 +150,7 @@ export async function revalidationPaths(
   if (!opts.readOnly && selected.length > 0)
     await state.setMeta?.('content-sweep-after', selected[selected.length - 1]!)
 
-  return new Set(selected)
+  return work.set(selected)
 }
 
 /** The `reason` an `AbeleError` carries, or whatever the failure could say for itself. */
@@ -174,10 +174,19 @@ const extensionOf = (path: string): string => splitPath(path).ext.toLowerCase()
  * never take that file's place and push its bytes under the entry's id. With nothing synced
  * there yet the ordinal-lowest spelling wins, which at least picks the same one every scan.
  */
-function chooseTwin(twins: FileInfo[], entry: StateEntry | undefined): FileInfo {
-  const synced = entry && twins.find((twin) => twin.path === entry.path)
-  if (synced) return synced
-  return twins.reduce((best, twin) => (byPath(twin.path, best.path) < 0 ? twin : best))
+async function chooseTwin(
+  twins: FileInfo[],
+  entry: StateEntry | undefined,
+  work: ScanWork
+): Promise<FileInfo> {
+  let best = twins[0]!
+  for (const twin of twins) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    if (twin.path === entry?.path) return twin
+    if (byPath(twin.path, best.path) < 0) best = twin
+  }
+  return best
 }
 
 /**
@@ -229,13 +238,23 @@ async function walkTree(
     if (checkpoint) await checkpoint
     if (inventory.blocked(wirePath)) continue
     const known = remembered.get(wirePath)
-    if (known && !twins.some((t) => t.path === known.winner)) {
-      const losers = twins.filter((t) => known.losers.includes(t.path))
+    if (known && !(await work.collect(twins, (t) => t.path === known.winner)).length) {
+      const knownLosers = await work.set(known.losers)
+      const losers = await work.collect(twins, (t) => knownLosers.has(t.path))
       if (losers.length) {
-        for (const loser of losers)
+        for (const loser of losers) {
+          const checkpoint = work.step()
+          if (checkpoint) await checkpoint
           collisions.push({ path: loser.path, wirePath, with: known.winner })
+        }
         continue
       }
+    }
+    if (twins.length === 1) {
+      const twin = twins[0]!
+      remembered.delete(wirePath)
+      if (!filter.excluded(wirePath, twin.size)) files.set(wirePath, twin)
+      continue
     }
     const excluded = new Map<FileInfo, boolean>()
     const isExcluded = (info: FileInfo): boolean => {
@@ -246,22 +265,31 @@ async function walkTree(
       }
       return decision
     }
-    const eligible = twins.filter((t) => !isExcluded(t))
+    const eligible = await work.collect(twins, (t) => !isExcluded(t))
     const entry = entries.get(wirePath)
-    const tracked = entry && twins.find((t) => t.path === entry.path)
-    const kept = tracked || chooseTwin(eligible.length ? eligible : twins, entry)
-    if (twins.length > 1)
+    const tracked = entry && (await work.collect(twins, (t) => t.path === entry.path))[0]
+    const kept = tracked || (await chooseTwin(eligible.length ? eligible : twins, entry, work))
+    if (twins.length > 1) {
+      const losers: string[] = []
+      for (const twin of twins) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        if (twin !== kept) losers.push(twin.path)
+      }
       remembered.set(wirePath, {
         winner: kept.path,
-        losers: twins.filter((t) => t !== kept).map((t) => t.path),
+        losers,
       })
-    else remembered.delete(wirePath)
+    } else remembered.delete(wirePath)
     // Two spellings of one wire path: one is the file, the rest have nowhere on the wire to go.
-    for (const twin of twins)
+    for (const twin of twins) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (twin !== kept) {
         if (!isExcluded(twin)) skip(twin.path, 'duplicate wire path')
         collisions.push({ path: twin.path, wirePath, with: kept.path })
       }
+    }
     if (!isExcluded(kept)) files.set(wirePath, kept)
   }
   return files
@@ -305,16 +333,22 @@ async function pairRenames(
   missing: StateEntry[],
   fresh: string[],
   hashes: Map<string, string>,
-  sameFile: (lost: StateEntry, found: string) => Promise<boolean>
+  sameFile: (lost: StateEntry, found: string) => Promise<boolean>,
+  work: ScanWork
 ): Promise<Map<string, string>> {
   const lost = new Map<string, StateEntry[]>()
   for (const entry of missing) {
-    const bucket = lost.get(entry.sha)
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    const sha = entry.sha
+    const bucket = lost.get(sha)
     if (bucket) bucket.push(entry)
-    else lost.set(entry.sha, [entry])
+    else lost.set(sha, [entry])
   }
   const found = new Map<string, string[]>()
   for (const path of fresh) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     const sha = hashes.get(path)
     if (sha === undefined) continue
     const bucket = found.get(sha)
@@ -325,6 +359,8 @@ async function pairRenames(
   const moves = new Map<string, string>()
   const moved = new Set<string>()
   for (const [sha, sources] of lost) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     const targets = found.get(sha)
     const source = sources[0]
     const target = targets?.[0]
@@ -333,8 +369,8 @@ async function pairRenames(
     moved.add(target)
   }
 
-  const leftMissing = missing.filter((entry) => !moves.has(entry.wirePath))
-  const leftFresh = fresh.filter((path) => !moved.has(path))
+  const leftMissing = await work.collect(missing, (entry) => !moves.has(entry.wirePath))
+  const leftFresh = await work.collect(fresh, (path) => !moved.has(path))
   const lostOne = leftMissing[0]
   const freshOne = leftFresh[0]
   if (
@@ -396,9 +432,15 @@ export async function scan(
   const present = new Set<string>()
   const entries = await readState(state, work)
   const recreated = new Map<string, SourceRecreation>()
-  const recreationKeys = state.metadataKeys
+  const recreationKeys: string[] = state.metadataKeys
     ? await state.metadataKeys('pull-source-recreated:')
-    : [...entries.values()].map((entry) => `pull-source-recreated:${entry.fileId}`)
+    : []
+  if (!state.metadataKeys)
+    for (const entry of entries.values()) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      recreationKeys.push(`pull-source-recreated:${entry.fileId}`)
+    }
   for (const key of recreationKeys) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
@@ -407,12 +449,16 @@ export async function scan(
     const record = entry && (await sourceRecreation(state, entry))
     if (record) recreated.set(entry!.wirePath, record)
   }
-  const recreatedPaths = new Set(
-    [...recreated].flatMap(([path, record]) => [path, record.target.normalize('NFC')])
-  )
+  const recreatedPaths = new Set<string>()
+  for (const [path, record] of recreated) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    recreatedPaths.add(path)
+    recreatedPaths.add(record.target.normalize('NFC'))
+  }
   const inventory = await LocalPaths.read(fs, state, opts)
   checkCancellation(opts.signal)
-  if (!opts.readOnly) await inventory.rememberDirectories(state)
+  if (!opts.readOnly) await inventory.rememberDirectories(state, opts)
   const collisions: CaseCollision[] = await inventory.directoryCollisions(opts)
   const remembered = await rememberedCollisions(state)
   const files = await walkTree(
@@ -432,8 +478,23 @@ export async function scan(
     if (!present.has(path)) remembered.delete(path)
   }
   checkCancellation(opts.signal)
-  if (!opts.readOnly)
-    await state.setMeta?.('normalization-collisions', JSON.stringify([...remembered]))
+  if (!opts.readOnly) {
+    const records: string[] = []
+    for (const [path, record] of remembered) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      const losers: string[] = []
+      for (const loser of record.losers) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        losers.push(JSON.stringify(loser))
+      }
+      records.push(
+        `[${JSON.stringify(path)},{"winner":${JSON.stringify(record.winner)},"losers":[${losers.join(',')}]}]`
+      )
+    }
+    await state.setMeta?.('normalization-collisions', `[${records.join(',')}]`)
+  }
 
   // The names synced files still hold on this disk. A synced file that is gone frees its name,
   // so a case-only rename on a case-sensitive disk is still paired into a move below.
@@ -461,7 +522,7 @@ export async function scan(
   const infos = new Map<string, FileInfo>()
   const verified = new Set<string>()
   const modifies: Array<{ path: string; op: CommitOp }> = []
-  const fresh: string[] = []
+  let fresh: string[] = []
   let unreadCandidate = false
   for (const [wirePath, info] of files) {
     const checkpoint = work.step()
@@ -575,8 +636,11 @@ export async function scan(
   // Absence/recreation evidence binds this identity to the observed move target.
   // If that target changed, leave both paths for review rather than guessing a move.
   const classified = new Map<string, string>()
-  const freshPaths = new Set(fresh)
+  const freshPaths = await work.set(fresh)
+  const blockedFresh = new Set<string>()
   for (const [wirePath, record] of recreated) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     const target = record.target.normalize('NFC')
     if (
       opts.pairMoves !== false &&
@@ -586,12 +650,12 @@ export async function scan(
       classified.set(wirePath, target)
     } else {
       for (const path of [wirePath, target]) {
-        const index = fresh.indexOf(path)
-        if (index !== -1) fresh.splice(index, 1)
+        blockedFresh.add(path)
         skip(path, 'recreated source awaits move classification')
       }
     }
   }
+  fresh = await work.collect(fresh, (path) => !blockedFresh.has(path))
   const missing: StateEntry[] = []
   for (const entry of entries.values()) {
     const checkpoint = work.step()
@@ -605,15 +669,18 @@ export async function scan(
     )
       missing.push(entry)
   }
-  fresh.sort(byPath)
-  missing.sort((a, b) => byPath(a.wirePath, b.wirePath))
-  const classifiedTargets = new Set(classified.values())
+  await work.sort(fresh, byPath)
+  await work.sort(missing, (a, b) => byPath(a.wirePath, b.wirePath))
+  const classifiedTargets = await work.set(classified.values())
   const moves =
     opts.pairMoves === false
       ? new Map<string, string>()
       : await pairRenames(
-          missing.filter((entry) => !classified.has(entry.wirePath)),
-          fresh.filter((path) => !classified.has(path) && !classifiedTargets.has(path)),
+          await work.collect(missing, (entry) => !classified.has(entry.wirePath)),
+          await work.collect(
+            fresh,
+            (path) => !classified.has(path) && !classifiedTargets.has(path)
+          ),
           hashes,
           async (lost, found) => {
             const path = diskPaths.get(found)
@@ -636,17 +703,26 @@ export async function scan(
               skip(path, reasonOf(error))
               return false
             }
-          }
+          },
+          work
         )
 
-  for (const [from, to] of classified) moves.set(from, to)
+  for (const [from, to] of classified) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    moves.set(from, to)
+  }
   const ops: CommitOp[] = []
   const dirty = new Set<string>()
   for (const [path, record] of recreated) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     dirty.add(path)
     dirty.add(record.target.normalize('NFC'))
   }
   for (const entry of missing) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (moves.has(entry.wirePath)) continue
     if (unreadCandidate) {
       dirty.add(entry.wirePath)
@@ -656,6 +732,8 @@ export async function scan(
     dirty.add(entry.wirePath)
   }
   for (const entry of missing) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     const to = moves.get(entry.wirePath)
     if (to === undefined) continue
     ops.push({
@@ -683,13 +761,17 @@ export async function scan(
       })
     }
   }
-  modifies.sort((a, b) => byPath(a.path, b.path))
+  await work.sort(modifies, (a, b) => byPath(a.path, b.path))
   for (const { path, op } of modifies) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     ops.push(op)
     dirty.add(path)
   }
-  const movedTo = new Set(moves.values())
+  const movedTo = await work.set(moves.values())
   for (const wirePath of fresh) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
     if (movedTo.has(wirePath)) continue
     const info = files.get(wirePath)
     const sha = hashes.get(wirePath)
@@ -698,6 +780,6 @@ export async function scan(
     dirty.add(wirePath)
   }
 
-  collisions.sort((a, b) => byPath(a.wirePath, b.wirePath))
+  await work.sort(collisions, (a, b) => byPath(a.wirePath, b.wirePath))
   return { ops, hashes, diskPaths, infos, verified, dirty, skipped, collisions }
 }

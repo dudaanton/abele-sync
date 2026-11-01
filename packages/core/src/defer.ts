@@ -1,3 +1,4 @@
+import { ScanWork, scanScheduling } from './scanWork.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import type { StateEntry, StateStore } from './state.js'
 import type { FileSystem } from './fs.js'
@@ -80,7 +81,10 @@ export function stageFrom(change: ChangeItem, entry: StateEntry | null): Staged 
 /** The staged changes as the state holds them, oldest seq first; none for a store without meta. */
 export async function readStaged(state: StateStore): Promise<ChangeItem[]> {
   const filed = parse(state.getMeta ? await state.getMeta(DEFERRED_KEY) : null)
-  return filed.staged.map((one) => one.change).sort((a, b) => a.seq - b.seq)
+  const work = new ScanWork(scanScheduling(state))
+  const out = await work.map(filed.staged, (one) => one.change)
+  await work.sort(out, (a, b) => a.seq - b.seq)
+  return out
 }
 
 /**
@@ -145,7 +149,10 @@ export class StagedChanges {
   /** Every staged change with its base, oldest seq first. */
   async list(): Promise<Staged[]> {
     const { staged } = await this.load()
-    return [...staged].sort((a, b) => a.change.seq - b.change.seq)
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
+    const out = await work.collect(staged)
+    await work.sort(out, (a, b) => a.change.seq - b.change.seq)
+    return out
   }
 
   async count(): Promise<number> {
@@ -165,10 +172,18 @@ export class StagedChanges {
   async stage(items: Staged[]): Promise<number> {
     if (items.length === 0) return 0
     const filed = await this.load()
-    const byId = new Map(filed.staged.map((one) => [one.change.file_id, one]))
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
+    const byId = new Map<string, Staged>()
+    for (const one of filed.staged) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      byId.set(one.change.file_id, one)
+    }
     let fresh = 0
     const retired: ChangeItem[] = []
     for (const item of items) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const before = byId.get(item.change.file_id)
       if (before !== undefined && before.change.version_id === item.change.version_id) {
         byId.set(item.change.file_id, { ...before, ...item, change: before.change })
@@ -188,21 +203,25 @@ export class StagedChanges {
           : {}),
       })
     }
-    await this.transition(filed, { ...filed, staged: [...byId.values()] }, retired)
+    await this.transition(filed, { ...filed, staged: await work.collect(byId.values()) }, retired)
     return fresh
   }
 
   /** Durably end these decisions before retiring their held bytes. */
   async drop(fileIds: Iterable<string>): Promise<void> {
-    const gone = new Set(fileIds)
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
+    const gone = await work.set(fileIds)
     if (gone.size === 0) return
     const filed = await this.load()
-    const staged = filed.staged.filter((one) => !gone.has(one.change.file_id))
+    const staged = await work.collect(filed.staged, (one) => !gone.has(one.change.file_id))
     if (staged.length === filed.staged.length) return
     await this.transition(
       filed,
       { ...filed, staged },
-      filed.staged.filter((one) => gone.has(one.change.file_id)).map((one) => one.change)
+      await work.map(
+        await work.collect(filed.staged, (one) => gone.has(one.change.file_id)),
+        (one) => one.change
+      )
     )
   }
 }

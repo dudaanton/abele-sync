@@ -1,3 +1,4 @@
+import { ScanWork, scanScheduling } from './scanWork.js'
 import { AbeleError } from '@abele/sync-protocol'
 import { HostPathAdmissionError } from './pathAdmission.js'
 import type { FileSystem } from './fs.js'
@@ -53,8 +54,11 @@ export class FileRetries {
     private readonly log: (line: string) => void
   ) {}
   async load(): Promise<void> {
+    const work = new ScanWork(scanScheduling(this.state))
     const rows = new Map<string, WaitingFile>()
     for (const name of (await this.state.metadataKeys?.(PREFIX)) ?? []) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const raw = await this.state.getMeta?.(name)
       if (raw !== null && raw !== undefined) {
         let row: WaitingFile
@@ -93,10 +97,13 @@ export class FileRetries {
         rows.set(row.path, row)
       }
     }
-    const owners = [...rows.values()].some((row) => row.phase === 'recovery')
-      ? await this.recoveryOwners()
-      : new Map<string, string>()
+    const owners =
+      (await work.collect(rows.values(), (row) => row.phase === 'recovery')).length > 0
+        ? await this.recoveryOwners()
+        : new Map<string, string>()
     for (const row of rows.values()) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (row.phase !== 'recovery' || row.reason.startsWith('invalid retry metadata: ')) continue
       const owner = row.owner ?? owners.get(row.path)
       if (!owner || !owners.has(owner)) {
@@ -108,8 +115,11 @@ export class FileRetries {
   }
   private async recoveryOwners(): Promise<Map<string, string>> {
     const owners = new Map<string, string>()
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
     for (const prefix of ['push-receipt:', 'pull-write:', 'pull-evict:']) {
       for (const name of (await this.state.metadataKeys?.(prefix)) ?? []) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
         const raw = await this.state.getMeta?.(name)
         if (raw == null) continue
         owners.set(name, name)
@@ -129,8 +139,12 @@ export class FileRetries {
     }
     return owners
   }
-  list(): WaitingFile[] {
-    return [...this.rows.values()].map((row) => ({ ...row }))
+  list(): WaitingFile[]
+  list(work: ScanWork): Promise<WaitingFile[]>
+  list(work?: ScanWork): WaitingFile[] | Promise<WaitingFile[]> {
+    return work
+      ? work.map(this.rows.values(), (row) => ({ ...row }))
+      : [...this.rows.values()].map((row) => ({ ...row }))
   }
   /** Server refusals are conditional on the policy and membership we observed.
    * A changed policy/head is new evidence, not another attempt against the same
@@ -138,7 +152,10 @@ export class FileRetries {
   async refreshServerPolicy(limits: string, head: number): Promise<void> {
     const oldLimits = await this.state.getMeta?.('retry-policy-limits')
     const oldHead = await this.state.getMeta?.('retry-policy-head')
-    for (const row of this.list()) {
+    const work = new ScanWork(scanScheduling(this.state))
+    for (const row of await this.list(work)) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (row.phase !== 'push' || row.local) continue
       const code = row.reason.split(':', 1)[0]
       const changedLimits = oldLimits !== limits && ['too_large', 'quota_exceeded'].includes(code!)
@@ -180,7 +197,10 @@ export class FileRetries {
   async next(): Promise<number | null> {
     let next: number | null = null
     let owners: Map<string, string> | undefined
-    for (const row of this.rows.values())
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
+    for (const row of this.rows.values()) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (!row.quarantined) {
         if (row.phase === 'recovery') {
           owners ??= await this.recoveryOwners()
@@ -189,6 +209,7 @@ export class FileRetries {
         }
         next = Math.min(next ?? row.nextAt, row.nextAt)
       }
+    }
     return next
   }
   async failed(
@@ -261,11 +282,16 @@ export class FileRetries {
     return this.reset()
   }
   async retryPaths(paths: readonly string[]): Promise<void> {
-    return this.reset(new Set(paths))
+    return this.reset(
+      await new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask }).set(paths)
+    )
   }
   private async reset(paths?: ReadonlySet<string>): Promise<void> {
     await this.load()
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
     for (const row of this.rows.values()) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (paths && !paths.has(row.path)) continue
       if (row.reason.startsWith('invalid retry metadata: ')) {
         const raw = await this.state.getMeta?.(key(row.path))

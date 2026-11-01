@@ -556,24 +556,25 @@ export async function reconciliationScan(
       diskPaths: new Map(),
       infos: new Map(),
       verified: new Set(),
-      dirty: new Set(absent),
+      dirty: await work.set(absent),
       skipped: [],
       collisions: [],
     }
-    const sweepCandidates = fs.trustedIndexIdentities
-      ? new Map(
-          [...files].filter(([path, info]) => {
-            const entry = entries.get(path)!
-            return (
-              info.ctime === undefined ||
-              entry.ctime === undefined ||
-              info.ctime !== entry.ctime ||
-              info.size !== entry.size ||
-              info.mtime !== entry.mtime
-            )
-          })
+    const sweepCandidates = fs.trustedIndexIdentities ? new Map<string, FileInfo>() : files
+    if (fs.trustedIndexIdentities)
+      for (const [path, info] of files) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        const entry = entries.get(path)!
+        if (
+          info.ctime === undefined ||
+          entry.ctime === undefined ||
+          info.ctime !== entry.ctime ||
+          info.size !== entry.size ||
+          info.mtime !== entry.mtime
         )
-      : files
+          sweepCandidates.set(path, info)
+      }
     const selected = await revalidationPaths(sweepCandidates, state, {
       revalidate: 16,
       ...scheduling,

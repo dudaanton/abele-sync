@@ -251,7 +251,7 @@ export class SyncCycle {
     await this.retries.load()
     if (this.retryRefusedDirectories) this.rewind = true
     const scheduling = { signal: this.ctx.signal?.(), yieldTask: this.ctx.opts.yieldTask }
-    const work = new ScanWork(scheduling)
+    let work = new ScanWork(scheduling)
     const inventory = scanSnapshot(fs, () => this.ctx.signal?.(), scheduling)
     const invalidateInventory = () => {
       inventory.invalidate()
@@ -283,13 +283,13 @@ export class SyncCycle {
       this.ctx.log('sync: server generation observed; reconciling with local files preserved')
     }
     const log = this.ctx.log
-    if (this.retries.list().some((row) => this.retries.ready(row.path)))
-      await client.retryRefusedDirectories?.(
-        this.retries
-          .list()
-          .filter((row) => this.retries.ready(row.path))
-          .map((row) => row.path)
-      )
+    const retryPaths: string[] = []
+    for (const row of await this.retries.list(work)) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (this.retries.ready(row.path)) retryPaths.push(row.path)
+    }
+    if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
     await fs.recoverConditionalFiles?.()
     await recoverPullEvictions(fs, state, this.ctx.signal?.(), this.retries, client)
     await recoverRemovals(fs, state, {
@@ -297,8 +297,8 @@ export class SyncCycle {
       log,
       signal: this.ctx.signal?.(),
     })
-    const pendingFiles = new Set(
-      ((await state.metadataKeys?.('pull-write:')) ?? []).map((key) =>
+    const pendingFiles = await work.set(
+      await work.map((await state.metadataKeys?.('pull-write:')) ?? [], (key) =>
         key.slice('pull-write:'.length)
       )
     )
@@ -308,7 +308,7 @@ export class SyncCycle {
         if (checkpoint) await checkpoint
         pendingFiles.add(entry.fileId)
       }
-    await recoverPendingPullWrites(fs, state, [...pendingFiles], client, {
+    await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
       log,
       expected: this.ctx.expected,
       signal: this.ctx.signal?.(),
@@ -362,6 +362,8 @@ export class SyncCycle {
       yieldTask: this.ctx.opts.yieldTask,
     })
     for (const path of scope.forgotten) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       log(`scope: ${path} went while this device did not sync it; the vault's copy is kept`)
     }
     if (
@@ -397,7 +399,7 @@ export class SyncCycle {
         this.scopedDecisions.clear()
       }
       earlyPull = await this.pull(
-        new Set([...this.kept, ...this.unsettled, ...holding, ...this.ctx.watch.reported]),
+        await work.set(chain(this.kept, this.unsettled, holding, this.ctx.watch.reported)),
         scope.recheck,
         holding
       )
@@ -474,7 +476,11 @@ export class SyncCycle {
     // and persisted-hint validation must use those installed source stamps.
     if (replayed !== null) invalidateInventory()
     this.liveJournalKey = undefined
-    for (const path of replayed?.kept ?? []) this.kept.add(path)
+    for (const path of replayed?.kept ?? []) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      this.kept.add(path)
+    }
     if (!reconciliation || reconciliation.phase === 'complete') await client.syncDirectories?.()
 
     // The watcher's latest batch, without waiting for the debounce: what it holds is exactly
@@ -486,7 +492,7 @@ export class SyncCycle {
       this.scopedDecisions.clear()
     }
     const holding = await this.holds.held()
-    const protect = new Set([...this.kept, ...reported, ...this.unsettled, ...holding])
+    const protect = await work.set(chain(this.kept, reported, this.unsettled, holding))
     if (inspection.found.dirty.size)
       for await (const entry of state.all()) {
         const checkpoint = work.step()
@@ -520,7 +526,7 @@ export class SyncCycle {
 
     // Paths reported before the scan are taken in by it; anything reported while it reads
     // the tree may or may not be, and stays for the next run.
-    const seen = [...reported]
+    const seen = await work.collect(reported)
     // A lost note's text is only on the server now; it is read back to tell an edited rename
     // from a delete and an unrelated create (`likeness.ts`).
     const previous = (entry: StateEntry): Promise<Uint8Array | null> =>
@@ -533,6 +539,9 @@ export class SyncCycle {
       (earlyPull !== null || (first.applied === 0 && replayed === null && !reconciling))
         ? inspection.found
         : undefined
+    const verifyPaths = await work.set(
+      chain(observed === undefined ? inspection.found.dirty : [], reported)
+    )
     const found = await this.scanWork(() =>
       scan(scanningFs, state, this.scanFilter, {
         yieldTask: this.ctx.opts.yieldTask,
@@ -542,24 +551,25 @@ export class SyncCycle {
         known: observed,
         log,
         previous,
-        verifyPaths: new Set([
-          ...(observed === undefined ? inspection.found.dirty : []),
-          ...reported,
-        ]),
+        verifyPaths,
         pairMoves: !reconciliation || reconciliation.phase === 'complete',
       })
     )
-    for (const path of seen) reported.delete(path)
+    for (const path of seen) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      reported.delete(path)
+    }
     this.unscanned = false
-    this.unsettled = new Set(found.dirty)
+    this.unsettled = await work.set(found.dirty)
     const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), confirmed)
     this.ctx.set({ pending: judged.length })
-    this.noteCollisions(found.collisions)
+    await this.noteCollisions(found.collisions, work)
 
     let before = first
     if (first.held.length > 0) {
-      const again = await this.pull(new Set([...found.dirty, ...this.kept]))
-      before = fold(first, again)
+      const again = await this.pull(await work.set(chain(found.dirty, this.kept)))
+      before = await fold(first, again, work)
       this.ctx.set({ cursor: again.cursor })
     }
 
@@ -583,9 +593,11 @@ export class SyncCycle {
       this.ctx.set({ pending: judged.length })
       throw error
     }
+    // Drain acknowledged bookkeeping even if pause arrived during the issued commit.
+    work = new ScanWork({ yieldTask: this.ctx.opts.yieldTask })
     // The confirmed deletes have gone out with the rest; the decision is done with.
     if (filed?.decision.kind === 'confirm') await this.holds.settle(filed.raw)
-    const pushed = foldPush(replayed, sent)
+    const pushed = await foldPush(replayed, sent, work)
     await this.staging.afterPush(judged)
     // The join's creates have been answered: whatever the pulls still hold is ordinary sync
     // from here, and no later create carries the preference.
@@ -603,12 +615,14 @@ export class SyncCycle {
     // those durable writes have finished there is no reason to start another server read.
     if (!this.ctx.stopping() && (pushed.committed !== null || before.held.length > 0)) {
       const holding = await this.holds.held()
-      secondPull = await this.pull(new Set([...this.kept, ...holding]), undefined, holding)
+      secondPull = await this.pull(await work.set(chain(this.kept, holding)), undefined, holding)
       this.ctx.set({ cursor: secondPull.cursor })
     }
     if (!this.ctx.stopping()) await client.finishPull?.()
     // Include refusals discovered by either pull, not only directory publication.
     for (const refusal of client.directoryRefusals?.() ?? []) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       pushed.rejected.push({
         op: { op: 'mkdir', path: refusal.path },
         path: refusal.path,
@@ -619,6 +633,8 @@ export class SyncCycle {
     }
     this.ctx.set({ pending: this.kept.size })
     for (const { op, code, message } of pushed.rejected) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const path =
         'path' in op
           ? op.path
@@ -638,14 +654,22 @@ export class SyncCycle {
           retryAttempt(op)
         )
     }
+    const rejectedOps = new Set<object>()
+    for (const refusal of pushed.rejected) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      rejectedOps.add(refusal.op)
+    }
     for (const op of judged) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       const path =
         op.op === 'create'
           ? op.path
           : op.op === 'move'
             ? op.to_path
             : (await state.byFileId(op.file_id))?.wirePath
-      if (path !== undefined && !this.kept.has(path) && !pushed.rejected.some((r) => r.op === op))
+      if (path !== undefined && !this.kept.has(path) && !rejectedOps.has(op))
         await this.retries.succeeded(path, 'push')
     }
     if (reconciliation && reconciliation.phase !== 'complete') {
@@ -667,12 +691,25 @@ export class SyncCycle {
       })
       this.ctx.set({ reconciliation })
     }
-    for (const row of this.retries.list()) {
+    const skippedPaths = new Set<string>(),
+      heldPaths = new Set<string>()
+    for (const item of found.skipped) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      skippedPaths.add(item.path)
+    }
+    for (const item of (secondPull ?? before).held) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      heldPaths.add(item.path)
+    }
+    for (const row of await this.retries.list(work)) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (!this.retries.ready(row.path)) continue
       if (
-        (row.phase === 'scan' && !found.skipped.some((item) => item.path === row.path)) ||
-        (row.phase === 'pull' &&
-          !(secondPull ?? before).held.some((item) => item.path === row.path)) ||
+        (row.phase === 'scan' && !skippedPaths.has(row.path)) ||
+        (row.phase === 'pull' && !heldPaths.has(row.path)) ||
         (row.phase === 'push' && !this.kept.has(row.path))
       )
         await this.retries.succeeded(row.path, row.phase)
@@ -734,9 +771,11 @@ export class SyncCycle {
   }
 
   /** A line for each collision the scan has not held before; none for one it still holds. */
-  private noteCollisions(collisions: CaseCollision[]): void {
+  private async noteCollisions(collisions: CaseCollision[], work: ScanWork): Promise<void> {
     const now = new Set<string>()
     for (const { path, wirePath, with: synced } of collisions) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       now.add(wirePath)
       if (this.collided.has(wirePath)) continue
       const points = (text: string) =>
@@ -809,8 +848,11 @@ export class SyncCycle {
    * case there is nothing left to send, and the pull may settle the file where the server did.
    */
   private async leftBy(pushed: PushReport): Promise<Set<string>> {
-    const kept = new Set(pushed.kept)
+    const work = new ScanWork({ yieldTask: this.ctx.opts.yieldTask })
+    const kept = await work.set(pushed.kept)
     for (const { op } of pushed.rejected) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (op.op === 'mkdir') {
         kept.add(op.path)
         continue
@@ -877,4 +919,4 @@ export class SyncCycle {
     return report
   }
 }
-import { ScanWork } from './scanWork.js'
+import { chain, ScanWork } from './scanWork.js'

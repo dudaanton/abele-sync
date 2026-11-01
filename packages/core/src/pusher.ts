@@ -217,13 +217,20 @@ export async function push(
   await pusher.refresh(scan)
   const newKey = opts.keys ?? (() => crypto.randomUUID())
   const sources = sourcesFromScan(fs, scan, state)
-  const all = batches(await pusher.sendable(preferring(scan.ops, opts.prefer)))
+  const scheduling = scanScheduling(state)
+  const work = new ScanWork({ ...scheduling, signal: opts.signal ?? scheduling.signal })
+  const preferred = await preferring(scan.ops, opts.prefer, work)
+  const all = await batches(await pusher.sendable(preferred), work)
   const progress = opts.onProgress
-  if (progress !== undefined)
-    pusher.countDown(
-      all.reduce((sum, ops) => sum + ops.length, 0),
-      progress
-    )
+  if (progress !== undefined) {
+    let count = 0
+    for (const ops of all) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      count += ops.length
+    }
+    pusher.countDown(count, progress)
+  }
   // A key of its own for every batch: two batches are two commits, and the server files
   // its answer to each under the key that batch was sent with.
   for (const ops of all) await pusher.batch(ops, newKey(), sources)
@@ -895,7 +902,11 @@ class Pusher {
    * sha, and no scan would ever hash it again.
    */
   async refresh(scan: ScanResult): Promise<void> {
+    const scheduling = scanScheduling(this.state)
+    const work = new ScanWork({ ...scheduling, signal: this.opts.signal ?? scheduling.signal })
     for (const [wirePath, sha] of scan.hashes) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (scan.dirty.has(wirePath)) continue
       const path = scan.diskPaths.get(wirePath) ?? wirePath
       const entry = await this.state.get(path)
@@ -923,12 +934,18 @@ class Pusher {
    */
   private async upload(ops: CommitOp[], sources: Sources): Promise<void> {
     const wanted: string[] = []
-    const users = new Map<string, number>()
+    const users = new Map<string, Extract<CommitOp, { sha: string }>[]>()
+    const work = new ScanWork(scanScheduling(this.state))
     for (const op of ops) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       if (!('sha' in op)) continue
-      const count = users.get(op.sha)
-      users.set(op.sha, (count ?? 0) + 1)
-      if (count === undefined) wanted.push(op.sha)
+      const bucket = users.get(op.sha)
+      if (bucket) bucket.push(op)
+      else {
+        users.set(op.sha, [op])
+        wanted.push(op.sha)
+      }
     }
     await pool(wanted, this.concurrency, async (sha) => {
       try {
@@ -936,20 +953,21 @@ class Pusher {
       } catch (error) {
         checkCancellation(this.opts.signal)
         if (!this.opts.retries || !isFileFailure(error)) throw error
-        for (const op of ops)
-          if ('sha' in op && op.sha === sha) {
-            const path =
-              op.op === 'create' ? op.path : (await this.state.byFileId(op.file_id))?.wirePath
-            if (path === undefined) throw error
-            await this.opts.retries.failed(path, 'push', error)
-            this.report.kept.push(path)
-          }
+        for (const op of users.get(sha) ?? []) {
+          const checkpoint = work.step()
+          if (checkpoint) await checkpoint
+          const path =
+            op.op === 'create' ? op.path : (await this.state.byFileId(op.file_id))?.wirePath
+          if (path === undefined) throw error
+          await this.opts.retries.failed(path, 'push', error)
+          this.report.kept.push(path)
+        }
         this.waiting.set(sha, {
           code: 'conflict',
           message: error instanceof Error ? error.message : String(error),
         })
       }
-      this.fall(users.get(sha) ?? 0)
+      this.fall(users.get(sha)?.length ?? 0)
     })
   }
 

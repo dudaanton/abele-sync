@@ -1,3 +1,4 @@
+import { ScanWork, runSteps, scanScheduling } from './scanWork.js'
 import type { CommitOp } from '@abele/sync-protocol'
 import type { ScanFilter } from './scanner.js'
 import { isEngineOwn } from './selective.js'
@@ -117,41 +118,80 @@ export function judgeDeletes(
   filter: ScanFilter,
   confirmed: ReadonlySet<string>,
   guard: DeleteGuard | false,
+  context?: JudgeContext
+): Judged
+export function judgeDeletes(
+  ops: CommitOp[],
+  entries: Iterable<StateEntry>,
+  filter: ScanFilter,
+  confirmed: ReadonlySet<string>,
+  guard: DeleteGuard | false,
+  context: JudgeContext,
+  work: ScanWork
+): Promise<Judged>
+export function judgeDeletes(
+  ops: CommitOp[],
+  entries: Iterable<StateEntry>,
+  filter: ScanFilter,
+  confirmed: ReadonlySet<string>,
+  guard: DeleteGuard | false,
+  context: JudgeContext = {},
+  work?: ScanWork
+): Judged | Promise<Judged> {
+  const steps = judgeSteps(ops, entries, filter, confirmed, guard, context)
+  return work ? runSteps(steps, work) : runSteps(steps)
+}
+
+function* judgeSteps(
+  ops: CommitOp[],
+  entries: Iterable<StateEntry>,
+  filter: ScanFilter,
+  confirmed: ReadonlySet<string>,
+  guard: DeleteGuard | false,
   context: JudgeContext = {}
-): Judged {
+): Generator<void, Judged> {
   const byId = new Map<string, StateEntry>()
   let inScope = 0
   for (const entry of entries) {
+    yield
     byId.set(entry.fileId, entry)
     if (!isEngineOwn(entry.wirePath) && !filter.excluded(entry.wirePath, entry.size)) inScope++
   }
-  const unconfirmed = ops.filter(
-    (op): op is Extract<CommitOp, { op: 'delete' }> =>
-      op.op === 'delete' && !confirmed.has(op.file_id)
-  )
+  const unconfirmed: Extract<CommitOp, { op: 'delete' }>[] = []
+  for (const op of ops) {
+    yield
+    if (op.op === 'delete' && !confirmed.has(op.file_id)) unconfirmed.push(op)
+  }
   if (guard === false) return { send: ops, held: [], inScope, counted: unconfirmed.length }
   const sticky = context.sticky ?? new Set<string>()
-  const fresh = unconfirmed.filter((op) => !sticky.has(op.file_id))
+  let fresh = 0
+  for (const op of unconfirmed) {
+    yield
+    if (!sticky.has(op.file_id)) fresh++
+  }
   const recent = context.recent ?? 0
   // The share is of what is left once the hold is set aside — a folder emptying bit by bit is
   // judged against what it still had — and of the recent deletes, gone from the entries already.
-  const base = inScope - (unconfirmed.length - fresh.length) + recent
-  const trips = fresh.length > 0 && tripsGuard(fresh.length + recent, base, guard)
-  const holding = new Set(
-    unconfirmed.filter((op) => sticky.has(op.file_id) || trips).map((op) => op.file_id)
-  )
-  if (holding.size === 0) return { send: ops, held: [], inScope, counted: unconfirmed.length }
-  return {
-    send: ops.filter((op) => op.op !== 'delete' || !holding.has(op.file_id)),
-    held: unconfirmed
-      .filter((op) => holding.has(op.file_id))
-      .map((op) => ({
-        path: byId.get(op.file_id)?.wirePath ?? op.file_id,
-        fileId: op.file_id,
-      })),
-    inScope,
-    counted: unconfirmed.length - holding.size,
+  const base = inScope - (unconfirmed.length - fresh) + recent
+  const trips = fresh > 0 && tripsGuard(fresh + recent, base, guard)
+  const holding = new Set<string>()
+  for (const op of unconfirmed) {
+    yield
+    if (sticky.has(op.file_id) || trips) holding.add(op.file_id)
   }
+  if (holding.size === 0) return { send: ops, held: [], inScope, counted: unconfirmed.length }
+  const send: CommitOp[] = [],
+    held: HeldDelete[] = []
+  for (const op of ops) {
+    yield
+    if (op.op !== 'delete' || !holding.has(op.file_id)) send.push(op)
+  }
+  for (const op of unconfirmed) {
+    yield
+    if (holding.has(op.file_id))
+      held.push({ path: byId.get(op.file_id)?.wirePath ?? op.file_id, fileId: op.file_id })
+  }
+  return { send, held, inScope, counted: unconfirmed.length - holding.size }
 }
 
 /** A filed decision, or null for none or for anything that is not one. */
@@ -263,27 +303,38 @@ export class DeleteHolds {
 
   /** What is held now. */
   async list(): Promise<HeldDelete[]> {
-    if (!this.state.getMeta) return [...this.memoryHeld]
+    if (!this.state.getMeta)
+      return new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask }).collect(
+        this.memoryHeld
+      )
     return parseHeld(await this.state.getMeta(HELD_DELETES_KEY))
   }
 
   /** The wire paths held, which no pull may write over. */
   async held(): Promise<Set<string>> {
-    this.paths ??= new Set((await this.list()).map((one) => one.path))
+    if (!this.paths) {
+      const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
+      this.paths = await work.set(await work.map(await this.list(), (one) => one.path))
+    }
     return this.paths
   }
 
   /** File what this run holds; true when it is not what was held before. */
   async record(held: HeldDelete[]): Promise<boolean> {
     const before = await this.list()
-    const same =
-      before.length === held.length && before.every((one, at) => one.fileId === held[at]?.fileId)
-    this.paths = new Set(held.map((one) => one.path))
+    const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
+    let same = before.length === held.length
+    for (let at = 0; same && at < before.length; at++) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (before[at]!.fileId !== held[at]?.fileId) same = false
+    }
+    this.paths = await work.set(await work.map(held, (one) => one.path))
     if (same) return false
     if (this.state.setMeta) {
       await this.state.setMeta(HELD_DELETES_KEY, held.length === 0 ? null : JSON.stringify(held))
     } else {
-      this.memoryHeld = [...held]
+      this.memoryHeld = await work.collect(held)
     }
     return true
   }

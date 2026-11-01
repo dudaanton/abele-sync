@@ -129,7 +129,7 @@ export class LocalPaths {
   private readonly entries = new Map<string, Candidate[]>()
   private readonly heldDirectories: Array<{ path: string; wirePath: string; with: string }> = []
   private readonly directoryIdentities = new Map<string, Map<string, Candidate>>()
-  private blockedPrefixes: Set<string> | undefined
+  private readonly blockedPrefixes = new Set<string>()
   /** Cache portable preflight enumeration for one pull, never the final write recheck. */
   static filePass(fs: FileSystem, state: StateStore): (path: string) => Promise<LocalPaths> {
     let inventory: Promise<LocalPaths> | undefined
@@ -153,6 +153,8 @@ export class LocalPaths {
       existing.identity ??= entry.identity
     } else candidates.push(entry)
     this.entries.set(key, candidates)
+    if (candidates.length > 1 && candidates.some((candidate) => candidate.kind === 'directory'))
+      this.blockedPrefixes.add(key)
     if (entry.kind === 'directory' && entry.identity) {
       const identityKey = JSON.stringify([caseKey(entry.path), entry.identity])
       const group = this.directoryIdentities.get(identityKey) ?? new Map<string, Candidate>()
@@ -279,12 +281,14 @@ export class LocalPaths {
       const candidates = this.entries.get(hold.path) ?? []
       if (hold.winner && !candidates.some((c) => c.path === hold.winner))
         for (const candidate of candidates)
-          if (hold.aliases.includes(candidate.path))
+          if (hold.aliases.includes(candidate.path)) {
+            this.blockedPrefixes.add(hold.path)
             this.heldDirectories.push({
               path: candidate.path,
               wirePath: hold.path,
               with: hold.winner,
             })
+          }
     }
   }
   /** A tracked physical directory never yields its canonical subtree to a former twin. */
@@ -294,15 +298,26 @@ export class LocalPaths {
     const previous = DirectoryHoldSchema.parse(
       JSON.parse((await state.getMeta?.('normalization-directory-collisions')) ?? '[]')
     )
-    const holds = new Map(previous.map((hold) => [hold.path, hold]))
+    const holds = new Map<string, (typeof previous)[number]>()
+    for (const hold of previous) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      holds.set(hold.path, hold)
+    }
     const ledger = JSON.parse(
       (await state.getMeta?.('v2-directories')) ?? '{"directories":[]}'
     ) as { directories: Array<{ path: string; identity: string }> }
+    const identities = new Map<string, string>()
+    for (const directory of ledger.directories) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (!identities.has(directory.path)) identities.set(directory.path, directory.identity)
+    }
     for (const [path, candidates] of this.entries) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
       if (candidates.length < 2 || !candidates.some((c) => c.kind === 'directory')) continue
-      const identity = ledger.directories.find((d) => d.path === path)?.identity
+      const identity = identities.get(path)
       const winner =
         candidates.find((c) => identity !== undefined && c.identity === identity)?.path ??
         holds.get(path)?.winner ??
@@ -322,16 +337,17 @@ export class LocalPaths {
       )
         holds.delete(path)
     }
-    await state.setMeta?.('normalization-directory-collisions', JSON.stringify([...holds.values()]))
+    await state.setMeta?.(
+      'normalization-directory-collisions',
+      JSON.stringify(await work.collect(holds.values()))
+    )
   }
   /** Directory aliases (including file/directory aliases) protect the whole subtree. */
   async directoryCollisions(
     opts: ScanScheduling = {}
   ): Promise<Array<{ path: string; wirePath: string; with: string }>> {
     const work = new ScanWork(opts)
-    const result: Array<{ path: string; wirePath: string; with: string }> = [
-      ...this.heldDirectories,
-    ]
+    const result = await work.collect(this.heldDirectories)
     for (const [key, candidates] of this.entries) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
@@ -347,13 +363,6 @@ export class LocalPaths {
   }
   blocked(path: string): boolean {
     path = path.normalize('NFC')
-    if (!this.blockedPrefixes) {
-      const prefixes = new Set(this.heldDirectories.map((held) => held.wirePath))
-      for (const [key, candidates] of this.entries)
-        if (candidates.length > 1 && candidates.some((candidate) => candidate.kind === 'directory'))
-          prefixes.add(key)
-      this.blockedPrefixes = prefixes
-    }
     for (let end = path.length; end > 0; end = path.lastIndexOf('/', end - 1))
       if (this.blockedPrefixes.has(path.slice(0, end))) return true
     return false
