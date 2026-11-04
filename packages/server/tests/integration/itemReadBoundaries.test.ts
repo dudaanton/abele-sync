@@ -7,6 +7,22 @@ import { previewTokenContent } from '../../src/access/contentPreview.js'
 import { readCoverage } from '../../src/access/readCoverage.js'
 import { covers } from '../../src/access/visibility.js'
 
+async function groupMembers(root: V2SyncClient, size: number) {
+  // Identical note bytes need one upload and one commit, not size durable
+  // HTTP commits. Fixture latency is not the query-growth guarantee.
+  const blob = await root.upload(Buffer.from('---\ngroups: ["[[G]]"]\n---\nnote'))
+  return (
+    await root.commit(
+      Array.from({ length: size }, (_, i) => ({
+        op: 'create' as const,
+        path: `member-${i}.md`,
+        ...blob,
+        mtime: 1000,
+      }))
+    )
+  ).results.map(success)
+}
+
 for (const dialect of ['sqlite', 'pg'] as const)
   describe.skipIf(dialect === 'pg' && !hasPgTestDb)(`item read boundaries (${dialect})`, () => {
     it('redacts file and folder token paths after their issuer moves into configuration content', async () => {
@@ -100,8 +116,7 @@ for (const dialect of ['sqlite', 'pg'] as const)
         const f = await tokenFixture(dialect)
         try {
           const g = success(await f.root.create('G.md', 'G'))
-          for (let i = 0; i < size; i++)
-            success(await f.root.create(`member-${i}.md`, '---\ngroups: ["[[G]]"]\n---\nnote'))
+          await groupMembers(f.root, size)
           const privateFile = success(await f.root.create('Private/secret.md', 'secret'))
           const issued = await f.root.json('/tokens', 'POST', {
             scope: { kind: 'group', id: g.file_id },
@@ -165,19 +180,7 @@ for (const dialect of ['sqlite', 'pg'] as const)
         const f = await tokenFixture(dialect)
         try {
           const g = success(await f.root.create('G.md', 'G'))
-          // Identical note bytes need one upload and one commit, not size durable
-          // HTTP commits. Fixture latency is not the query-growth guarantee.
-          const blob = await f.root.upload(Buffer.from('---\ngroups: ["[[G]]"]\n---\nnote'))
-          const files = (
-            await f.root.commit(
-              Array.from({ length: size }, (_, i) => ({
-                op: 'create' as const,
-                path: `member-${i}.md`,
-                ...blob,
-                mtime: 1000,
-              }))
-            )
-          ).results.map(success)
+          const files = await groupMembers(f.root, size)
           const issued = await f.root.json('/tokens', 'POST', {
             scope: { kind: 'group', id: g.file_id },
             label: 'G',
