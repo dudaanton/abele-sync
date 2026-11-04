@@ -28,9 +28,37 @@ describe.each(process.env.ABELE_TEST_PG_URL ? (['sqlite', 'pg'] as const) : (['s
             })
             for (const device of f.devices) await device.paste(token.token, `group-${i}`)
           }
-          const rounds = async (n = 5) => {
-            for (let round = 0; round < n; round++)
-              for (const d of f.devices) for (const id of d.connections.keys()) await d.sync(id)
+          const mutations = () =>
+            f.devices.reduce(
+              (n, d) =>
+                n +
+                d.network.requests.filter(
+                  (r) =>
+                    r.method === 'PUT' ||
+                    (r.method === 'POST' && new URL(r.url).pathname.endsWith('/commit'))
+                ).length,
+              0
+            )
+          let totalSyncs = 0
+          const rounds = async (n = 5, requireIdle = true) => {
+            let syncs = 0
+            for (let round = 0; round < n; round++) {
+              const before = mutations()
+              for (const d of f.devices)
+                for (const id of d.connections.keys()) {
+                  await d.sync(id)
+                  syncs++
+                  totalSyncs++
+                }
+              if (requireIdle && mutations() === before) {
+                expect(syncs, 'bounded phase convergence work').toBeLessThanOrEqual(
+                  4 * f.devices.reduce((n, d) => n + d.connections.size, 0)
+                )
+                return
+              }
+            }
+            if (requireIdle)
+              throw new Error(`group engines did not reach a quiet round within ${n} passes`)
           }
           await rounds()
           await a!.write('Groups/Child.md', '---\ngroups: ["[[Groups/Root]]"]\n---\nchild\n')
@@ -81,7 +109,7 @@ describe.each(process.env.ABELE_TEST_PG_URL ? (['sqlite', 'pg'] as const) : (['s
           const count = async () =>
             Promise.all(f.servers.map((s) => s.db.selectFrom('versions').select('id').execute()))
           const before = await count()
-          await rounds(3)
+          await rounds(3, false)
           expect(await count()).toEqual(before)
           await a!.write('Notes/Member.md', '---\ngroups: ["[[Foreign]]"]\n---\nleft\n')
           await rounds()
@@ -107,12 +135,17 @@ describe.each(process.env.ABELE_TEST_PG_URL ? (['sqlite', 'pg'] as const) : (['s
               await expect(d.sync(id)).rejects.toMatchObject({ code: 'scope_unavailable' })
               expect(await d.text('Notes/Member.md')).toContain('returned')
             }
+          console.info(`014/041/057–068: ${totalSyncs} syncs across convergence/idle phases`)
+          // Seven changing phases need at most four rounds each; retain all
+          // three deliberate idle rounds as a separate non-mutation check.
+          expect(totalSyncs, 'bounded convergence work').toBeLessThanOrEqual(
+            (7 * 4 + 3) * f.devices.reduce((n, d) => n + d.connections.size, 0)
+          )
         } finally {
           await f.close()
         }
       },
-      // This bounded six-connection workflow takes ~8.5 s alone on Linux/ext4;
-      // allow parallel-runner contention and durable cleanup without a speed assertion.
+      // Deadlock guard only; phase convergence is bounded by sync counts above.
       60 * 1_000
     )
 
