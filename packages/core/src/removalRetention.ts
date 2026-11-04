@@ -7,7 +7,9 @@ import { transact } from './stateTransaction.js'
 import { MAX_CHUNK_BYTES } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
 import { stoppableFileEffects } from './guard.js'
-import { ScanWork, type ScanScheduling } from './scanWork.js'
+import { ScanWork, runSteps, scanScheduling, type ScanScheduling } from './scanWork.js'
+import { pool } from './apply.js'
+import { isFileFailure } from './fileRetry.js'
 
 const SUMMARY = '.abele-sync/retained-removals/summary.json'
 const DAY = 86400000
@@ -49,11 +51,22 @@ const same = (a: StateEntry, b: StateEntry) =>
 interface RetentionRuntime {
   queue: Promise<unknown>
   volatile: Map<string, { base: StateEntry; committed: boolean }>
+  /** Live cohorts are already durable, but their caller still owns settlement. */
+  cohorts?: Map<string, number>
 }
 const runtimeKey = Symbol.for('abele.sync.removal-retention-runtime-v1')
 const shared = globalThis as unknown as Record<symbol, RetentionRuntime | undefined>
-const runtime = (shared[runtimeKey] ??= { queue: Promise.resolve(), volatile: new Map() })
+const runtime: RetentionRuntime = (shared[runtimeKey] ??= {
+  queue: Promise.resolve(),
+  volatile: new Map(),
+})
 const volatile = runtime.volatile
+const activeCohorts = (runtime.cohorts ??= new Map<string, number>())
+function releaseCohort(id: string): void {
+  const count = activeCohorts.get(id) ?? 0
+  if (count <= 1) activeCohorts.delete(id)
+  else activeCohorts.set(id, count - 1)
+}
 function exclusive<T>(work: () => Promise<T>): Promise<T> {
   const result = runtime.queue.then(work, work)
   runtime.queue = result.then(
@@ -63,8 +76,251 @@ function exclusive<T>(work: () => Promise<T>): Promise<T> {
   return result
 }
 
+export interface RemovalCohortItem {
+  operation: ConditionalFileOperation
+  id?: string
+  decision?: string
+}
+
+/** A bounded set of durable owners. Always await close in finally, after all
+ * retain calls finish, before acknowledging a host-only removal. Core ledger
+ * decisions remain independently durable and are never replaced by this handle.
+ * Only operations supplied at preparation are admitted; authorization is still
+ * checked after each conditional capture. Unused owners transfer no bytes. */
+export interface RemovalCohort {
+  retain(operation: ConditionalFileOperation): Promise<boolean>
+  close(): Promise<void>
+  /** Internal core lookup; returns no owner for a different content version. */
+  owner(base: FileVersion & { path: string }): string | undefined
+}
+
+/** Additive host API: one prepared summary precedes every capture, one final
+ * summary acknowledges the cohort. A crash uses those prepared owners and each
+ * host conditional journal, without relying on the in-memory handle. */
+export async function prepareRemovalCohort(
+  fs: FileSystem,
+  items: readonly RemovalCohortItem[],
+  options: RemovalRetentionPolicy = {}
+): Promise<RemovalCohort> {
+  return exclusive(() => prepareCohort(fs, items, options))
+}
+
+/** Host bulk convenience: at most four captures, drain issued work on failure,
+ * and acknowledge only after the cohort summary has durably settled. */
+export async function retainRemovals(
+  fs: FileSystem,
+  operations: readonly ConditionalFileOperation[],
+  options: RemovalRetentionPolicy = {}
+): Promise<boolean[]> {
+  const work = new ScanWork(options)
+  const cohort = await prepareRemovalCohort(
+    fs,
+    await work.map(operations, (operation) => ({ operation })),
+    options
+  )
+  const results = new Array<boolean>(operations.length)
+  try {
+    await pool(await work.collect(operations.entries()), 4, async ([at, op]) => {
+      results[at] = await cohort.retain(op)
+    })
+    return results
+  } finally {
+    await cohort.close()
+  }
+}
+
+async function prepareCohort(
+  fs: FileSystem,
+  items: readonly RemovalCohortItem[],
+  options: RemovalRetentionPolicy
+): Promise<RemovalCohort> {
+  checkCancellation(options.signal)
+  const work = new ScanWork(options)
+  const rows = await retentionSnapshot(fs, options)
+  const busy = new Set<string>(),
+    ids = new Set<string>()
+  for (const row of rows) {
+    const pause = work.step()
+    if (pause) await pause
+    ids.add(row.id)
+    if (row.phase !== 'committed' && row.phase !== 'restored') busy.add(row.path)
+  }
+  const owners = new Map<string, RetainedRemoval>()
+  const requests = new Map<string, ConditionalFileOperation>()
+  const unreadable = new Map<string, unknown>()
+  for (const item of items) {
+    const pause = work.step()
+    if (pause) await pause
+    const op = item.operation
+    if (op.effect.kind !== 'remove' || op.effect.retainAt)
+      throw new EngineError('protocol', 'expected public removal')
+    if (!requests.has(op.path))
+      requests.set(op.path, {
+        ...op,
+        expected: op.expected ? { ...op.expected } : null,
+        effect: { ...op.effect },
+      })
+    if (busy.has(op.path) || owners.has(op.path) || op.expected === null) continue
+    const id = item.id ?? crypto.randomUUID()
+    if (ids.has(id)) throw new EngineError('conflict', 'duplicate removal owner')
+    ids.add(id)
+    let identity: string | null | undefined
+    try {
+      identity = op.expected.identity ?? (await fs.fileIdentity?.(op.path))
+    } catch (error) {
+      checkCancellation(options.signal)
+      if (!isFileFailure(error) && !(error instanceof EngineError && error.code === 'conflict'))
+        throw error
+      // Defer a per-path failure to its ordinary placement/retry boundary. No
+      // capture has happened, and other members can still prepare safely.
+      unreadable.set(op.path, error)
+      continue
+    }
+    if (identity === null) continue
+    const row: RetainedRemoval = {
+      id,
+      path: op.path,
+      victim: `.abele-sync/retained-removals/${id}/victim`,
+      capturedAt: timestamp(options.now?.() ?? Date.now()),
+      expected: { ...op.expected, ...(identity ? { identity } : {}) },
+      phase: 'prepared',
+      ...(item.decision ? { decision: item.decision } : {}),
+    }
+    owners.set(op.path, row)
+    rows.push(row)
+  }
+  // Validate before publication, including caller-supplied IDs and paths.
+  await runSteps(decodeSnapshotSteps(rows), work)
+  if (owners.size) await save(fs, rows)
+  const registered: string[] = []
+  try {
+    const drain = new ScanWork({ yieldTask: options.yieldTask })
+    for (const row of owners.values()) {
+      const pause = drain.step()
+      if (pause) await pause
+      activeCohorts.set(row.id, (activeCohorts.get(row.id) ?? 0) + 1)
+      registered.push(row.id)
+    }
+  } catch (error) {
+    for (const id of registered) releaseCohort(id)
+    throw error
+  }
+  let closed = false,
+    closing: Promise<void> | undefined
+  const used = new Set<string>(),
+    removed = new Set<string>()
+  const running = new Set<Promise<unknown>>()
+  const owner = (base: FileVersion & { path: string }) => {
+    const row = owners.get(base.path)
+    return row &&
+      row.expected.sha === base.sha &&
+      row.expected.size === base.size &&
+      row.expected.mtime === base.mtime &&
+      (base.identity === undefined ||
+        row.expected.identity === undefined ||
+        row.expected.identity === base.identity)
+      ? row.id
+      : undefined
+  }
+  const retain = async (op: ConditionalFileOperation): Promise<boolean> => {
+    op = { ...op, expected: op.expected ? { ...op.expected } : null, effect: { ...op.effect } }
+    if (closed) throw new EngineError('conflict', 'removal cohort closed')
+    const pause = work.step()
+    if (pause) await pause
+    while (running.size >= 4) await Promise.race(running).catch(() => {})
+    if (closed) throw new EngineError('conflict', 'removal cohort closed')
+    checkCancellation(options.signal)
+    if (op.effect.kind !== 'remove' || op.effect.retainAt)
+      throw new EngineError('protocol', 'expected public removal')
+    const request = requests.get(op.path)
+    if (!request || busy.has(op.path)) return false
+    if (unreadable.has(op.path)) throw unreadable.get(op.path)
+    if (request.expected === null)
+      return op.expected === null ? ((await fs.conditionalFile?.(op)) ?? false) : false
+    if (
+      !op.expected ||
+      op.expected.sha !== request.expected.sha ||
+      op.expected.size !== request.expected.size ||
+      op.expected.mtime !== request.expected.mtime
+    )
+      return false
+    const row = owners.get(op.path)
+    if (!row)
+      return (await fs.stat(op.path)) === null
+        ? ((await fs.conditionalFile?.({ ...op, expected: null })) ?? false)
+        : false
+    if (owner({ ...op.expected, path: op.path }) !== row?.id || used.has(row.id)) return false
+    used.add(row.id)
+    // The durable prepared proof remains sufficient if close is interrupted.
+    op.expected = {
+      ...op.expected,
+      ...(row.expected.identity ? { identity: row.expected.identity } : {}),
+    }
+    row.expected = { ...op.expected }
+    const task = executeRetained(
+      fs,
+      op,
+      row,
+      async () => {},
+      async () => {
+        removed.add(row.id)
+      },
+      async () => {},
+      () => options.now?.() ?? Date.now()
+    )
+    running.add(task)
+    try {
+      return await task
+    } finally {
+      running.delete(task)
+    }
+  }
+  return {
+    owner,
+    retain,
+    close: () =>
+      (closing ??= (async () => {
+        closed = true
+        await Promise.allSettled(running)
+        try {
+          await exclusive(async () => {
+            if (!owners.size) return
+            const latest = await retentionSnapshot(fs, { yieldTask: options.yieldTask })
+            const merged: RetainedRemoval[] = []
+            // Drain ownership publication even if pause arrived during capture.
+            const drain = new ScanWork({ yieldTask: options.yieldTask })
+            for (const current of latest) {
+              const pause = drain.step()
+              if (pause) await pause
+              const row = owners.get(current.path)
+              if (row?.id !== current.id) {
+                merged.push(current)
+                continue
+              }
+              if (removed.has(row.id)) continue
+              if (!used.has(row.id) && (await fs.stat(row.victim)) === null) continue
+              merged.push(row)
+            }
+            await save(fs, merged)
+          })
+        } finally {
+          const cleanup = new ScanWork()
+          for (const row of owners.values()) {
+            const pause = cleanup.step()
+            if (pause) await pause
+            releaseCohort(row.id)
+            if (!used.has(row.id) || removed.has(row.id)) volatile.delete(row.id)
+          }
+        }
+      })()),
+  }
+}
+
 /** One metadata summary; startup never walks or hashes retention contents. */
-export async function retentionSnapshot(fs: FileSystem): Promise<RetainedRemoval[]> {
+export async function retentionSnapshot(
+  fs: FileSystem,
+  options: ScanScheduling = {}
+): Promise<RetainedRemoval[]> {
   if ((await fs.stat(SUMMARY)) === null) return []
   let text: string
   if (fs.openRead) {
@@ -86,12 +342,16 @@ export async function retentionSnapshot(fs: FileSystem): Promise<RetainedRemoval
     }
   } else text = new TextDecoder().decode(await fs.read(SUMMARY))
   const raw: unknown = JSON.parse(text)
-  return decodeRetentionSnapshot(raw)
+  return runSteps(decodeSnapshotSteps(raw), new ScanWork(options))
 }
 export function decodeRetentionSnapshot(raw: unknown): RetainedRemoval[] {
+  return runSteps(decodeSnapshotSteps(raw))
+}
+function* decodeSnapshotSteps(raw: unknown): Generator<void, RetainedRemoval[]> {
   if (!Array.isArray(raw)) throw new EngineError('io', 'invalid removal retention summary')
   const ids = new Set<string>()
   for (const row of raw) {
+    yield
     if (
       !row ||
       typeof row !== 'object' ||
@@ -225,58 +485,71 @@ export async function retainRemoval(
     }
     rows.push(row)
     await save(fs, rows)
-    let captured: boolean | undefined
-    try {
-      captured = await fs.conditionalFile?.({
-        path: op.path,
-        expected: op.expected,
-        effect: fs.conditionalCapture
-          ? { kind: 'remove', retainAt: row.victim }
-          : { kind: 'move', to: row.victim },
-      })
-    } catch (error) {
-      // An allocation with no transferred victim owns no bytes. The host's
-      // conditional journal still owns any interrupted internal capture.
-      if ((await fs.stat(row.victim)) === null)
-        await save(
+    return executeRetained(
+      fs,
+      op,
+      row,
+      () => save(fs, rows),
+      () =>
+        save(
           fs,
           rows.filter((one) => one.id !== id)
-        )
-      throw error
-    }
-    if (!captured) {
-      if ((await fs.stat(row.victim)) === null)
-        await save(
-          fs,
-          rows.filter((one) => one.id !== id)
-        )
-      return false
-    }
-    row.phase = 'held'
-    const capturedIdentity = await fs.fileIdentity?.(row.victim)
-    if (row.expected.identity === undefined && capturedIdentity)
-      row.expected = { ...row.expected, identity: capturedIdentity }
-    row.capturedAt = timestamp(options.clock?.() ?? options.now ?? Date.now())
-    await save(fs, rows)
-    let accepted = false
-    try {
-      accepted = (!op.authorize || (await op.authorize())) && (await matches(fs, row))
-    } finally {
-      if (!accepted && (await restore(fs, row))) {
-        await fs.removeDirectory?.(row.victim.slice(0, row.victim.lastIndexOf('/')))
-        await save(
-          fs,
-          rows.filter((one) => one.id !== id)
-        )
-      }
-    }
-    if (!accepted) return false
-    if (!row.decision) {
-      row.phase = 'committed'
-      await save(fs, rows)
-    }
-    return true
+        ),
+      () => save(fs, rows),
+      () => options.clock?.() ?? options.now ?? Date.now()
+    )
   })
+}
+
+async function executeRetained(
+  fs: FileSystem,
+  op: ConditionalFileOperation,
+  row: RetainedRemoval,
+  held: () => Promise<void>,
+  dropped: () => Promise<void>,
+  committed: () => Promise<void>,
+  clock: () => number
+): Promise<boolean> {
+  let captured: boolean | undefined
+  try {
+    captured = await fs.conditionalFile?.({
+      path: op.path,
+      expected: op.expected,
+      effect: fs.conditionalCapture
+        ? { kind: 'remove', retainAt: row.victim }
+        : { kind: 'move', to: row.victim },
+    })
+  } catch (error) {
+    // An allocation with no transferred victim owns no bytes. The host's
+    // conditional journal still owns any interrupted internal capture.
+    if ((await fs.stat(row.victim)) === null) await dropped()
+    throw error
+  }
+  if (!captured) {
+    if ((await fs.stat(row.victim)) === null) await dropped()
+    return false
+  }
+  row.phase = 'held'
+  const capturedIdentity = await fs.fileIdentity?.(row.victim)
+  if (row.expected.identity === undefined && capturedIdentity)
+    row.expected = { ...row.expected, identity: capturedIdentity }
+  row.capturedAt = timestamp(clock())
+  await held()
+  let accepted = false
+  try {
+    accepted = (!op.authorize || (await op.authorize())) && (await matches(fs, row))
+  } finally {
+    if (!accepted && (await restore(fs, row))) {
+      await fs.removeDirectory?.(row.victim.slice(0, row.victim.lastIndexOf('/')))
+      await dropped()
+    }
+  }
+  if (!accepted) return false
+  if (!row.decision) {
+    row.phase = 'committed'
+    await committed()
+  }
+  return true
 }
 
 export async function captureRemoval(
@@ -287,11 +560,46 @@ export async function captureRemoval(
   now?: number,
   capturedIdentity?: string | null,
   expected: FileVersion = base,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  cohort?: RemovalCohort
 ): Promise<boolean> {
   base = { ...base }
   expected = { ...expected }
   if (!fs.conditionalFile) return false
+  const preparedId = cohort?.owner({ ...expected, path: base.path })
+  if (preparedId) {
+    checkCancellation(signal)
+    if (!(await authorize())) return false
+    const identity =
+      capturedIdentity !== undefined ? capturedIdentity : await fs.fileIdentity?.(base.path)
+    await state.setMeta?.(`pull-base:${base.path}`, JSON.stringify({ base }))
+    if (identity === null || (await fs.stat(base.path)) === null)
+      return await fs.conditionalFile({
+        path: base.path,
+        expected: null,
+        effect: { kind: 'remove' },
+        authorize,
+      })
+    // A changed claim is not permission to fall back to a new owner.
+    if (state.getMeta && state.setMeta) {
+      const raw = await state.getMeta(decisionKey(preparedId))
+      const decision = raw ? (JSON.parse(raw) as Decision) : null
+      if (
+        !decision ||
+        decision.id !== preparedId ||
+        decision.committed ||
+        !same(decision.base, base) ||
+        (await state.getMeta(pointerKey(base))) !== preparedId
+      )
+        return false
+    }
+    return cohort!.retain({
+      path: base.path,
+      expected: { ...expected, ...(identity ? { identity } : {}) },
+      effect: { kind: 'remove' },
+      authorize,
+    })
+  }
   await recoverRemovals(fs, state, { signal }, base.path)
   checkCancellation(signal)
   if (!(await authorize())) return false
@@ -363,6 +671,70 @@ export async function captureRemoval(
         if ((await tx.getMeta!(pointerKey(base))) === id) await tx.setMeta!(pointerKey(base), null)
       })
   }
+}
+
+/** Prepare the independent core ledger claims atomically, then the physical
+ * owners, before the first capture. A crash between those publications owns no
+ * transferred bytes and ordinary allocation recovery retires the claims. */
+export async function prepareCaptureCohort(
+  fs: FileSystem,
+  state: StateStore,
+  bases: readonly StateEntry[],
+  policy: RemovalRetentionPolicy = {}
+): Promise<RemovalCohort> {
+  const options = { ...scanScheduling(state), ...policy }
+  if (bases.length) {
+    const work = new ScanWork(options)
+    await recoverRemovals(
+      fs,
+      state,
+      options,
+      await work.set(await work.map(bases, (base) => base.path))
+    )
+  }
+  return exclusive(async () => {
+    const work = new ScanWork(options)
+    const items: RemovalCohortItem[] = []
+    const claims: Array<{ id: string; base: StateEntry }> = []
+    const paths = new Set<string>()
+    await transact(state, async (tx) => {
+      for (const entry of bases) {
+        const pause = work.step()
+        if (pause) await pause
+        if (paths.has(entry.path)) continue
+        paths.add(entry.path)
+        const base = { ...entry },
+          id = crypto.randomUUID()
+        const current = await tx.byFileId(base.fileId)
+        if (!current || !same(current, base)) continue
+        if (state.getMeta && state.setMeta) {
+          if (await tx.getMeta!(pointerKey(base))) continue
+          await tx.setMeta!(
+            decisionKey(id),
+            JSON.stringify({ id, base, committed: false } satisfies Decision)
+          )
+          await tx.setMeta!(pointerKey(base), id)
+        }
+        claims.push({ id, base })
+        items.push({
+          id,
+          decision: state.getMeta && state.setMeta ? decisionKey(id) : `volatile-removal:${id}`,
+          operation: { path: base.path, expected: base, effect: { kind: 'remove' } },
+        })
+      }
+    })
+    const cohort = await prepareCohort(fs, items, options)
+    if (!state.getMeta || !state.setMeta) {
+      const drain = new ScanWork()
+      for (const claim of claims) {
+        const pause = drain.step()
+        if (pause) await pause
+        if (cohort.owner(claim.base) === claim.id)
+          volatile.set(claim.id, { base: claim.base, committed: false })
+      }
+    }
+    return cohort
+  })
 }
 
 /** A replacement's displaced object shares its installation/stage owner's
@@ -469,12 +841,13 @@ export async function recoverRemovals(
   fs: FileSystem,
   state?: StateStore,
   policy: RemovalRetentionPolicy = {},
-  onlyPath?: string
+  onlyPath?: string | ReadonlySet<string>
 ): Promise<void> {
   fs = stoppableFileEffects(fs, () => policy.signal)
   await exclusive(async () => {
     checkCancellation(policy.signal)
-    let rows = await retentionSnapshot(fs)
+    const selected = typeof onlyPath === 'string' ? new Set([onlyPath]) : onlyPath
+    let rows = await retentionSnapshot(fs, policy)
     const work = new ScanWork(policy)
     const ownedIds = new Set<string>()
     for (const row of rows) {
@@ -487,11 +860,11 @@ export async function recoverRemovals(
       throw new EngineError('protocol', 'invalid retention byte limit')
     // A crash can leave the durable claim before any filesystem allocation.
     // No summary owner means no victim was transferred into this namespace.
-    const allocations = new Set((await state?.metadataKeys?.('removal-decision:')) ?? [])
+    const allocations = await work.set((await state?.metadataKeys?.('removal-decision:')) ?? [])
     if (state?.getMeta && !state.metadataKeys)
       for await (const base of state.all()) {
         await work.step()
-        if (onlyPath !== undefined && base.path !== onlyPath) continue
+        if (selected !== undefined && !selected.has(base.path)) continue
         const id = await state.getMeta(pointerKey(base))
         if (id) allocations.add(decisionKey(id))
       }
@@ -501,7 +874,7 @@ export async function recoverRemovals(
       if (!raw) continue
       const decision = JSON.parse(raw) as Decision
       if (ownedIds.has(decision.id)) continue
-      if (onlyPath !== undefined && decision.base.path !== onlyPath) continue
+      if (selected !== undefined && !selected.has(decision.base.path)) continue
       await transact(state!, async (tx) => {
         if ((await tx.getMeta!(key)) !== raw) return
         checkCancellation(policy.signal)
@@ -512,28 +885,33 @@ export async function recoverRemovals(
         }
       })
     }
-    for (const row of [...rows]) {
-      await work.step()
-      if (onlyPath !== undefined && row.path !== onlyPath) continue
+    // Publish ALL settled phases before retiring ANY corresponding decision.
+    // If interrupted before this barrier, every prepared owner is still replayable.
+    let phaseChanged = false
+    const decisions = new Map<
+      string,
+      { raw: string | null; decision: Decision | null; ephemeral: boolean }
+    >()
+    for (const row of rows) {
+      const pause = work.step()
+      if (pause) await pause
+      if (activeCohorts.has(row.id) || (selected !== undefined && !selected.has(row.path))) continue
       if (row.publication) {
         if (row.phase !== 'prepared' || (await fs.stat(row.victim)) !== null) continue
         row.phase = 'restored'
         delete row.publication
+        phaseChanged = true
       }
-      const ephemeral = row.decision?.startsWith('volatile-removal:')
+      const ephemeral = row.decision?.startsWith('volatile-removal:') === true
       const live = ephemeral ? volatile.get(row.id) : undefined
       if (row.decision && !state && !ephemeral) continue
-      const raw = row.decision && !ephemeral ? await state!.getMeta?.(row.decision) : null
+      const raw =
+        row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
       const decision = raw ? (JSON.parse(raw) as Decision) : null
+      decisions.set(row.id, { raw, decision, ephemeral })
       if (row.phase !== 'committed' && row.phase !== 'restored') {
-        // Capture may have finished long after the allocation timestamp, then
-        // crashed before acknowledgement. Restart its conservative minimum age.
         if (row.phase === 'prepared') row.capturedAt = now
         if (row.replacement) {
-          // A receipt/stage owner was handled above. Without one, publication
-          // preceded capture and needs no further acknowledgement. Keep this
-          // distinction durable across a crash before the phase save; restoring
-          // here would invent a conflict alongside the published replacement.
           if ((await fs.stat(row.victim)) === null) row.phase = 'restored'
           else {
             const identity = await fs.fileIdentity?.(row.victim)
@@ -544,40 +922,63 @@ export async function recoverRemovals(
         } else if (live?.committed || (decision?.id === row.id && decision.committed))
           row.phase = 'committed'
         else if (await restore(fs, row)) row.phase = 'restored'
-        await save(fs, rows)
+        phaseChanged = true
       }
-      if (row.phase !== 'committed' && row.phase !== 'restored') continue
+    }
+    if (phaseChanged) await save(fs, rows)
+    const gone = new Set<string>()
+    let cleaned = false
+    for (const row of rows) {
+      const pause = work.step()
+      if (pause) await pause
+      const observed = decisions.get(row.id)
+      if (!observed || (row.phase !== 'committed' && row.phase !== 'restored')) continue
+      const { raw, decision, ephemeral } = observed
+      let retired = true
       if (row.decision && raw) {
-        await transact(state!, async (tx) => {
-          if ((await tx.getMeta?.(row.decision!)) !== raw) return
+        retired = await transact(state!, async (tx) => {
+          if ((await tx.getMeta?.(row.decision!)) !== raw) return false
           checkCancellation(policy.signal)
           await tx.setMeta!(row.decision!, null)
           if ((await tx.getMeta?.(pointerKey(decision!.base))) === row.id) {
             checkCancellation(policy.signal)
             await tx.setMeta!(pointerKey(decision!.base), null)
           }
+          return true
         })
       }
+      if (!retired) continue
       if (row.decision) {
         if (ephemeral) volatile.delete(row.id)
         delete row.decision
-        await save(fs, rows)
+        cleaned = true
       }
       if (row.phase === 'restored') {
         await fs.removeDirectory?.(row.victim.slice(0, row.victim.lastIndexOf('/')))
-        rows = rows.filter((one) => one.id !== row.id)
-        await save(fs, rows)
+        gone.add(row.id)
+        cleaned = true
       }
+    }
+    if (cleaned) {
+      rows = await work.collect(rows, (row) => !gone.has(row.id))
+      await save(fs, rows)
     }
     // Standalone departure replay owns recovery of its capture, not the host's
     // reclamation policy. Cycle/host maintenance supplies that policy separately.
     if (onlyPath !== undefined) return
-    let total = rows.reduce((sum, row) => sum + row.expected.size, 0)
-    for (const row of [...rows].sort(
-      (a, b) => a.capturedAt - b.capturedAt || a.id.localeCompare(b.id)
-    )) {
+    let total = 0
+    for (const row of rows) {
+      const pause = work.step()
+      if (pause) await pause
+      total += row.expected.size
+    }
+    const ordered = await work.collect(rows)
+    await work.sort(ordered, (a, b) => a.capturedAt - b.capturedAt || a.id.localeCompare(b.id))
+    gone.clear()
+    for (const row of ordered) {
       await work.step()
       if (
+        activeCohorts.has(row.id) ||
         row.phase !== 'committed' ||
         now - row.capturedAt < DAY ||
         (total <= cap && now - row.capturedAt < 7 * DAY)
@@ -592,9 +993,9 @@ export async function recoverRemovals(
       }
       total -= row.expected.size
       await fs.removeDirectory?.(row.victim.slice(0, row.victim.lastIndexOf('/')))
-      rows = rows.filter((one) => one.id !== row.id)
-      await save(fs, rows)
+      gone.add(row.id)
     }
+    if (gone.size) await save(fs, await work.collect(rows, (row) => !gone.has(row.id)))
     if (total > cap)
       policy.log?.(
         `removal retention: ${total} bytes exceeds ${cap}; victims younger than 24 hours remain protected`

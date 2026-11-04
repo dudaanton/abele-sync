@@ -1,3 +1,5 @@
+import { ScanWork, scanScheduling } from './scanWork.js'
+import { prepareCaptureCohort } from './removalRetention.js'
 import {
   placementLimit,
   placementState,
@@ -36,7 +38,7 @@ import { deferredSource, stageFrom, touchesDeferred, type Staged } from './defer
 import type { FileSystem } from './fs.js'
 import { fingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
-import { PullPlacer } from './pullPlace.js'
+import { PullPlacer, bindRemovalCohort } from './pullPlace.js'
 import type { PullOptions, PullReport } from './puller.js'
 import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -650,6 +652,19 @@ export class Puller {
     completed?: (change: ChangeItem) => Promise<void>
   ): Promise<void> {
     this.lastCompleted = null
+    const bases: StateEntry[] = []
+    const work = new ScanWork(scanScheduling(this.state))
+    for (const change of changes) {
+      const pause = work.step()
+      if (pause) await pause
+      if (change.op !== 'delete' && change.sha !== null) continue
+      const base = await this.state.byFileId(change.file_id)
+      if (base) bases.push(base)
+    }
+    const cohort = bases.length
+      ? await prepareCaptureCohort(this.fs, this.state, bases, { signal: this.opts.signal })
+      : undefined
+    bindRemovalCohort(this.placer, cohort)
     try {
       await this.pageItems(changes, completed)
     } catch (error) {
@@ -658,6 +673,9 @@ export class Puller {
       if (this.opts.signal?.aborted && this.lastCompleted !== null)
         await completed?.(this.lastCompleted)
       throw error
+    } finally {
+      bindRemovalCohort(this.placer, undefined)
+      await cohort?.close()
     }
   }
 

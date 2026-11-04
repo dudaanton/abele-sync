@@ -65,6 +65,11 @@ export interface EngineClient {
     obligation: DepartureObligation,
     signal?: AbortSignal
   ): Promise<false | ((tx: StateStore) => Promise<boolean>)>
+  /** Optional bounded retention preparation; close after independent settlements. */
+  prepareDepartureCohort?(
+    obligations: readonly DepartureObligation[],
+    signal?: AbortSignal
+  ): Promise<{ close(): Promise<void> } | undefined>
   commitRaw(ops: CommitOp[], key: string): Promise<CommitOutcome>
   commit(ops: CommitOp[], key: string): Promise<CommitResponse>
   /** Both upload methods perform an authoritative existence check before sending bytes. */

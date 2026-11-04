@@ -2,11 +2,17 @@ import { V2ChangeSchema, type V2Change } from '@abele/sync-protocol'
 import type { StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
 import { commitAppliedSettlement } from './settlement.js'
-import { firstSettlementSequence, indexSettlement, sequenceKey } from './settlementIndex.js'
+import {
+  firstSettlementSequence,
+  indexSettlement,
+  sequenceKey,
+  settlementSequences,
+} from './settlementIndex.js'
 import { checkCancellation } from './cancellation.js'
 import type { FileSystem } from './fs.js'
 import type { FileRetries } from './fileRetry.js'
 import { DEPARTURE_MARK, writeDepartureMark } from './departureMarks.js'
+import { ScanWork, scanScheduling } from './scanWork.js'
 
 export interface DepartureEvent {
   connection: string
@@ -185,89 +191,111 @@ export async function captureDepartures(
  * Host effects run outside the short resolution transaction. */
 export async function dispatchDepartures(
   state: StateStore,
-  client: Pick<EngineClient, 'settleDeparture'>,
+  client: Pick<EngineClient, 'settleDeparture' | 'prepareDepartureCohort'>,
   signal?: AbortSignal,
   limit = 1000,
   retries?: FileRetries
 ): Promise<void> {
-  for (let count = 0; count < limit; count++) {
-    checkCancellation(signal)
-    const sequence = await firstSettlementSequence(state)
-    if (sequence === null) return
-    const raw = await state.getMeta?.(key(sequence))
-    if (!raw) throw new Error('missing departure obligation')
-    const row = decodeDeparture(raw)
-    if (!row.pending || row.event.cursor !== sequence)
-      throw new Error('invalid departure obligation')
-    if (retries && !retries.ready(row.event.path, 'departure')) return
-    const member = await state.getMeta?.(membershipKey(row.event.file_id))
-    if (member) {
-      const proof = decodeMembership(member)
-      if (proof.event.file_id !== row.event.file_id)
-        throw new Error('departure membership proof names another identity')
-      if (
-        proof.connection === row.connection &&
-        proof.generation === row.generation &&
-        proof.event.cursor > sequence
-      )
-        row.supersededBy = proof.event
+  const obligations: DepartureObligation[] = []
+  const work = new ScanWork({ ...scanScheduling(state), signal })
+  if (client.prepareDepartureCohort)
+    for (const sequence of await settlementSequences(state, limit)) {
+      const pause = work.step()
+      if (pause) await pause
+      checkCancellation(signal)
+      const raw = await state.getMeta?.(key(sequence))
+      if (!raw) throw new Error('missing departure obligation')
+      const row = decodeDeparture(raw)
+      if (!row.pending || row.event.cursor !== sequence)
+        throw new Error('invalid departure obligation')
+      if (retries && !retries.ready(row.event.path, 'departure')) break
+      obligations.push(row)
     }
-    const publish = await client.settleDeparture?.(row, signal)
-    checkCancellation(signal)
-    const wait = () =>
-      commitAppliedSettlement(
+  const cohort = await client.prepareDepartureCohort?.(obligations, signal)
+  try {
+    for (let count = 0; count < limit; count++) {
+      const pause = work.step()
+      if (pause) await pause
+      checkCancellation(signal)
+      const sequence = await firstSettlementSequence(state)
+      if (sequence === null) return
+      const raw = await state.getMeta?.(key(sequence))
+      if (!raw) throw new Error('missing departure obligation')
+      const row = decodeDeparture(raw)
+      if (!row.pending || row.event.cursor !== sequence)
+        throw new Error('invalid departure obligation')
+      if (retries && !retries.ready(row.event.path, 'departure')) return
+      const member = await state.getMeta?.(membershipKey(row.event.file_id))
+      if (member) {
+        const proof = decodeMembership(member)
+        if (proof.event.file_id !== row.event.file_id)
+          throw new Error('departure membership proof names another identity')
+        if (
+          proof.connection === row.connection &&
+          proof.generation === row.generation &&
+          proof.event.cursor > sequence
+        )
+          row.supersededBy = proof.event
+      }
+      const publish = await client.settleDeparture?.(row, signal)
+      checkCancellation(signal)
+      const wait = () =>
+        commitAppliedSettlement(
+          state,
+          async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
+          async (tx) => {
+            if ((await tx.getMeta!(key(sequence))) !== raw) return
+            await retries?.failed(
+              row.event.path,
+              'departure',
+              new Error('connection departure awaits host handling or local authority'),
+              false,
+              tx,
+              key(sequence)
+            )
+          }
+        )
+      if (!publish) {
+        if (retries) await wait()
+        return
+      }
+      checkCancellation(signal)
+      await commitAppliedSettlement(
         state,
         async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
         async (tx) => {
-          if ((await tx.getMeta!(key(sequence))) !== raw) return
-          await retries?.failed(
-            row.event.path,
-            'departure',
-            new Error('connection departure awaits host handling or local authority'),
-            false,
-            tx,
-            key(sequence)
+          if ((await tx.getMeta!(key(sequence))) !== raw) throw new Error('departure owner changed')
+          if (!(await publish(tx))) return
+          if (
+            !(await predatesDeparture(
+              tx,
+              row.event.file_id,
+              sequence,
+              row.connection,
+              row.generation
+            ))
           )
+            await tx.setMeta!(
+              completedKey(row.event.file_id),
+              JSON.stringify({
+                connection: row.connection,
+                generation: row.generation,
+                event: row.event,
+              })
+            )
+          await tx.setMeta!(key(sequence), JSON.stringify({ ...row, pending: false }))
+          await indexSettlement(tx, sequence, false)
+          await retries?.succeeded(row.event.path, 'departure', tx)
+          checkCancellation(signal)
         }
       )
-    if (!publish) {
-      if (retries) await wait()
-      return
-    }
-    checkCancellation(signal)
-    await commitAppliedSettlement(
-      state,
-      async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
-      async (tx) => {
-        if ((await tx.getMeta!(key(sequence))) !== raw) throw new Error('departure owner changed')
-        if (!(await publish(tx))) return
-        if (
-          !(await predatesDeparture(
-            tx,
-            row.event.file_id,
-            sequence,
-            row.connection,
-            row.generation
-          ))
-        )
-          await tx.setMeta!(
-            completedKey(row.event.file_id),
-            JSON.stringify({
-              connection: row.connection,
-              generation: row.generation,
-              event: row.event,
-            })
-          )
-        await tx.setMeta!(key(sequence), JSON.stringify({ ...row, pending: false }))
-        await indexSettlement(tx, sequence, false)
-        await retries?.succeeded(row.event.path, 'departure', tx)
-        checkCancellation(signal)
+      // A failed publication check must not spin on the same owner this pass.
+      if ((await firstSettlementSequence(state)) === sequence) {
+        if (retries) await wait()
+        return
       }
-    )
-    // A failed publication check must not spin on the same owner this pass.
-    if ((await firstSettlementSequence(state)) === sequence) {
-      if (retries) await wait()
-      return
     }
+  } finally {
+    await cohort?.close()
   }
 }

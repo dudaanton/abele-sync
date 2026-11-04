@@ -52,7 +52,10 @@ claims through their ledger entries, without walking filesystem content.
 2. Compare the captured object with the expected object/content. A replacement
    captured before the rename is refused; a replacement created at the public
    name after the rename is never touched. Persist the captured receipt before
-   returning it to core. A crash during capture is resolved from the host journal.
+   returning it to core. For a cohort this is the prepared summary owner plus
+   the host's durable conditional transfer; its held phase can be saved with the
+   other members. The prepared owner already records the observed object identity
+   when available. A crash during capture is resolved from the host journal.
 3. In the existing isolated state transaction, validate the exact source owner,
    path aliases, relevant holds, generation, incoming/outgoing decision and
    capture receipt. Publish the ledger transition and the committed removal
@@ -73,6 +76,92 @@ claims through their ledger entries, without walking filesystem content.
    only after cleanup is durably complete. Repeating any step is idempotent.
 
 Capture is reversible and may precede the transaction; destruction may not.
+
+## Removal cohorts
+
+A folder removal prepares all its independent owners in one durable summary
+replacement before the first capture. Each file still has its own immutable
+decision, conditional capture, authority checks, and ledger/CAS transition.
+Captures can run at most four at a time. The cohort closes with one summary
+replacement; core-owned captures remain held until their individual ledger
+decisions are observed as committed.
+
+Recovery first computes and durably publishes all settled phases in one summary
+replacement. Only then can it retire the corresponding state decisions, each
+with its existing transaction/CAS. A second summary replacement retires their
+labels and restored rows. Reclamation likewise removes eligible private victims
+before one final summary replacement. A crash before either summary barrier
+leaves sufficient old ownership evidence to repeat recovery. Cancellation stops
+new captures; issued work drains under its already durable owners. Closing must
+always be awaited in `finally`, including when capture or authorization fails.
+
+Live cohorts are reserved across adapter wrappers and SDK module copies, so
+maintenance cannot restore or reclaim a capture while its caller is settling it.
+The reservation is not recovery evidence: after process death the existing
+summary and core decisions alone determine whether to retain or restore bytes.
+The on-disk row format is unchanged and remains readable by older SDK versions.
+SDK collection passes use the existing task scheduler; atomic state publication,
+host callbacks, and native JSON encoding/decoding retain their existing contracts.
+
+### Additive host API and migration
+
+No `FileSystem` method changes are required. Existing `retainRemoval` calls keep
+their single-file behavior. Hosts removing a known set of files can use:
+
+```ts
+const results = await retainRemovals(fs, operations, { signal, yieldTask })
+```
+
+`operations` is a readonly array of existing `ConditionalFileOperation` remove
+operations. This convenience API prepares ownership, runs at most four captures,
+drains in-flight captures on error, and closes before resolving. Individual
+results preserve refusal versus success; uncertain I/O still throws.
+
+For a lifecycle with independent ledger commits, the additive API is:
+
+```ts
+prepareRemovalCohort(fs, items, options): Promise<RemovalCohort>
+prepareCaptureCohort(fs, state, bases, options): Promise<RemovalCohort>
+interface RemovalCohort {
+  retain(operation: ConditionalFileOperation): Promise<boolean>
+  close(): Promise<void>
+  owner(base: FileVersion & { path: string }): string | undefined
+}
+```
+
+Host `items` are `{ operation }` records. The optional `id` and `decision` fields
+are for core's immutable claim linkage; hosts normally let core allocate them.
+Options are the existing `RemovalRetentionPolicy`, including `signal`, `yieldTask`
+and `now`. `prepareCaptureCohort` prepares the state claims and physical owners;
+the caller still invokes `commitRemoval` in the exact ledger transaction.
+
+V2 clients without a host removal handler use cohorts automatically. Native
+hosts which implement `V2EngineClient.onRemoval` must opt in to the additive
+`onRemovalCohort` handler to benefit:
+
+```ts
+client.onRemovalCohort = async (obligation, cohort) => {
+  const base = obligation.base
+  if (base === null) return true
+  return cohort.retain({
+    path: base.path,
+    expected: base,
+    effect: { kind: 'remove' },
+    authorize: () => hostStillAllowsRemoval(obligation),
+  })
+}
+```
+
+This handler replaces `onRemoval` when present. Keep the host's current admission,
+cache/event, and authorization checks. Use the supplied `cohort.retain`, rather
+than recursively calling `retainRemoval` or performing an unowned unlink. Core
+prepares the cohort before callbacks, rechecks authority after each callback,
+commits each exact ledger decision, and closes the cohort in `finally` after the
+bounded dispatch pass. The host must not close that borrowed handle itself.
+Old `onRemoval` handlers keep their original behavior and need no immediate
+migration, but do not gain batched preparation. Other `EngineClient` adapters
+may implement the optional `prepareDepartureCohort(obligations, signal)` hook,
+returning a handle with `close()`; adapters without it retain the old path.
 If a public save lands after the committed decision, it belongs to the next
 operation and survives. If the decision cannot commit, the old capture remains
 recoverable even when restoring its original name is impossible.

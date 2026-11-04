@@ -1,5 +1,5 @@
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
-import { captureRemoval, commitRemoval } from './removalRetention.js'
+import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
 import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
 import { replayAuthority } from './replayAuthority.js'
@@ -52,6 +52,13 @@ const sameStat = (a: FileInfo | null, b: FileInfo | null): boolean =>
 const sameIndexedStat = (a: FileInfo | null, b: FileInfo | null): boolean =>
   sameStat(a, b) && (a === null || b === null || a.ctime === b.ctime)
 
+const removalCohorts = new WeakMap<PullPlacer, () => RemovalCohort | undefined>()
+/** Internal page scope, inherited by placement lanes without adding a public
+ * placement entry point or changing any pending-owner admission checks. */
+export function bindRemovalCohort(placer: PullPlacer, cohort: RemovalCohort | undefined): void {
+  removalCohorts.set(placer, () => cohort)
+}
+
 /** The disk half of one pull: the adapters and the options it runs over. */
 export class PullPlacer {
   private readonly budget: TransferBudget
@@ -84,6 +91,7 @@ export class PullPlacer {
     shared?: PullPlacer,
     private readonly drainCompletedSerial = true
   ) {
+    if (shared) removalCohorts.set(this, () => removalCohorts.get(shared)?.())
     this.pending =
       shared?.pending ?? new PendingPullWrites(state, fs, sequenceKnown, client, opts.signal)
     this.paths = shared?.paths ?? LocalPaths.filePass(fs, state)
@@ -422,7 +430,8 @@ export class PullPlacer {
         undefined,
         undefined,
         base,
-        this.opts.signal
+        this.opts.signal,
+        removalCohorts.get(this)?.()
       )
     } catch (error) {
       if (!this.inTheWay(error)) throw error

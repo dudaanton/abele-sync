@@ -1,4 +1,5 @@
 import type { StateStore } from './state.js'
+import { ScanWork, scanScheduling } from './scanWork.js'
 
 const PREFIX = 'settlement-departure:index:'
 export function sequenceKey(sequence: number): string {
@@ -47,4 +48,28 @@ export async function firstSettlementSequence(state: StateStore): Promise<number
   const sequence = parseInt(prefix, 16)
   sequenceKey(sequence)
   return sequence
+}
+
+/** Bounded ordered cohort discovery without enumerating completed history. */
+export async function settlementSequences(state: StateStore, limit: number): Promise<number[]> {
+  const out: number[] = [],
+    stack = ['']
+  const work = new ScanWork(scanScheduling(state))
+  while (stack.length && out.length < limit) {
+    const pause = work.step()
+    if (pause) await pause
+    const prefix = stack.pop()!
+    if (prefix.length === 14) {
+      out.push(parseInt(prefix, 16))
+      continue
+    }
+    const mask = await bitmap(state, prefix)
+    if (!mask) {
+      if (prefix.length) throw new Error('incomplete settlement index')
+      continue
+    }
+    for (let digit = 15; digit >= 0; digit--)
+      if (mask & (1 << digit)) stack.push(prefix + digit.toString(16))
+  }
+  return out
 }

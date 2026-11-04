@@ -1,5 +1,11 @@
 import { expiredManifestCursor } from './continuation.js'
-import { captureRemoval, commitRemoval, recoverRemovals } from './removalRetention.js'
+import {
+  captureRemoval,
+  commitRemoval,
+  recoverRemovals,
+  prepareCaptureCohort,
+  type RemovalCohort,
+} from './removalRetention.js'
 import {
   AbeleError,
   decodeAccessToken,
@@ -90,6 +96,7 @@ export class V2EngineClient implements EngineClient {
   private readonly files = new Map<string, Extract<V2ManifestItem, { sha: string }>>()
   private readonly byteSources = new Map<string, Extract<V2ManifestItem, { sha: string }>>()
   private ports: { fs: FileSystem; state: StateStore } | undefined
+  private departureCohort: RemovalCohort | undefined
   private directories: V2Directories | undefined
   private departureExcluded: (path: string) => boolean = () => false
   private readonly departed = new Set<string>()
@@ -546,6 +553,31 @@ export class V2EngineClient implements EngineClient {
   locallyPublishedDirectorySeqs(): ReadonlySet<number> {
     return this.publishedDirectorySeqs
   }
+  async prepareDepartureCohort(rows: readonly DepartureObligation[], signal?: AbortSignal) {
+    if (!this.ports || !rows.length || (this.onRemoval && !this.onRemovalCohort)) return
+    if (this.departureCohort) throw new EngineError('conflict', 'departure cohort already active')
+    const bases: StateEntry[] = []
+    const work = new ScanWork({ ...scanScheduling(this.ports.state), signal })
+    for (const row of rows) {
+      const pause = work.step()
+      if (pause) await pause
+      signal?.throwIfAborted()
+      if (row.base && !this.authoredDepartures.has(row.event.path)) bases.push(row.base)
+    }
+    if (!bases.length && !this.onRemovalCohort) return
+    const cohort = await prepareCaptureCohort(this.ports.fs, this.ports.state, bases, { signal })
+    this.departureCohort = cohort
+    return {
+      close: async () => {
+        try {
+          await cohort.close()
+        } finally {
+          this.departureCohort = undefined
+        }
+      },
+    }
+  }
+
   async settleDeparture(row: DepartureObligation, signal?: AbortSignal) {
     signal?.throwIfAborted()
     if (
@@ -563,7 +595,8 @@ export class V2EngineClient implements EngineClient {
     }
     // Standalone departure dispatch also replays after crashes, outside Cycle.
     // Reconcile its previous reversible capture before acquiring a fresh owner.
-    if (base) await recoverRemovals(fs, state, { signal }, base.path)
+    if (base && !this.departureCohort?.owner(base))
+      await recoverRemovals(fs, state, { signal }, base.path)
     // Membership changes even when exclusion/retention blocks local cleanup.
     // Keep the owned obligation; this mark cannot acknowledge its effects.
     if (!this.departed.has(event.path)) {
@@ -608,10 +641,17 @@ export class V2EngineClient implements EngineClient {
     signal?.throwIfAborted()
     // The manager-approved host contract is an idempotent side effect, not a lock
     // or permission to bypass a hold. False keeps the captured event pending.
-    if (this.onRemoval && !(await this.onRemoval(event.file_id, event.path))) return false as const
+    if (this.onRemovalCohort) {
+      if (!this.departureCohort || !(await this.onRemovalCohort(row, this.departureCohort)))
+        return false as const
+    } else if (this.onRemoval && !(await this.onRemoval(event.file_id, event.path)))
+      return false as const
     signal?.throwIfAborted()
     if (!(await allowed(state))) return false as const
-    const retain = this.authoredDepartures.has(event.path) || this.onRemoval !== undefined
+    const retain =
+      this.authoredDepartures.has(event.path) ||
+      this.onRemoval !== undefined ||
+      this.onRemovalCohort !== undefined
     if (await this.directories?.knows(event.file_id)) {
       signal?.throwIfAborted()
       if (!(await this.directories!.departed(event.file_id, retain, event.cursor)))
@@ -634,7 +674,8 @@ export class V2EngineClient implements EngineClient {
           undefined,
           row.sourceIdentity,
           base,
-          signal
+          signal,
+          this.departureCohort
         ))
       )
         return false as const
@@ -673,6 +714,11 @@ export class V2EngineClient implements EngineClient {
    * host handling and retains its local copy; false leaves the obligation pending.
    * Must be idempotent. Neither result overrides directory or ownership gates. */
   onRemoval?: (fileId: string, path: string) => Promise<boolean>
+  /** Additive native-host opt-in. Use cohort.retain for this row's observed
+   * base, keeping the same before/after authority checks. The dispatcher owns
+   * close; the exact core ledger decision commits each successful capture.
+   * Older onRemoval callbacks retain their original serialized behavior. */
+  onRemovalCohort?: (row: DepartureObligation, cohort: RemovalCohort) => Promise<boolean>
   async commitRaw(ops: CommitOp[], key: string): Promise<CommitOutcome> {
     // Record before the request, so losing its response cannot delete the author's local
     // note when the accepted group departure is pulled after journal replay/restart.
@@ -1088,4 +1134,4 @@ export class V2EngineClient implements EngineClient {
     return () => socket.close()
   }
 }
-import { ScanWork } from './scanWork.js'
+import { ScanWork, scanScheduling } from './scanWork.js'
