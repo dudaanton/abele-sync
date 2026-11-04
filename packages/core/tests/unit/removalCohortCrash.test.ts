@@ -228,3 +228,47 @@ it('protects live owners across module copies and equal IDs in independent vault
   }
   expect((await retention.retentionSnapshot(b.fs))[0]?.phase).toBe('committed')
 })
+
+it('never downgrades a durable handover published by another summary reader', async () => {
+  const { fs, state, bases, bytes } = await fixture()
+  const base = bases[0]!
+  const cohort = await retention.prepareCaptureCohort(fs, state, [base])
+  try {
+    expect(
+      await retention.captureRemoval(
+        fs,
+        state,
+        base,
+        async () => true,
+        undefined,
+        undefined,
+        base,
+        undefined,
+        cohort
+      )
+    ).toBe(true)
+    await transact(state, async (tx) => {
+      await tx.delete(base.path)
+      await retention.commitRemoval(tx, base, fs)
+    })
+    // A prior SDK reader knows the same disk format, but not this process's
+    // live-cohort reservation. Model its already durable phase/decision transfer.
+    const rows = await retention.retentionSnapshot(fs)
+    const row = rows[0]!
+    await fs.writeAtomic(
+      SUMMARY,
+      new TextEncoder().encode(
+        JSON.stringify([{ ...row, phase: 'committed', decision: undefined }])
+      ),
+      1
+    )
+    await state.setMeta(row.decision!, null)
+  } finally {
+    await cohort.close()
+  }
+  await retention.recoverRemovals(fs, state)
+  expect(await fs.stat(base.path)).toBeNull()
+  const row = (await retention.retentionSnapshot(fs))[0]!
+  expect(row.phase).toBe('committed')
+  expect(await fs.read(row.victim)).toEqual(bytes)
+})

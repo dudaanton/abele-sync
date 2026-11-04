@@ -297,6 +297,12 @@ async function prepareCohort(
                 merged.push(current)
                 continue
               }
+              // A durable handover by another reader must never be downgraded
+              // to this handle's earlier in-memory held/prepared phase.
+              if (current.phase === 'committed' || current.phase === 'restored') {
+                merged.push(current)
+                continue
+              }
               if (removed.has(row.id)) continue
               if (!used.has(row.id) && (await fs.stat(row.victim)) === null) continue
               merged.push(row)
