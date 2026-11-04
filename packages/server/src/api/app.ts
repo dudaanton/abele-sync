@@ -14,6 +14,7 @@ import { registerV2TokenRoutes } from './routes/v2Tokens.js'
 import { registerV2SyncRoutes } from './routes/v2Sync.js'
 import { registerV2EventRoutes } from './routes/v2Events.js'
 import { registerV2ExternalFilesRoutes } from './routes/v2ExternalFiles.js'
+import { registerBrowserUploads } from './browserUploads.js'
 
 export interface AppDeps {
   config: Config
@@ -33,6 +34,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     trustProxy: deps.config.trustProxy,
   })
   await app.register(websocket, { options: { maxPayload: 4096 } })
+  registerBrowserUploads(app)
   app.addHook('onRequest', async (request, reply) => {
     reply.header(RESTORE_GENERATION_HEADER, generation.generation)
     const expected = request.headers[RESTORE_GENERATION_HEADER]

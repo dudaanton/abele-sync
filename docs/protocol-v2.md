@@ -233,6 +233,7 @@ creation route. The address is supplied by the operator, never derived from an
 untrusted request Host header. Child tokens inherit the canonical server address.
 
 Tokens read and write by default. Issue `read_only: true` to grant reading without content mutation.
+
 Clients send `abele-client-capabilities: read-only` to receive `read_only` in connection
 and token-info responses. Issuance requests explicitly containing `read_only` also opt in
 for that issuance response. Otherwise the field is omitted, including for read-only
@@ -252,6 +253,38 @@ or revocation receives 403 `forbidden`. Unknown/foreign targets never expose sec
 An unavailable selector returns connection state, not fabricated removals. A
 normal sync directory deletion is different: final delete events remain drainable as
 described below.
+
+### Browser upload parts
+
+Clients may append `browserUploads` to the comma-separated
+`abele-client-capabilities` request header on authenticated `GET /v2/connection`.
+Supporting servers return the optional top-level JSON field `browserUploads: true`.
+Without that exact capability token the field is absent, preserving strict older
+connection decoders. Updated decoders accept this optional literal true field;
+older servers omit it. Hosts must keep native uploads when the field is absent.
+The mobile transport consuming this extension for an older SDK must append the
+request token itself and strip only this extension before strict SDK decoding.
+
+Only `PUT /v2/uploads/:sha/:id/:part` supports browser CORS. Exact allowed origins
+are `capacitor://localhost` (iOS), `http://localhost` (Android), and
+`app://obsidian.md` (desktop). No subdomains, arbitrary ports, opaque `null`
+origin, or wildcard origin is accepted. Browsers send parts using
+`credentials: 'omit'` and `redirect: 'error'`; credentials stay in Authorization,
+never in URLs. Server authentication, scope and upload-session ownership checks
+on the actual PUT are unchanged. Native requests without Origin remain supported.
+
+Unauthenticated OPTIONS preflight for that path accepts only method PUT and
+these request header names (case-insensitive): `authorization`, `content-type`,
+`abele-scope-item`, `abele-client-capabilities`, `abele-restore-generation`.
+Successful preflight is 204 with the exact allowed origin, method PUT and this
+header list. It does not check or authorize a session and cannot upload bytes.
+Disallowed preflights are refused. Responses vary by Origin, requested method,
+and requested headers. There is no Allow-Credentials header. Only
+`abele-restore-generation` and `x-abele-error-code` are explicitly exposed on
+actual part responses, including errors; successful part PUT remains bodyless 204.
+Other API paths have no browser CORS grant. Proxies must preserve these headers
+and pass OPTIONS to this handler; this capability does not promise proxy behavior
+or relax the client's refusal to follow redirects.
 
 ## Unified folder/root sync API
 

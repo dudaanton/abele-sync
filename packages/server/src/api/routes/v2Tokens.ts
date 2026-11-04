@@ -8,6 +8,7 @@ import {
   V2_CAPABILITIES_HEADER,
   V2_READ_ONLY_CAPABILITY,
   V2_TOKEN_ITEM_COUNT_CAPABILITY,
+  V2_BROWSER_UPLOADS_CAPABILITY,
   V2ContentPreviewQuerySchema,
 } from '@abele/sync-protocol'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -119,15 +120,20 @@ export function registerV2TokenRoutes(app: FastifyInstance, deps: AppDeps): void
         requireWrite(p)
     }
   })
-  app.get('/v2/connection', async (request) =>
-    tokenResponse(
+  app.get('/v2/connection', async (request) => {
+    const value = tokenResponse(
       request,
       await connection(
         accessDeps(deps, request),
         await authenticateToken(accessDeps(deps, request), bearerKey(request))
       )
     )
-  )
+    const capabilities = request.headers[V2_CAPABILITIES_HEADER]
+    return typeof capabilities === 'string' &&
+      capabilities.split(',').some((c) => c.trim() === V2_BROWSER_UPLOADS_CAPABILITY)
+      ? { ...value, browserUploads: true }
+      : value
+  })
   app.get('/v2/connection/items', async (request) =>
     listItems(accessDeps(deps, request), bearerKey(request))
   )

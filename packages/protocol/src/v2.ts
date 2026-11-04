@@ -13,6 +13,7 @@ export const V2_PROTOCOL_VERSION = 2
 export const V2_CAPABILITIES_HEADER = 'abele-client-capabilities'
 export const V2_READ_ONLY_CAPABILITY = 'read-only'
 export const V2_TOKEN_ITEM_COUNT_CAPABILITY = 'token-item-count'
+export const V2_BROWSER_UPLOADS_CAPABILITY = 'browserUploads'
 const id = z.string().min(1).max(200)
 const integer = z.number().int().nonnegative().safe()
 const timestamp = z.string().datetime({ offset: true })
@@ -128,6 +129,7 @@ export const V2ConnectionSchema = z
   .object({
     protocol: z.literal(2),
     token_id: id,
+    browserUploads: z.literal(true).optional(),
     read_only: z.boolean().optional(),
     space_id: id,
     scope: V2ScopeSchema,
