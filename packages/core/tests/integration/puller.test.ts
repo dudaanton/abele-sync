@@ -303,9 +303,10 @@ describe('the puller over the device facet', () => {
 
     // The move carried the bytes the file already had, so only the modify went down the wire.
     expect(d.gets).toEqual([second.sha])
+    // Prepare every removal owner before dispatching the mixed page, then settle once.
     expect(d.writes).toEqual([
-      'a.md',
       '.abele-sync/retained-removals/summary.json',
+      'a.md',
       '.abele-sync/retained-removals/summary.json',
     ])
   })
