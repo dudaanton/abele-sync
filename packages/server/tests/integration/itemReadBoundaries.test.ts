@@ -165,11 +165,19 @@ for (const dialect of ['sqlite', 'pg'] as const)
         const f = await tokenFixture(dialect)
         try {
           const g = success(await f.root.create('G.md', 'G'))
-          const files = []
-          for (let i = 0; i < size; i++)
-            files.push(
-              success(await f.root.create(`member-${i}.md`, '---\ngroups: ["[[G]]"]\n---\nnote'))
+          // Identical note bytes need one upload and one commit, not size durable
+          // HTTP commits. Fixture latency is not the query-growth guarantee.
+          const blob = await f.root.upload(Buffer.from('---\ngroups: ["[[G]]"]\n---\nnote'))
+          const files = (
+            await f.root.commit(
+              Array.from({ length: size }, (_, i) => ({
+                op: 'create' as const,
+                path: `member-${i}.md`,
+                ...blob,
+                mtime: 1000,
+              }))
             )
+          ).results.map(success)
           const issued = await f.root.json('/tokens', 'POST', {
             scope: { kind: 'group', id: g.file_id },
             label: 'G',
@@ -196,41 +204,51 @@ for (const dialect of ['sqlite', 'pg'] as const)
             .selectAll()
             .where('scope_id', '=', scope.boundary_scope_id!)
             .execute()
-          for (const file of files.slice(1)) {
+          const clones = files.slice(1).map((file) => {
             const id = randomUUID(),
               scopeId = randomUUID()
-            await f.t.db
-              .insertInto('access_scopes')
-              .values({
+            const member = members.find((row) => row.file_id === file.file_id)!
+            return {
+              scope: {
                 ...scope,
                 id: scopeId,
                 target_id: file.file_id,
                 effective_key: `file:${file.file_id}:${scope.boundary_scope_id}`,
-              })
-              .execute()
-            await f.t.db
-              .insertInto('access_tokens')
-              .values({
+              },
+              token: {
                 ...template,
                 id,
                 scope_id: scopeId,
                 secret_hash: createHash('sha256').update(id).digest('hex'),
-              })
-              .execute()
-            const member = members.find((row) => row.file_id === file.file_id)!
-            await f.t.db
-              .insertInto('scope_members')
-              .values({ ...member, scope_id: scopeId })
-              .execute()
-            await f.t.db
-              .insertInto('scope_versions')
-              .values({
+              },
+              member: { ...member, scope_id: scopeId },
+              version: {
                 scope_id: scopeId,
                 file_id: file.file_id,
                 version_id: JSON.parse(member.item).version_id,
-              })
+              },
+            }
+          })
+          // Preserve every independent grant/projection, with four bulk inserts
+          // rather than four autocommits per member. Count only the preview below.
+          await f.t.db.transaction().execute(async (tx) => {
+            await tx
+              .insertInto('access_scopes')
+              .values(clones.map((row) => row.scope))
               .execute()
-          }
+            await tx
+              .insertInto('access_tokens')
+              .values(clones.map((row) => row.token))
+              .execute()
+            await tx
+              .insertInto('scope_members')
+              .values(clones.map((row) => row.member))
+              .execute()
+            await tx
+              .insertInto('scope_versions')
+              .values(clones.map((row) => row.version))
+              .execute()
+          })
           let queries = 0
           const db = f.t.db.withPlugin({
             transformQuery({ node }) {
@@ -251,6 +269,7 @@ for (const dialect of ['sqlite', 'pg'] as const)
           expect(queries).toBeLessThan(3 * size + 150)
           if (size === 16) first = queries
           else expect(queries).toBeLessThanOrEqual(first + 3 * 32 + 10)
+          console.info('inherited grant preview queries', { dialect, size, queries })
         } finally {
           await f.close()
         }
