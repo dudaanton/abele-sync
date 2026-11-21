@@ -544,7 +544,20 @@ export class PullPlacer {
       if (!this.client.openVersion) return hold()
       return this.streamPlace(change, sha, entry, target, from, firstTarget, beforeFrom, local)
     }
-    if (entry !== null && (await this.edited(entry, target))) return false
+    if (entry !== null && (await this.edited(entry, target))) {
+      if (
+        change.op !== 'move' ||
+        from === null ||
+        pending !== null ||
+        (await this.fs.stat(entry.path)) === null
+      )
+        return false
+      // The old path now holds unsent user bytes. Split it from the moved
+      // identity: leave the physical file for the next scan to publish, while
+      // the remote identity can be placed at its new path from verified bytes.
+      await this.state.delete(entry.path)
+      return this.place(change, sha, null, fetched, local)
+    }
     const movedBasePossible =
       pending !== null &&
       !pending.stageId &&
