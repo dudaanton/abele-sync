@@ -218,10 +218,16 @@ describe('a lock from another machine', () => {
 describe('holding the lock', () => {
   it('beats: the count in the file goes up', async () => {
     const release = await acquireLock(dir, FAST)
-    const before = identity().beat as number
-    await sleep(60)
-    expect(identity().beat as number).toBeGreaterThan(before + 1)
-    release()
+    try {
+      const before = identity().beat as number
+      // Loaded workers can delay both the heartbeat and the observation timer.
+      // Wait for the same two-beat guarantee instead of racing a 60ms sleep.
+      await expect
+        .poll(() => identity().beat as number, { timeout: 2000 })
+        .toBeGreaterThan(before + 1)
+    } finally {
+      release()
+    }
   })
 
   it.skipIf(!POSIX_MODES || process.getuid?.() === 0)(
