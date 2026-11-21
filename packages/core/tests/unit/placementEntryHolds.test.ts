@@ -102,6 +102,7 @@ type Fixture = Awaited<ReturnType<typeof fixture>>
 const placerEffects = {
   place: true,
   drop: true,
+  dropCoveredUntracked: true,
   adopt: true,
   adoptExisting: true,
   settled: true,
@@ -133,6 +134,7 @@ const pendingEffects = {
 const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   place: (f) => f.placer.place(f.change, f.entry.sha, f.entry, new Map(), new Map()),
   drop: (f) => f.placer.drop(f.entry),
+  dropCoveredUntracked: (f) => f.placer.dropCoveredUntracked(f.change),
   dropChange: (f) => f.placer.drop(f.entry, { ...f.change, op: 'delete', sha: null }),
   adopt: (f) => f.placer.adopt(f.change, f.entry),
   adoptExisting: (f) => f.placer.adoptExisting(f.change, f.entry),
