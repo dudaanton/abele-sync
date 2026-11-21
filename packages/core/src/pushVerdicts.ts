@@ -2,6 +2,7 @@ import { assertHostPath } from './pathAdmission.js'
 import { normalisePath, type CommitOp, type CommitOpResult } from '@abele/sync-protocol'
 import {
   bytesFor,
+  localContentSource,
   DEFAULT_PREFETCH_BYTES,
   pool,
   resultProblem,
@@ -311,15 +312,24 @@ export class VerdictPlanner {
               : await fingerprintFile(this.fs, sourcePath, this.hash)
           const stage = await this.fs.beginAtomicWrite(target, result.mtime, base)
           try {
-            const source = await this.client.openVersion(
-              result.file_id,
-              result.version_id,
-              {
+            const source =
+              (await localContentSource(
+                this.fs,
                 sha,
-                size: result.size,
-              },
-              this.opts.signal
-            )
+                local,
+                this.hash,
+                result.size,
+                this.opts.signal
+              )) ??
+              (await this.client.openVersion(
+                result.file_id,
+                result.version_id,
+                {
+                  sha,
+                  size: result.size,
+                },
+                this.opts.signal
+              ))
             await receiveToStage(
               source,
               stage,
@@ -364,7 +374,15 @@ export class VerdictPlanner {
       : this.client
     await pool([...shas], this.concurrency, async (sha) => {
       try {
-        const bytes = await bytesFor(content, this.fs, sha, local, this.hash)
+        const bytes = await bytesFor(
+          content,
+          this.fs,
+          sha,
+          local,
+          this.hash,
+          versions.get(sha)?.size,
+          this.opts.signal
+        )
         if (bytes !== null) fetched.set(sha, bytes)
         else this.opts.log?.(`push: the server's bytes for ${sha} do not hash to it; not written`)
       } catch (error) {

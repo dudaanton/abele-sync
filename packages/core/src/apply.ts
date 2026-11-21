@@ -9,6 +9,12 @@ import type { EngineClient } from './engineClient.js'
 import type { ExpectedWrites } from './echo.js'
 import { fingerprintFile, type FileInfo, type FileSystem, type FileVersion } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
+import { chunks, MAX_CHUNK_BYTES, type ChunkSource } from './streaming.js'
+import { checkCancellation } from './cancellation.js'
+import { retentionSnapshot } from './removalRetention.js'
+
+const sourcePaths = new WeakMap<FileSystem, Map<string, string>>()
+const indexedPaths = new WeakMap<ReadonlyMap<string, StateEntry>, Map<string, StateEntry>>()
 
 /**
  * The few things the puller and the pusher both do to a disk.
@@ -52,12 +58,93 @@ export function runsWithin<T>(items: T[], sizeOf: (item: T) => number, budget: n
 /** One synced file per sha, so bytes already on this disk are found without a walk each time. */
 export async function shaIndex(state: StateStore): Promise<Map<string, StateEntry>> {
   const index = new Map<string, StateEntry>()
+  const paths = new Map<string, StateEntry>()
   const work = new ScanWork(scanScheduling(state))
   for await (const entry of state.all()) {
     await work.step()
     if (!index.has(entry.sha)) index.set(entry.sha, entry)
+    paths.set(entry.path, entry)
   }
+  indexedPaths.set(index, paths)
   return index
+}
+
+/** Ledger paths can disappear after an offline move or an interrupted placement.
+ * Search matching sizes before asking for bytes already held elsewhere. Positive
+ * hints are always verified; absence is never cached across filesystem effects. */
+export async function localContentSource(
+  fs: FileSystem,
+  sha: string,
+  local: ReadonlyMap<string, StateEntry>,
+  hash: (bytes: Uint8Array) => Promise<string>,
+  size?: number,
+  signal?: AbortSignal
+): Promise<ChunkSource | null> {
+  const paths = sourcePaths.get(fs) ?? new Map<string, string>()
+  sourcePaths.set(fs, paths)
+  const read = async (path: string): Promise<ChunkSource | null> => {
+    checkCancellation(signal)
+    const info = await fs.stat(path)
+    if (!info || (size !== undefined && info.size !== size)) return null
+    let source: ChunkSource
+    if (fs.openRead) {
+      if ((await fingerprintFile(fs, path, hash, signal)).sha !== sha) return null
+      source = await fs.openRead(path)
+    } else {
+      const bytes = await fs.read(path)
+      if ((await hash(bytes)) !== sha) return null
+      source = {
+        size: bytes.length,
+        read: async (at, length, cancellation) => {
+          checkCancellation(signal)
+          checkCancellation(cancellation)
+          return bytes.slice(at, at + length)
+        },
+        assertUnchanged: async () => {}, // Owned immutable snapshot, not a live file handle.
+        close: async () => {},
+      }
+    }
+    try {
+      checkCancellation(signal)
+    } catch (error) {
+      await source.close()
+      throw error
+    }
+    paths.set(sha, path)
+    return source
+  }
+  const known = local.get(sha)?.path ?? paths.get(sha)
+  if (known !== undefined) {
+    const source = await read(known)
+    if (source !== null) return source
+  }
+  const work = new ScanWork({ signal })
+  for await (const file of fs.list()) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    if (size !== undefined && file.size !== size) continue
+    const entry = indexedPaths.get(local)?.get(file.path)
+    if (
+      fs.trustedIndexIdentities &&
+      entry?.ctime !== undefined &&
+      file.ctime === entry.ctime &&
+      file.size === entry.size &&
+      file.mtime === entry.mtime &&
+      entry.sha !== sha
+    )
+      continue
+    const source = await read(file.path)
+    if (source !== null) return source
+  }
+  // Recovery payloads intentionally stay out of the ordinary filesystem listing.
+  // Their durable owner summary supplies candidates without exposing private files.
+  for (const row of await retentionSnapshot(fs, { signal })) {
+    if (row.expected.sha !== sha || (size !== undefined && row.expected.size !== size)) continue
+    const source = await read(row.victim)
+    if (source !== null) return source
+  }
+  checkCancellation(signal)
+  return null
 }
 
 /**
@@ -74,12 +161,44 @@ export async function bytesFor(
   fs: FileSystem,
   sha: string,
   local: Map<string, StateEntry>,
-  hash: (bytes: Uint8Array) => Promise<string>
+  hash: (bytes: Uint8Array) => Promise<string>,
+  size?: number,
+  signal?: AbortSignal
 ): Promise<Uint8Array | null> {
   const entry = local.get(sha)
   if (entry !== undefined) {
     const bytes = await readLocal(fs, entry, sha, hash)
     if (bytes !== null) return bytes
+  }
+  const source = await localContentSource(fs, sha, local, hash, size, signal)
+  if (source !== null) {
+    let closed = false
+    const close = async () => {
+      if (!closed) {
+        closed = true
+        await source.close()
+      }
+    }
+    try {
+      const bytes = new Uint8Array(source.size)
+      let at = 0
+      for await (const chunk of chunks(
+        {
+          size: source.size,
+          read: (offset, length, cancellation) => source.read(offset, length, cancellation),
+          assertUnchanged: () => source.assertUnchanged(),
+          close,
+        },
+        MAX_CHUNK_BYTES,
+        signal
+      )) {
+        bytes.set(chunk, at)
+        at += chunk.length
+      }
+      return (await hash(bytes)) === sha ? bytes : null
+    } finally {
+      await close()
+    }
   }
   return fetchChecked(client, sha, hash)
 }

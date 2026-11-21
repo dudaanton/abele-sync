@@ -28,7 +28,7 @@ import { EngineError } from './errors.js'
 import {
   changeProblem,
   DEFAULT_PREFETCH_BYTES,
-  fetchChecked,
+  bytesFor,
   pool,
   runsWithin,
   shaIndex,
@@ -1297,15 +1297,19 @@ export class Puller {
       // must not rediscover their SHA-to-version mapping by walking the manifest from 0.
       let bytes: Uint8Array | null
       try {
-        bytes = await fetchChecked(
+        bytes = await bytesFor(
           {
             getBlob: () =>
               this.client.readEffects && this.client.versionBytes
                 ? this.client.versionBytes(change.file_id, change.version_id, this.opts.signal)
                 : this.client.getBlob(sha, this.opts.signal),
           },
+          this.fs,
           sha,
-          this.hash
+          local,
+          this.hash,
+          change.size ?? undefined,
+          this.opts.signal
         )
       } catch (error) {
         checkCancellation(this.opts.signal)

@@ -7,7 +7,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
-import { bytesFor, ctimeOfVerifiedIdentity } from './apply.js'
+import { bytesFor, ctimeOfVerifiedIdentity, localContentSource } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
@@ -614,7 +614,10 @@ export class PullPlacer {
       change.size !== null
     // Local bytes still need a safe publisher. Stage-only hosts must keep the
     // stage path even when a small copy can be read without a remote transfer.
-    let bytes = streaming && this.fs.conditionalFile ? await this.smallLocalBytes(sha, local) : null
+    let bytes =
+      streaming && this.fs.conditionalFile
+        ? await this.smallLocalBytes(sha, local, change.size ?? undefined)
+        : null
     // Hosts with conditional buffered publication do not need a recoverable stage
     // for a body bounded to one chunk. Read immutable versions through the same
     // bounded source API; never turn this into an unbounded getBlob call.
@@ -661,7 +664,7 @@ export class PullPlacer {
       }
     }
     if (entry === null || entry.sha !== sha || (firstTarget === null && beforeFrom === null)) {
-      bytes ??= await this.bytesOf(sha, fetched, local)
+      bytes ??= await this.bytesOf(sha, fetched, local, change.size ?? undefined)
       if (bytes === null) return false
     }
     if (!sameStat(beforeTarget, await this.fs.stat(target))) return false
@@ -817,7 +820,7 @@ export class PullPlacer {
               assertUnchanged: async () => {},
               close: async () => {},
             }
-          : ((await this.localSource(sha, local)) ??
+          : ((await this.localSource(sha, local, identity.size)) ??
             (await this.client.openVersion!(
               change.file_id,
               change.version_id,
@@ -893,29 +896,17 @@ export class PullPlacer {
     }
   }
 
-  /** A known small copy fits one transfer buffer; it needs no stage or remote read.
-   * Larger copies still use the bounded streaming path. Never search unknown files. */
+  /** A verified small copy fits one transfer buffer; larger copies stay streaming. */
   private async smallLocalBytes(
     sha: string,
-    local: Map<string, StateEntry>
+    local: Map<string, StateEntry>,
+    size?: number
   ): Promise<Uint8Array | null> {
-    const entry = local.get(sha)
-    if (!entry || this.bufferedLimit === 0 || entry.size > this.bufferedLimit) return null
-    if (this.fs.openRead) {
-      try {
-        // These bounded bytes are the publication buffer itself. smallBytes
-        // verifies their hash and the opened source's identity before closing;
-        // a separate fingerprint pass would read the same source twice.
-        return await this.smallBytes(await this.fs.openRead(entry.path), sha, entry.size)
-      } catch (error) {
-        checkCancellation(this.opts.signal)
-        if (error instanceof EngineError && error.code === 'lost') throw error
-        return null
-      }
-    }
-    const source = await this.localSource(sha, local)
+    size ??= local.get(sha)?.size
+    if (size === undefined || this.bufferedLimit === 0 || size > this.bufferedLimit) return null
+    const source = await this.localSource(sha, local, size)
     if (source === null) return null
-    return this.smallBytes(source, sha, entry.size)
+    return this.smallBytes(source, sha, size)
   }
 
   private get bufferedLimit(): number {
@@ -980,31 +971,10 @@ export class PullPlacer {
 
   private async localSource(
     sha: string,
-    local: Map<string, StateEntry>
+    local: Map<string, StateEntry>,
+    size?: number
   ): Promise<ChunkSource | null> {
-    const entry = local.get(sha)
-    if (entry === undefined) return null
-    try {
-      if (this.fs.openRead) {
-        if ((await fingerprintFile(this.fs, entry.path, this.hash, this.opts.signal)).sha !== sha)
-          return null
-        return await this.fs.openRead(entry.path)
-      }
-      // Legacy whole-file reads cannot supply bounded replay of a large copy.
-      // Prefer the remote immutable source instead of assembling local contents.
-      const have = await this.fs.stat(entry.path)
-      if (!have || have.size > this.bufferedLimit) return null
-      const bytes = await this.fs.read(entry.path)
-      if ((await this.hash(bytes)) !== sha) return null
-      return {
-        size: bytes.length,
-        read: async (at, length) => bytes.slice(at, at + length),
-        assertUnchanged: async () => {},
-        close: async () => {},
-      }
-    } catch {
-      return null
-    }
+    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal)
   }
 
   private async recheckTarget(wire: string, target: string): Promise<void> {
@@ -1228,12 +1198,21 @@ export class PullPlacer {
   private async bytesOf(
     sha: string,
     fetched: Map<string, Uint8Array>,
-    local: Map<string, StateEntry>
+    local: Map<string, StateEntry>,
+    size?: number
   ): Promise<Uint8Array | null> {
     const ready = fetched.get(sha)
     if (ready !== undefined) return ready
     if (this.lying.has(sha)) return null
-    const bytes = await bytesFor(this.client, this.fs, sha, local, this.hash)
+    const bytes = await bytesFor(
+      this.client,
+      this.fs,
+      sha,
+      local,
+      this.hash,
+      size,
+      this.opts.signal
+    )
     if (bytes === null) this.disbelieve(sha)
     return bytes
   }
