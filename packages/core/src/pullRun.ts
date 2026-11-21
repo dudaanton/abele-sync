@@ -1110,6 +1110,15 @@ export class Puller {
       await this.stageAll([stageFrom(change, entry)])
       return
     }
+    if (
+      entry === null &&
+      change.op === 'delete' &&
+      this.isDirty(change, entry) &&
+      (await attempt.placer.dropCoveredUntracked(change))
+    ) {
+      attempt.report.applied++
+      return
+    }
     if (this.isDirty(change, entry)) {
       await attempt.settle()
       if (await this.goneBoth(change, entry)) return

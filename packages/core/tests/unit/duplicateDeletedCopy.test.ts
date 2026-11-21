@@ -1,0 +1,57 @@
+import { expect, it } from 'vitest'
+import type { ChangeItem } from '@abele/sync-protocol'
+import {
+  ExpectedWrites,
+  MemoryFileSystem,
+  MemoryStateStore,
+  pull,
+  sha256,
+} from '../../src/index.js'
+import type { EngineClient } from '../../src/engineClient.js'
+
+it('settles a deleted untracked path whose bytes are already an owned conflict copy', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new TextEncoder().encode('unsent edit')
+  const sha = await sha256(bytes)
+  const copy = 'f7 (Conflicted copy Test).md'
+  await fs.writeAtomic('f7.md', bytes, 2)
+  await fs.writeAtomic(copy, bytes, 2)
+  await state.put({
+    path: copy,
+    wirePath: copy,
+    fileId: 'copy',
+    versionId: 'copy-v1',
+    sha,
+    size: bytes.length,
+    mtime: 2,
+  })
+  await state.setCursor(1)
+  const change: ChangeItem = {
+    seq: 2,
+    file_id: 'old',
+    version_id: 'deleted',
+    path: 'f7.md',
+    prev_path: null,
+    op: 'delete',
+    sha: null,
+    size: null,
+    mtime: null,
+    kind: 'note',
+    actor: { kind: 'key', id: 'other', name: 'other' },
+    at: '',
+  }
+  const client = {
+    changes: async () => ({ items: [change], head_seq: 2, next_since: 2 }),
+    manifest: async () => ({ items: [], head_seq: 2, next: null, generation: 'g' }),
+  } as unknown as EngineClient
+  await pull(client, fs, state, {
+    dirty: new Set(['f7.md']),
+    noted: new Set(),
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+  })
+  expect(await state.getCursor()).toBe(2)
+  expect(await fs.stat('f7.md')).toBeNull()
+  expect(await fs.read(copy)).toEqual(bytes)
+})

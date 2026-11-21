@@ -383,6 +383,44 @@ export class PullPlacer {
     return true
   }
 
+  /** Retire an untracked name only when another owned file already preserves its exact bytes. */
+  async dropCoveredUntracked(change: ChangeItem): Promise<boolean> {
+    if (!this.fs.conditionalFile) return false
+    const path = change.path
+    if ((await pathOccupant(this.fs, this.state, path, change.file_id)) !== null) return false
+    const info = await this.fs.stat(path)
+    if (info === null) return false
+    const fingerprint = await fingerprintFile(this.fs, path, this.hash)
+    if (fingerprint.size !== info.size) return false
+    let covered = false
+    for await (const other of this.state.all()) {
+      if (other.path === path || other.sha !== fingerprint.sha || other.size !== fingerprint.size)
+        continue
+      const source = await this.fs.stat(other.path)
+      if (
+        source !== null &&
+        source.size === other.size &&
+        (await fingerprintFile(this.fs, other.path, this.hash)).sha === other.sha &&
+        (await this.fs.stat(other.path))?.mtime === source.mtime
+      ) {
+        covered = true
+        break
+      }
+    }
+    if (!covered || (await this.fs.stat(path))?.mtime !== info.mtime) return false
+    return this.fs.conditionalFile({
+      path,
+      expected: {
+        ...fingerprint,
+        mtime: info.mtime,
+        identity: (await this.fs.fileIdentity?.(path)) ?? undefined,
+      },
+      authorize: async () =>
+        (await pathOccupant(this.fs, this.state, path, change.file_id)) === null,
+      effect: { kind: 'remove' },
+    })
+  }
+
   /** `remove`, with something in the way reported rather than thrown. */
   private async effect(op: ConditionalFileOperation, prepared = false): Promise<boolean> {
     // A new save at a formerly absent name must not become a clean pull base
