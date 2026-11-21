@@ -186,7 +186,10 @@ it.each(['embedded', 'array-zero-head'] as const)(
     expect(report.pull.held.map((c) => c.file_id)).toEqual([item.file_id])
     expect(await f.state.getCursor()).toBeLessThan(50)
     expect(await f.fs.stat(item.path)).toBeNull()
-    expect(followed.every((since) => since >= 100)).toBe(true)
+    // A rewind intentionally reads the old feed frontier to catch tombstones
+    // that a current manifest cannot contain.
+    expect(followed).toContain(0)
+    expect(followed).toContain(100)
     await f.engine.stop()
   }
 )
@@ -227,7 +230,11 @@ it('D-035 resumes later manifest pages while unchanged scope recheck marks remai
   expect(
     vi.mocked(f.client.manifest).mock.calls.filter(([cursor]) => cursor === null)
   ).toHaveLength(1)
-  expect(f.fs.snapshot().size).toBe(12)
+  // Retained-removal safety copies can vary; the resumed manifest must still
+  // leave exactly the expected user-visible files on disk.
+  expect([...f.fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/')).sort()).toEqual(
+    ['0.md', '4.md', '5.md', '6.md', '7.md', '8.md', '9.md', '10.md', '11.md'].sort()
+  )
   expect(await f.state.getMeta('out-of-scope-files')).toBeNull()
   await f.engine.stop()
 })
