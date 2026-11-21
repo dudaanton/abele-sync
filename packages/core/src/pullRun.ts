@@ -1125,7 +1125,16 @@ export class Puller {
       change.prev_path !== null &&
       this.isDirty(change, entry) &&
       (await attempt.placer.dropCoveredUntracked(change, change.prev_path))
-    if (this.isDirty(change, entry) && !coveredMove) {
+    // A tracked source edit is preserved by PullPlacer.place() while the remote
+    // identity moves. Dirty target bytes still hold the change.
+    const splitTrackedMove =
+      entry !== null &&
+      change.op === 'move' &&
+      change.prev_path === entry.wirePath &&
+      this.opts.dirty.has(entry.wirePath) &&
+      !this.opts.dirty.has(change.path) &&
+      (await this.fs.stat(entry.path)) !== null
+    if (this.isDirty(change, entry) && !coveredMove && !splitTrackedMove) {
       await attempt.settle()
       if (await this.goneBoth(change, entry)) return
       if (this.walking && !this.heldFiles.has(change.file_id) && this.isNoted(change, entry))
