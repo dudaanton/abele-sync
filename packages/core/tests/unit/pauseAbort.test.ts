@@ -56,6 +56,25 @@ async function fixture() {
   return { fs, state, client, engine, items, bytes, onApplied }
 }
 
+it('a second pause aborts an explicit sync started while already paused', async () => {
+  const f = await fixture()
+  const entered = gate(),
+    release = gate()
+  f.client.manifest = vi.fn(async () => {
+    entered.release()
+    await release.promise
+    return { items: f.items, next: null, head_seq: 13 }
+  })
+  f.engine.pause()
+  const running = f.engine.sync()
+  await entered.promise
+  f.engine.pause()
+  release.release()
+  await expect(running).rejects.toMatchObject({ code: 'offline' })
+  expect(f.client.getBlob).not.toHaveBeenCalled()
+  await f.engine.stop()
+})
+
 it('D-022 retains completed manifest coverage when one local edit stays held', async () => {
   const f = await fixture()
   const item = f.items[0]!
@@ -232,9 +251,9 @@ it('D-035 resumes later manifest pages while unchanged scope recheck marks remai
   ).toHaveLength(1)
   // Retained-removal safety copies can vary; the resumed manifest must still
   // leave exactly the expected user-visible files on disk.
-  expect([...f.fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/')).sort()).toEqual(
-    ['0.md', '4.md', '5.md', '6.md', '7.md', '8.md', '9.md', '10.md', '11.md'].sort()
-  )
+  expect(
+    [...f.fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/')).sort()
+  ).toEqual(['0.md', '4.md', '5.md', '6.md', '7.md', '8.md', '9.md', '10.md', '11.md'].sort())
   expect(await f.state.getMeta('out-of-scope-files')).toBeNull()
   await f.engine.stop()
 })

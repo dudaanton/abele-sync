@@ -5,6 +5,37 @@ import { pull } from '../../src/puller.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { StagedChanges } from '../../src/defer.js'
 
+it('rechecks a committed ledger entry before the first cursor when the live manifest omits its deletion', async () => {
+  const fs = new MemoryFileSystem(),
+    state = new MemoryStateStore()
+  const bytes = new Uint8Array([7]),
+    sha = await sha256(bytes)
+  await fs.writeAtomic('gone.md', bytes, 1)
+  await state.put({
+    path: 'gone.md',
+    wirePath: 'gone.md',
+    fileId: 'gone',
+    versionId: 'created',
+    sha,
+    size: 1,
+    mtime: 1,
+  })
+  const client = {
+    manifest: async () => ({ items: [], next: null, head_seq: 2 }),
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+  } as unknown as import('../../src/engineClient.js').EngineClient
+  const result = await pull(client, fs, state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+    protectMissing: true,
+  })
+  expect(result.bootstrapped).toBe(true)
+  expect(await state.getCursor()).toBe(2)
+  expect(await fs.stat('gone.md')).toBeNull()
+  expect(await state.byFileId('gone')).toBeNull()
+})
+
 it.each([
   ['installed', false, false],
   ['incoming', false, false],
