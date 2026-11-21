@@ -78,18 +78,27 @@ export async function localContentSource(
   local: ReadonlyMap<string, StateEntry>,
   hash: (bytes: Uint8Array) => Promise<string>,
   size?: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  verifyKnown = true
 ): Promise<ChunkSource | null> {
   const paths = sourcePaths.get(fs) ?? new Map<string, string>()
   sourcePaths.set(fs, paths)
-  const read = async (path: string): Promise<ChunkSource | null> => {
+  const read = async (path: string, verify = true): Promise<ChunkSource | null> => {
     checkCancellation(signal)
     const info = await fs.stat(path)
     if (!info || (size !== undefined && info.size !== size)) return null
+    // A host without bounded reads cannot supply a large local replay safely.
+    if (!fs.openRead && info.size > MAX_CHUNK_BYTES) return null
     let source: ChunkSource
     if (fs.openRead) {
-      if ((await fingerprintFile(fs, path, hash, signal)).sha !== sha) return null
-      source = await fs.openRead(path)
+      try {
+        if (verify && (await fingerprintFile(fs, path, hash, signal)).sha !== sha) return null
+        source = await fs.openRead(path)
+      } catch (error) {
+        checkCancellation(signal)
+        // The server remains authoritative when this host cannot replay locally.
+        return null
+      }
     } else {
       const bytes = await fs.read(path)
       if ((await hash(bytes)) !== sha) return null
@@ -115,26 +124,30 @@ export async function localContentSource(
   }
   const known = local.get(sha)?.path ?? paths.get(sha)
   if (known !== undefined) {
-    const source = await read(known)
+    const source = await read(known, verifyKnown)
     if (source !== null) return source
   }
-  const work = new ScanWork({ signal })
-  for await (const file of fs.list()) {
-    const checkpoint = work.step()
-    if (checkpoint) await checkpoint
-    if (size !== undefined && file.size !== size) continue
-    const entry = indexedPaths.get(local)?.get(file.path)
-    if (
-      fs.trustedIndexIdentities &&
-      entry?.ctime !== undefined &&
-      file.ctime === entry.ctime &&
-      file.size === entry.size &&
-      file.mtime === entry.mtime &&
-      entry.sha !== sha
-    )
-      continue
-    const source = await read(file.path)
-    if (source !== null) return source
+  // An unknown SHA must not force a full local inventory before incoming work.
+  // A ledger or positive hint gives the bounded search a reason to run.
+  if (known !== undefined) {
+    const work = new ScanWork({ signal })
+    for await (const file of fs.list()) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (size !== undefined && file.size !== size) continue
+      const entry = indexedPaths.get(local)?.get(file.path)
+      if (
+        fs.trustedIndexIdentities &&
+        entry?.ctime !== undefined &&
+        file.ctime === entry.ctime &&
+        file.size === entry.size &&
+        file.mtime === entry.mtime &&
+        entry.sha !== sha
+      )
+        continue
+      const source = await read(file.path)
+      if (source !== null) return source
+    }
   }
   // Recovery payloads intentionally stay out of the ordinary filesystem listing.
   // Their durable owner summary supplies candidates without exposing private files.

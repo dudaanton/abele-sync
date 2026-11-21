@@ -904,9 +904,16 @@ export class PullPlacer {
   ): Promise<Uint8Array | null> {
     size ??= local.get(sha)?.size
     if (size === undefined || this.bufferedLimit === 0 || size > this.bufferedLimit) return null
-    const source = await this.localSource(sha, local, size)
+    // smallBytes verifies the opened snapshot before publication.
+    const source = await this.localSource(sha, local, size, false)
     if (source === null) return null
-    return this.smallBytes(source, sha, size)
+    try {
+      return await this.smallBytes(source, sha, size)
+    } catch (error) {
+      checkCancellation(this.opts.signal)
+      this.opts.log?.(`pull: local source changed during verification: ${String(error)}`)
+      return null
+    }
   }
 
   private get bufferedLimit(): number {
@@ -972,9 +979,10 @@ export class PullPlacer {
   private async localSource(
     sha: string,
     local: Map<string, StateEntry>,
-    size?: number
+    size?: number,
+    verifyKnown = true
   ): Promise<ChunkSource | null> {
-    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal)
+    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal, verifyKnown)
   }
 
   private async recheckTarget(wire: string, target: string): Promise<void> {

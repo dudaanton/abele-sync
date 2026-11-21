@@ -282,7 +282,7 @@ export class Puller {
       )
     }
     const checkpoint = await this.state.getMeta?.(MANIFEST_PROGRESS)
-    if (this.report.cursor === 0) {
+    if (this.report.cursor === 0 && this.opts.protectMissing) {
       // A crash can leave committed publication entries before the first pull
       // cursor. The live manifest omits a later deletion of one of those files;
       // inventory must reconcile every retained identity, not only scope returns.
@@ -305,7 +305,7 @@ export class Puller {
       if (await this.retryObligations()) await this.save()
     }
     if (this.report.bootstrapped) await this.recheck()
-    if ((await this.state.getMeta?.('pull-rewind-frontier')) != null)
+    if (this.opts.protectMissing && (await this.state.getMeta?.('pull-rewind-frontier')) != null)
       await this.state.setMeta?.('pull-rewind-frontier', null)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
