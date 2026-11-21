@@ -913,6 +913,7 @@ export class SyncCycle {
   ): Promise<PullReport> {
     const { client, fs, state } = this.ctx.opts
     const report = await pull(client, fs, state, {
+      stillHeld: this.ctx.opts.stillHeld,
       placementConcurrency: this.ctx.opts.placementConcurrency,
       retries: this.retries,
       signal: this.ctx.signal?.(),
@@ -932,7 +933,11 @@ export class SyncCycle {
       ...(this.ctx.opts.defer === undefined
         ? {}
         : {
-            defer: this.ctx.opts.defer,
+            defer: (path: string) => {
+              if (this.ctx.opts.stillHeld?.() === false)
+                throw new EngineError('lost', 'runtime lost its vault claim')
+              return this.ctx.opts.defer!(path)
+            },
             onDefer: (staged: Staged[]) => this.staging.stage(staged),
           }),
       log: this.ctx.log,

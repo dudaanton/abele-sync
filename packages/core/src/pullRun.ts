@@ -390,7 +390,13 @@ export class Puller {
 
   /** Whether the host stages changes to this path rather than have them written. */
   private defers(wirePath: string): boolean {
+    this.assertClaim()
     return this.opts.defer?.(wirePath) ?? false
+  }
+
+  private assertClaim = (): void => {
+    if (this.opts.stillHeld?.() === false)
+      throw new EngineError('lost', 'runtime lost its vault claim')
   }
 
   /** Hand staged changes to the host, and count them. */
@@ -488,7 +494,8 @@ export class Puller {
       for (;;) {
         checkCancellation(this.opts.signal)
         const page: ManifestResponse & { membershipPaths?: string[] } =
-          progress?.page ?? (await this.client.manifest(cursor, MANIFEST_PAGE))
+          progress?.page ??
+          (await this.client.manifest(cursor, MANIFEST_PAGE, this.opts.signal, this.assertClaim))
         head ??= progress?.head ?? page.head_seq
         this.manifestHead = head
         progress ??= {
@@ -559,7 +566,12 @@ export class Puller {
           checkCancellation(this.opts.signal)
           let next: ManifestResponse
           try {
-            next = await this.client.manifest(cursor, MANIFEST_PAGE)
+            next = await this.client.manifest(
+              cursor,
+              MANIFEST_PAGE,
+              this.opts.signal,
+              this.assertClaim
+            )
           } catch (error) {
             if (!expiredManifestCursor(error)) throw error
             checkCancellation(this.opts.signal)

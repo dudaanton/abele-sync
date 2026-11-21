@@ -463,10 +463,21 @@ async function openKeyReplica(options: NodeKeyOptions): Promise<NodeReplica> {
       }
     }
     const { key: _key, ...configured } = options
+    const held = () => lock.held() && (stateLock?.held() ?? true)
     replica = openNodeReplica({
       ...configured,
       config,
-      held: () => lock.held() && (stateLock?.held() ?? true),
+      held,
+      // Host callbacks can run in a long microtask chain outside guarded disk and
+      // state calls. Keep the claim fresh there too, before inspecting each path.
+      ...(options.defer === undefined
+        ? {}
+        : {
+            defer: (path: string) => {
+              if (!held()) throw new EngineError('lost', 'runtime lost its vault claim')
+              return options.defer!(path)
+            },
+          }),
     })
     await replica.recover()
     const close = replica.close

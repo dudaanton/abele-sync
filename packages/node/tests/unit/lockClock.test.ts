@@ -8,6 +8,11 @@ import { selectiveDefaults } from '@abele/sync-core'
 import { writeConfig } from '../../src/config.js'
 import { acquireLock, removeIf } from '../../src/lock.js'
 
+vi.mock('node:os', async (original) => ({
+  ...(await original<typeof import('node:os')>()),
+  uptime: () => 1000,
+}))
+
 /**
  * The lock against clocks and filesystems the ordinary tests cannot produce: a beat write that hangs, a stall the timer only sees after it, a
  * machine that slept, and a filesystem with no hard links. `node:fs` is seen through a mock
@@ -84,6 +89,43 @@ afterEach(async () => {
 })
 
 describe('the give-up clock', () => {
+  it('keeps the default claim through 3000 manifest entries without timer turns', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    vi.mocked(performance.now).mockImplementation(() => skew.mono)
+    vi.mocked(Date.now).mockImplementation(() => skew.wall)
+    const lock = await acquireLock(dir)
+    try {
+      for (let entry = 0; entry < 3000; entry++) {
+        skew.mono += 10
+        skew.wall += 10
+        expect(lock.held()).toBe(true)
+      }
+      expect(beatOf()).toBeGreaterThan(0)
+    } finally {
+      lock()
+      vi.useRealTimers()
+    }
+  })
+
+  it('refuses a real takeover during timer-starved manifest work', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    vi.mocked(performance.now).mockImplementation(() => skew.mono)
+    vi.mocked(Date.now).mockImplementation(() => skew.wall)
+    const lock = await acquireLock(dir)
+    try {
+      for (let entry = 0; entry < 1500; entry++) {
+        skew.mono += 10
+        skew.wall += 10
+        expect(lock.held()).toBe(true)
+      }
+      writeFileSync(lockFile(), THEIRS)
+      expect(lock.held()).toBe(false)
+    } finally {
+      lock()
+      vi.useRealTimers()
+    }
+  })
+
   it('does not restart after a hung heartbeat through a symlinked vault path', async () => {
     // Schedule the target beat explicitly: a loaded worker can miss the give-up
     // deadline before its first beat, correctly losing the lock without renaming.

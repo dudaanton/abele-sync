@@ -40,7 +40,8 @@ export interface EngineClient {
   manifest(
     cursor: string | null,
     limit?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    pulse?: () => void
   ): Promise<ManifestResponse & { membershipPaths?: string[] }>
   /** Restore transport membership/content lookup caches from a durable manifest snapshot. */
   rememberManifest?(

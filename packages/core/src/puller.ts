@@ -26,6 +26,8 @@ import type { StateStore } from './state.js'
  */
 
 export interface PullOptions {
+  /** Refresh and verify the host's claim while manifest work is making progress. */
+  stillHeld?: () => boolean
   retries?: import('./fileRetry.js').FileRetries
   signal?: AbortSignal
   /** Early engine pulls preserve offline local deletes until the scanner judges them. */

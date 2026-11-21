@@ -271,27 +271,36 @@ function hold(file: string, identity: LockIdentity, opts: LockOptions): Lock {
     held.delete(identity.instance)
     opts.onLost?.(why)
   }
-  const timer = setInterval(() => {
+  const beatIfDue = (due: boolean): boolean => {
     // Taken before anything else: the beat this tick writes counts from here.
     const at = performance.now()
     const atWall = Date.now()
-    if (!fresh()) return lose(stale())
+    if (!fresh()) {
+      lose(stale())
+      return false
+    }
     const read = readLockFile(file)
-    if (read === 'missing') return lose('the lock file was removed')
+    if (read === 'missing') {
+      lose('the lock file was removed')
+      return false
+    }
     // An empty file is a lock being put back where hard links are missing (`removeIf`): half
     // written, not another holder's. The next beat reads it whole.
     if (read !== 'unreadable' && read.text !== '') {
       if (read.instance !== identity.instance) {
-        return lose(
-          `the lock was taken over by pid ${read.pid}${read.host ? ` on ${read.host}` : ''}`
-        )
+        lose(`the lock was taken over by pid ${read.pid}${read.host ? ` on ${read.host}` : ''}`)
+        return false
       }
-      if (writeBeat(file, identity, ++beat)) {
+      if (due && writeBeat(file, identity, ++beat)) {
         landed = at
         landedWall = atWall
       }
     }
     if (!fresh()) lose(stale())
+    return !over && fresh() && read !== 'unreadable' && read.instance === identity.instance
+  }
+  const timer = setInterval(() => {
+    beatIfDue(true)
   }, every)
   timer.unref()
   const release = (): void => {
@@ -312,11 +321,10 @@ function hold(file: string, identity: LockIdentity, opts: LockOptions): Lock {
   // yet is caught here: past the give-up, the lock is not relied on even before it is lost.
   return Object.assign(release, {
     held: () => {
-      if (over || !fresh()) return false
-      const current = readLockFile(file)
-      return (
-        current !== 'missing' && current !== 'unreadable' && current.instance === identity.instance
-      )
+      if (over) return false
+      // A long chain of awaited manifest or transfer work can keep the timer out of
+      // the event loop. Ownership checks are frequent, so beat there when due too.
+      return beatIfDue(performance.now() - landed >= every || Date.now() - landedWall >= every)
     },
   })
 }
