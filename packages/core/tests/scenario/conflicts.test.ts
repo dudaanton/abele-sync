@@ -267,16 +267,19 @@ describe('conflicts: spec §6, one row at a time', () => {
     }
   })
 
-  it('move vs modify: both devices end with the new path and the new content', async () => {
+  it('move vs modify: both devices preserve the moved identity and the independent edit', async () => {
     const { laptop, phone } = await pair('merge', { 'Note.md': base })
     await laptop.mv('Note.md', 'Moved.md')
     await laptop.sync()
     await phone.write('Note.md', 'edited on the phone\n')
-    expect(await verdict(phone)).toMatchObject({ status: 'applied', path: 'Moved.md' })
+    expect(await verdict(phone)).toMatchObject({ status: 'applied', path: 'Note.md' })
     await converge(laptop, phone)
     for (const d of [laptop, phone]) {
-      expect(paths(d)).toEqual(['Moved.md'])
-      expect(await d.text('Moved.md')).toBe('edited on the phone\n')
+      // The dirty source is detached before placement. Without a conflict
+      // receipt it remains an independent file, never cleanup authority.
+      expect(paths(d)).toEqual(['Moved.md', 'Note.md'])
+      expect(await d.text('Moved.md')).toBe(base)
+      expect(await d.text('Note.md')).toBe('edited on the phone\n')
     }
   })
 

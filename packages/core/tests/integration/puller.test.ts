@@ -860,7 +860,7 @@ describe('the puller over the device facet', () => {
     expect(second.cursor).toBe(theirs.head_seq)
   })
 
-  it('holds a move of a file with an unreported edit, and applies it once the edit has gone up', async () => {
+  it('places a remote move beside an unreported edit and uploads the edit independently', async () => {
     const vault = await ownVault('moved-while-edited')
     const made = await commit(vault.client, [await createOp(vault.client, 'a.md', 'as synced')])
     const d = vault.device()
@@ -878,17 +878,18 @@ describe('the puller over the device facet', () => {
 
     const first = await d.pull()
 
-    expect(first.held.map((change) => change.path)).toEqual(['b.md'])
-    expect(d.writes).toEqual([])
-    expect(await d.fs.stat('b.md')).toBeNull()
+    expect(first.held).toEqual([])
+    expect(await d.text('b.md')).toBe('as synced')
     expect(await d.text('a.md')).toBe('as synced, and then some')
-    expect(await d.state.get('a.md')).toMatchObject({ versionId: mine.version_id, mtime: 1000 })
-    expect(first.cursor).toBe(moved.head_seq - 1)
+    expect(await d.state.get('a.md')).toBeNull()
+    expect(await d.state.get('b.md')).toMatchObject({ fileId: mine.file_id })
+    expect(first.cursor).toBe(moved.head_seq)
 
-    // The edit goes up as a modify of the old base; the server lands it where the head now is.
+    // The source has no conflict-receipt provenance authorizing its removal.
+    // Publish its edited bytes under a fresh identity at the original name.
     const hash = async (bytes: Uint8Array): Promise<string> => sha256(bytes)
     const found = await scan(d.fs, d.state, ALL, { hash })
-    expect(found.ops.map((op) => op.op)).toEqual(['modify'])
+    expect(found.ops.map((op) => op.op)).toEqual(['create'])
     const pushed = await push(vault.client, d.fs, d.state, found, { expected: d.expected, hash })
     expect(pushed.rejected).toEqual([])
     d.forget()
@@ -896,14 +897,15 @@ describe('the puller over the device facet', () => {
     const second = await d.pull()
 
     expect(second.held).toEqual([])
-    expect(await d.fs.stat('a.md')).toBeNull()
-    expect(await d.text('b.md')).toBe('as synced, and then some')
+    expect(await d.text('a.md')).toBe('as synced, and then some')
+    expect(await d.text('b.md')).toBe('as synced')
     expect(await d.state.get('b.md')).toMatchObject({
       fileId: mine.file_id,
-      sha: await shaOfText('as synced, and then some'),
+      sha: await shaOfText('as synced'),
     })
     expect(second.cursor).toBe(await headOf(vault))
-    expect(decoder.decode(await vault.client.getBlob(must(await d.state.get('b.md')).sha))).toBe(
+    expect(must(await d.state.get('a.md')).fileId).not.toBe(mine.file_id)
+    expect(decoder.decode(await vault.client.getBlob(must(await d.state.get('a.md')).sha))).toBe(
       'as synced, and then some'
     )
   })

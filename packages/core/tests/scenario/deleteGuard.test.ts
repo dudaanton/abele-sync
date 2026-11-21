@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import {
   fileDeleteDecision,
   selectiveDefaults,
@@ -368,8 +368,12 @@ describe('a hold waits for its decision', () => {
     ])
     await d.rescan()
     expect(await d.cursor()).toBeGreaterThan(0)
-    const next = await d.sync()
-    expect(next.pull.bootstrapped).toBe(false)
+    const manifest = vi.spyOn(d.client, 'manifest')
+    await d.sync()
+    // A completed inventory checkpoint can resume its holds without walking
+    // the manifest again, even though the report calls that a bootstrap.
+    expect(manifest).not.toHaveBeenCalled()
+    manifest.mockRestore()
     expect(d.has(name(3))).toBe(false)
     expect(d.engine.status.heldDeletes).toBe(20)
 

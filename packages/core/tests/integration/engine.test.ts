@@ -1002,16 +1002,21 @@ describe('the engine over the device facet', () => {
     await d.write('a.md', 'as synced, and then some', 3000)
 
     const first = await d.engine.sync()
-    expect(first.pull.held.map((c) => c.path)).toEqual(['b.md'])
+    expect(first.pull.held).toEqual([])
     expect(first.push).toMatchObject({ applied: 1, rejected: [] })
     const second = await d.engine.sync()
     expect(second.push.committed).toBeNull()
 
-    expect(await d.fs.stat('a.md')).toBeNull()
-    expect(await d.text('b.md')).toBe('as synced, and then some')
-    const entry = must(await d.state.get('b.md'), 'b.md was never recorded')
+    expect(await d.text('a.md')).toBe('as synced, and then some')
+    expect(await d.text('b.md')).toBe('as synced')
+    expect(await d.state.get('b.md')).toMatchObject({ fileId: base.fileId })
+    const entry = must(await d.state.get('a.md'), 'the independent edit was never recorded')
+    expect(entry.fileId).not.toBe(base.fileId)
     expect(decoder.decode(await vault.client.getBlob(entry.sha))).toBe('as synced, and then some')
-    expect((await vault.client.manifest(null)).items.map((item) => item.path)).toEqual(['b.md'])
+    expect((await vault.client.manifest(null)).items.map((item) => item.path).sort()).toEqual([
+      'a.md',
+      'b.md',
+    ])
   })
   it('clears a journal the server refuses as a whole, and syncs on without it', async () => {
     const vault = await ownVault('poisoned-journal')

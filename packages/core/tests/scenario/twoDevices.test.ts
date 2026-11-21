@@ -286,6 +286,9 @@ function expectLinear(calls: Map<string, number>, files: number): void {
       'fs.remove': 5,
     }
     expect(perFile[name], `unbudgeted operation ${name}`).toBeDefined()
-    expect(n, `${name} over ${files} files`).toBeLessThanOrEqual(perFile[name]! * files)
+    // Prefetch inspects the shared SHA once before its first installed copy
+    // joins the reuse index. Placement's lookups still have the same linear cap.
+    const fixed = name === 'state.byFileId' ? 1 : 0
+    expect(n, `${name} over ${files} files`).toBeLessThanOrEqual(perFile[name]! * files + fixed)
   }
 }
