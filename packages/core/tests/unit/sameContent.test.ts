@@ -6,6 +6,7 @@ import { MemoryStateStore } from '../../src/state.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { sha256 } from '../../src/hash.js'
 import type { EngineClient } from '../../src/engineClient.js'
+import { previousBytesForRename } from '../../src/cycle.js'
 
 it.each([1, 3])(
   'holds a same-stat edit after a buffered rename carrying byte %i',
@@ -252,6 +253,72 @@ it('R2 streams known equal bytes from another synced local file instead of HTTP'
   expect(openVersion).not.toHaveBeenCalled()
   expect(getBlob).not.toHaveBeenCalled()
   expect(await fs.read('target.bin')).toEqual(bytes)
+})
+
+it('reuses a file installed earlier in the same staged pull page', async () => {
+  const fs: FileSystem = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new Uint8Array([7])
+  const sha = await sha256(bytes)
+  fs.beginAtomicWrite = async () => {
+    throw new Error('small buffered copies need no stage')
+  }
+  fs.reopenStage = async () => {
+    throw new Error('no stage to reopen')
+  }
+  const openVersion = vi.fn(async () => ({
+    size: bytes.length,
+    read: async (at: number, length: number) => bytes.slice(at, at + length),
+    assertUnchanged: async () => {},
+    close: async () => {},
+  }))
+  const getBlob = vi.fn(async () => {
+    throw new Error('streaming host must not use getBlob')
+  })
+  const changes: ChangeItem[] = ['first.bin', 'second.bin'].map((path, n) => ({
+    seq: n + 1,
+    file_id: `file-${n}`,
+    version_id: `version-${n}`,
+    path,
+    prev_path: null,
+    op: 'create',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+    kind: 'attachment',
+    actor: { kind: 'system', id: 'server', name: 'server' },
+    at: '',
+  }))
+  const report = await applyStaged(
+    { getBlob, openVersion } as unknown as EngineClient,
+    fs,
+    state,
+    changes,
+    { expected: new ExpectedWrites(), dirty: new Set(), filter: { excluded: () => false } }
+  )
+  expect(report.held).toEqual([])
+  expect(openVersion).toHaveBeenCalledOnce()
+  expect(await fs.read('first.bin')).toEqual(bytes)
+  expect(await fs.read('second.bin')).toEqual(bytes)
+})
+
+it('compares an edited rename using a verified tracked copy of its prior bytes', async () => {
+  const fs = new MemoryFileSystem()
+  const bytes = new TextEncoder().encode('prior text\nsecond line\n')
+  const sha = await sha256(bytes)
+  await fs.writeAtomic('copy.md', bytes, 2)
+  const entry = {
+    path: 'lost.md',
+    wirePath: 'lost.md',
+    fileId: 'lost',
+    versionId: 'v1',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+  }
+  const getBlob = vi.fn(async () => bytes)
+  expect(await previousBytesForRename({ getBlob }, fs, entry)).toEqual(bytes)
+  expect(getBlob).not.toHaveBeenCalled()
 })
 
 for (const streaming of [false, true])

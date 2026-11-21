@@ -2,7 +2,9 @@ import type { StateStore } from './state.js'
 import { recoverRemovals } from './removalRetention.js'
 import { transact } from './stateTransaction.js'
 import type { CommitOp } from '@abele/sync-protocol'
-import { fetchChecked } from './apply.js'
+import { bytesFor } from './apply.js'
+import type { FileSystem } from './fs.js'
+import type { EngineClient } from './engineClient.js'
 import { DeleteGate } from './deleteGate.js'
 import { DeleteHolds } from './deletes.js'
 import type { Staged } from './defer.js'
@@ -76,6 +78,18 @@ export interface CycleContext {
  * join's push is answered. While it is there the engine is joining, whatever the cursor says.
  */
 const JOIN_KEY = 'join-open'
+
+/** Read a lost note's prior bytes for edited-rename comparison. */
+export function previousBytesForRename(
+  client: Pick<EngineClient, 'getBlob'>,
+  fs: FileSystem,
+  entry: StateEntry,
+  signal?: AbortSignal
+): Promise<Uint8Array | null> {
+  // The lost path itself may be gone, but its ledger SHA is still a bounded
+  // search hint for a verified copy elsewhere on this disk.
+  return bytesFor(client, fs, entry.sha, new Map([[entry.sha, entry]]), sha256, entry.size, signal)
+}
 
 export class SyncCycle {
   readonly retries: FileRetries
@@ -532,7 +546,7 @@ export class SyncCycle {
     // A lost note's text is only on the server now; it is read back to tell an edited rename
     // from a delete and an unrelated create (`likeness.ts`).
     const previous = (entry: StateEntry): Promise<Uint8Array | null> =>
-      fetchChecked(client, entry.sha, sha256)
+      previousBytesForRename(client, scanningFs, entry, this.ctx.signal?.())
     await this.scanWork(
       () => client.scanLocal?.(scanningFs, this.ctx.signal?.(), reported) ?? Promise.resolve()
     )

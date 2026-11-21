@@ -1170,8 +1170,13 @@ export class Puller {
     }
     const placed = await attempt.placer.place(change, change.sha, entry, fetched, local)
     if (placed === 'aside') attempt.report.skipped++
-    else if (placed) attempt.report.applied++
-    else attempt.held = true
+    else if (placed) {
+      attempt.report.applied++
+      // A later change in this page may need the bytes just installed here.
+      // The page's SHA index predates placement, so give it the durable entry.
+      const installed = await this.state.byFileId(change.file_id)
+      if (installed?.sha === change.sha) local.set(change.sha, installed)
+    } else attempt.held = true
   }
 
   /**
