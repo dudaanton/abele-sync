@@ -741,9 +741,25 @@ export class SyncCycle {
   private async rewindPull(): Promise<void> {
     const { client, state } = this.ctx.opts
     this.rewind = false
-    await state.setCursor(0)
-    await state.setMeta?.('pull-manifest-progress', null)
-    await state.setMeta?.('pull-manifest-page', null)
+    await transact(state, async (tx) => {
+      const cursor = await tx.getCursor()
+      const generation = (await tx.getMeta?.(GENERATION_KEY)) ?? null
+      const prior = JSON.parse((await tx.getMeta?.('pull-rewind-frontier')) ?? 'null')
+      let since: number | null = cursor > 0 ? cursor :
+        prior?.generation === generation && Number.isSafeInteger(prior.since) && prior.since >= 0 ? prior.since : null
+      if (since === null) {
+        for await (const _entry of tx.all()) {
+          since = 0
+          break
+        }
+      }
+      // A live manifest omits tombstones. Keep the old feed frontier until
+      // its tail is consumed, including deletions racing with this inventory.
+      await tx.setMeta?.('pull-rewind-frontier', since === null ? null : JSON.stringify({ since, generation }))
+      await tx.setCursor(0)
+      await tx.setMeta?.('pull-manifest-progress', null)
+      await tx.setMeta?.('pull-manifest-page', null)
+    })
     // After a crash, either the refusal remains visible or the durable cursor
     // forces a fresh manifest. Never retire the obligation before its rewind.
     if (this.retryRefusedDirectories) {

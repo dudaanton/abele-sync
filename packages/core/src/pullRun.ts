@@ -295,6 +295,8 @@ export class Puller {
       if (await this.retryObligations()) await this.save()
     }
     if (this.report.bootstrapped) await this.recheck()
+    if ((await this.state.getMeta?.('pull-rewind-frontier')) != null)
+      await this.state.setMeta?.('pull-rewind-frontier', null)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
   }
@@ -411,9 +413,16 @@ export class Puller {
       JSON.stringify([item.file_id, item.version_id])
     let restarts = 0,
       handledAtRestart = 0
+    let rewindSince: number | null = null
     this.walking = true
     try {
       const generation = (await this.state.getMeta?.(GENERATION_KEY)) ?? null
+      const rewind = JSON.parse((await this.state.getMeta?.('pull-rewind-frontier')) ?? 'null')
+      if (rewind?.generation === generation) {
+        if (!Number.isSafeInteger(rewind.since) || rewind.since < 0)
+          throw new EngineError('protocol', 'invalid manifest rewind frontier')
+        rewindSince = rewind.since
+      }
       const scope = (await this.state.getMeta?.('marked-scope')) ?? null
       const recheck = [...(this.opts.recheck ?? [])]
       let progress: ManifestProgress | null = JSON.parse(
@@ -594,6 +603,7 @@ export class Puller {
     // Re-inventorying cannot skip the feed interval where an older hold may
     // have been resolved (notably by a deletion absent from the live manifest).
     this.reached = this.heldHead !== null ? Math.min(head ?? 0, this.heldHead) : (head ?? 0)
+    if (rewindSince !== null) this.reached = Math.min(this.reached, rewindSince)
     await this.save()
   }
 
