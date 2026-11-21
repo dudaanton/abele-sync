@@ -310,7 +310,15 @@ export class VerdictPlanner {
             (await this.fs.stat(sourcePath)) === null
               ? null
               : await fingerprintFile(this.fs, sourcePath, this.hash)
-          const stage = await this.fs.beginAtomicWrite(target, result.mtime, base)
+          // The result's content is already on the server (or still at a verified
+          // local source). This prefetch is disposable after a process crash.
+          const stage = await this.fs.beginAtomicWrite(
+            target,
+            result.mtime,
+            base,
+            undefined,
+            'push-cache'
+          )
           try {
             const source =
               (await localContentSource(

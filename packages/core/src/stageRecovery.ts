@@ -1,0 +1,53 @@
+import type { FileSystem } from './fs.js'
+import type { StateStore } from './state.js'
+import { ScanWork } from './scanWork.js'
+import { checkCancellation } from './cancellation.js'
+import { discardPullStage } from './pullStages.js'
+
+/** Run only at the serial cycle boundary, before a new push transaction can allocate stages. */
+export async function recoverOrphanStages(
+  fs: FileSystem,
+  state: StateStore,
+  log?: (line: string) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!fs.listStages) return
+  const work = new ScanWork({ signal })
+  // Without a complete owner index, a stage might hold the only unpublished bytes.
+  if (!state.metadataKeys || !state.getMeta) {
+    for await (const stage of fs.listStages()) {
+      await work.step()
+      log?.(`sync: stage ${stage.id} has unclear ownership; retained for recovery`)
+    }
+    return
+  }
+  const live = new Set<string>()
+  let ownersValid = true
+  for (const prefix of ['pull-write:', 'pull-cleanup:']) {
+    for (const key of await state.metadataKeys(prefix)) {
+      await work.step()
+      const raw = await state.getMeta(key)
+      if (!raw) continue
+      try {
+        const value = JSON.parse(raw) as { stageId?: unknown; pending?: { stageId?: unknown } }
+        const id = prefix === 'pull-write:' ? value.stageId : value.pending?.stageId
+        if (id !== undefined) {
+          if (typeof id !== 'string' || !id) throw new Error('invalid stage owner')
+          live.add(id)
+        }
+      } catch {
+        ownersValid = false
+      }
+    }
+  }
+  for await (const stage of fs.listStages()) {
+    await work.step()
+    checkCancellation(signal)
+    if (stage.purpose !== 'push-cache' || live.has(stage.id) || !ownersValid) {
+      if (!live.has(stage.id))
+        log?.(`sync: stage ${stage.id} has unclear ownership; retained for recovery`)
+      continue
+    }
+    await discardPullStage(fs, stage.id)
+  }
+}

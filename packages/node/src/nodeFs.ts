@@ -493,10 +493,14 @@ export class NodeFileSystem implements FileSystem {
     path: string,
     mtime: number,
     expectedBase: ContentIdentity | null,
-    beforeCreate?: (stageId: string) => Promise<void>
+    beforeCreate?: (stageId: string) => Promise<void>,
+    purpose?: 'push-cache'
   ): Promise<AtomicStage> {
     assertHostPath(this, path)
-    return this.stages.begin(path, mtime, expectedBase, beforeCreate)
+    return this.stages.begin(path, mtime, expectedBase, beforeCreate, purpose)
+  }
+  listStages(): AsyncIterable<{ id: string; purpose: 'push-cache' | 'unknown' }> {
+    return this.stages.list()
   }
   reopenStage(id: string): Promise<AtomicStage> {
     return this.stages.reopen(id)

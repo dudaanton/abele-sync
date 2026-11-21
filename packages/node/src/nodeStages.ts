@@ -1,6 +1,17 @@
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
-import { link, lstat, mkdir, open, readFile, rename, rmdir, unlink, utimes } from 'node:fs/promises'
+import {
+  link,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rmdir,
+  unlink,
+  utimes,
+} from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   EngineError,
@@ -23,6 +34,7 @@ interface Metadata {
   offset: number
   sealed: ContentIdentity | null
   phase: 'receiving' | 'sealed' | 'installing' | 'committed'
+  purpose?: 'push-cache'
 }
 interface Host {
   fingerprint(path: string): Promise<ContentIdentity>
@@ -122,6 +134,7 @@ export class NodeStages {
       !Number.isSafeInteger(meta.offset) ||
       meta.offset < 0 ||
       !Number.isFinite(meta.mtime) ||
+      !(meta.purpose === undefined || meta.purpose === 'push-cache') ||
       !['receiving', 'sealed', 'installing', 'committed'].includes(meta.phase)
     )
       throw new EngineError('io', 'invalid stage metadata')
@@ -143,7 +156,8 @@ export class NodeStages {
     target: string,
     mtime: number,
     base: ContentIdentity | null,
-    beforeCreate?: (id: string) => Promise<void>
+    beforeCreate?: (id: string) => Promise<void>,
+    purpose?: 'push-cache'
   ): Promise<AtomicStage> {
     return this.track(async () => {
       this.check()
@@ -160,11 +174,35 @@ export class NodeStages {
         await handle.close()
       }
       await this.persist(
-        { id, target, mtime, base, offset: 0, sealed: null, phase: 'receiving' },
+        { id, target, mtime, base, offset: 0, sealed: null, phase: 'receiving', purpose },
         true
       )
       return this.reopen(id)
     })
+  }
+  async *list(): AsyncIterable<{ id: string; purpose: 'push-cache' | 'unknown' }> {
+    const folder = await containedIn(this.root, '.abele-sync/stages')
+    let entries
+    try {
+      entries = await readdir(folder, { withFileTypes: true })
+    } catch (error) {
+      if (isMissing(error)) return
+      throw error
+    }
+    for (const entry of entries) {
+      const id = entry.name
+      if (!entry.isDirectory() || !/^[a-f0-9]{32}$/.test(id)) {
+        yield { id, purpose: 'unknown' }
+        continue
+      }
+      try {
+        const meta = await this.load(id)
+        yield { id, purpose: meta.purpose ?? 'unknown' }
+      } catch {
+        // An interrupted allocation or unreadable owner is evidence, not garbage.
+        yield { id, purpose: 'unknown' }
+      }
+    }
   }
   async reopen(id: string): Promise<AtomicStage> {
     const meta = await this.load(id)

@@ -32,6 +32,7 @@ import { importLegacyPullHolds } from './pullHolds.js'
 import { scanSnapshot } from './scanSnapshot.js'
 import { readReconciliation } from './reconciliation.js'
 import { recoverPendingPullWrites } from './pullRecovery.js'
+import { recoverOrphanStages } from './stageRecovery.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
 import { GENERATION_KEY, MEMBERS_KEY, RECONCILING_KEY } from './restoreGeneration.js'
@@ -314,6 +315,7 @@ export class SyncCycle {
       signal: this.ctx.signal?.(),
       retries: this.retries,
     })
+    await recoverOrphanStages(fs, state, log, this.ctx.signal?.())
     const common = {
       retries: this.retries,
       signal: this.ctx.signal?.(),
@@ -745,8 +747,14 @@ export class SyncCycle {
       const cursor = await tx.getCursor()
       const generation = (await tx.getMeta?.(GENERATION_KEY)) ?? null
       const prior = JSON.parse((await tx.getMeta?.('pull-rewind-frontier')) ?? 'null')
-      let since: number | null = cursor > 0 ? cursor :
-        prior?.generation === generation && Number.isSafeInteger(prior.since) && prior.since >= 0 ? prior.since : null
+      let since: number | null =
+        cursor > 0
+          ? cursor
+          : prior?.generation === generation &&
+              Number.isSafeInteger(prior.since) &&
+              prior.since >= 0
+            ? prior.since
+            : null
       if (since === null) {
         for await (const _entry of tx.all()) {
           since = 0
@@ -755,7 +763,10 @@ export class SyncCycle {
       }
       // A live manifest omits tombstones. Keep the old feed frontier until
       // its tail is consumed, including deletions racing with this inventory.
-      await tx.setMeta?.('pull-rewind-frontier', since === null ? null : JSON.stringify({ since, generation }))
+      await tx.setMeta?.(
+        'pull-rewind-frontier',
+        since === null ? null : JSON.stringify({ since, generation })
+      )
       await tx.setCursor(0)
       await tx.setMeta?.('pull-manifest-progress', null)
       await tx.setMeta?.('pull-manifest-page', null)

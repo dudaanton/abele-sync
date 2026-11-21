@@ -40,7 +40,8 @@ export interface StreamingFileSystem {
     path: string,
     mtime: number,
     expectedBase: (ContentIdentity & { mtime?: number }) | null,
-    beforeCreate?: (stageId: string) => Promise<void>
+    beforeCreate?: (stageId: string) => Promise<void>,
+    purpose?: 'push-cache'
   ): Promise<AtomicStage>
   reopenStage(id: string): Promise<AtomicStage>
   /** Idempotently discard a private stage, including an interrupted allocation. */

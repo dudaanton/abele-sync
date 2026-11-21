@@ -40,6 +40,8 @@ export interface FileInfo {
  * the daemon over Node's `fs`; the engine and its tests use `MemoryFileSystem`.
  */
 export interface FileSystem extends Partial<StreamingFileSystem> {
+  /** Durable private stages, including interrupted allocations. Unknown owners stay intact. */
+  listStages?(): AsyncIterable<{ id: string; purpose: 'push-cache' | 'unknown' }>
   /** Listing supplies current size, mtime and ctime for every file, including changes
    * made while the host was stopped. Matching saved verified identities may skip the
    * rolling content sweep; host events still invalidate ordinary scan observations. */

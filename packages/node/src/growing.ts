@@ -62,6 +62,7 @@ export class SettlingFileSystem implements FileSystem, PathMatcher {
   readonly discardInstallation?: FileSystem['discardInstallation']
   readonly recoverConditionalFiles?: FileSystem['recoverConditionalFiles']
   readonly discardStage?: FileSystem['discardStage']
+  readonly listStages?: FileSystem['listStages']
   readonly listDirectories?: FileSystem['listDirectories']
   readonly listChildren?: FileSystem['listChildren']
   readonly mkdir?: FileSystem['mkdir']
@@ -86,6 +87,7 @@ export class SettlingFileSystem implements FileSystem, PathMatcher {
     if (disk.recoverConditionalFiles)
       this.recoverConditionalFiles = disk.recoverConditionalFiles.bind(disk)
     if (disk.discardStage) this.discardStage = disk.discardStage.bind(disk)
+    if (disk.listStages) this.listStages = disk.listStages.bind(disk)
     if (disk.listDirectories) this.listDirectories = disk.listDirectories.bind(disk)
     if (disk.listChildren) this.listChildren = disk.listChildren.bind(disk)
     if (disk.mkdir) this.mkdir = disk.mkdir.bind(disk)

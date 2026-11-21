@@ -114,6 +114,7 @@ export function stoppableFileEffects(
     discardInstallation: 'cleanup',
     recoverConditionalFiles: 'effect',
     list: 'read',
+    listStages: 'read',
     listDirectories: 'read',
     listChildren: 'read',
     mkdir: 'effect',
