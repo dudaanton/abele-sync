@@ -1,5 +1,8 @@
 import { expect, it } from 'vitest'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import type { ChangeItem } from '@abele/sync-protocol'
+import { NodeFileSystem } from '@abele/sync-node'
 import {
   ExpectedWrites,
   MemoryFileSystem,
@@ -9,109 +12,123 @@ import {
 } from '../../src/index.js'
 import type { EngineClient } from '../../src/engineClient.js'
 import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
+import type { FileSystem } from '../../src/fs.js'
 
-it('settles a deleted untracked path whose bytes are already an owned conflict copy', async () => {
-  const fs = new MemoryFileSystem()
-  const state = new MemoryStateStore()
-  const bytes = new TextEncoder().encode('unsent edit')
-  const sha = await sha256(bytes)
-  const copy = 'f7 (Conflicted copy Test).md'
-  await fs.writeAtomic('f7.md', bytes, 2)
-  await fs.writeAtomic(copy, bytes, 2)
-  await state.put({
-    path: copy,
-    wirePath: copy,
-    fileId: 'copy',
-    versionId: 'copy-v1',
-    sha,
-    size: bytes.length,
-    mtime: 2,
-  })
-  const source = await captureConflictSource(fs, 'f7.md', sha, bytes.length, sha256)
-  expect(source).not.toBeNull()
-  await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
-  await state.setCursor(1)
-  const change: ChangeItem = {
-    seq: 2,
-    file_id: 'old',
-    version_id: 'deleted',
-    path: 'f7.md',
-    prev_path: null,
-    op: 'delete',
-    sha: null,
-    size: null,
-    mtime: null,
-    kind: 'note',
-    actor: { kind: 'key', id: 'other', name: 'other' },
-    at: '',
+async function withHost(host: 'memory' | 'node', run: (fs: FileSystem) => Promise<void>) {
+  if (host === 'memory') return run(new MemoryFileSystem())
+  await mkdir(resolve('.scratch'), { recursive: true })
+  const root = await mkdtemp(resolve('.scratch/conflict-residue-'))
+  try {
+    await run(new NodeFileSystem(root))
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
-  const client = {
-    changes: async () => ({ items: [change], head_seq: 2, next_since: 2 }),
-    manifest: async () => ({ items: [], head_seq: 2, next: null, generation: 'g' }),
-  } as unknown as EngineClient
-  await pull(client, fs, state, {
-    dirty: new Set(['f7.md']),
-    noted: new Set(),
-    filter: { excluded: () => false },
-    expected: new ExpectedWrites(),
-  })
-  expect(await state.getCursor()).toBe(2)
-  expect(await fs.stat('f7.md')).toBeNull()
-  expect(await fs.read(copy)).toEqual(bytes)
-})
+}
 
-it('settles a moved untracked path whose bytes are already an owned conflict copy', async () => {
-  const fs = new MemoryFileSystem()
-  const state = new MemoryStateStore()
-  const bytes = new TextEncoder().encode('unsent edit')
-  const remote = new TextEncoder().encode('remote base')
-  const sha = await sha256(bytes)
-  const copy = 'f7 (Conflicted copy Test).md'
-  await fs.writeAtomic('f7.md', bytes, 2)
-  await fs.writeAtomic(copy, bytes, 2)
-  await state.put({
-    path: copy,
-    wirePath: copy,
-    fileId: 'copy',
-    versionId: 'copy-v1',
-    sha,
-    size: bytes.length,
-    mtime: 2,
-  })
-  const source = await captureConflictSource(fs, 'f7.md', sha, bytes.length, sha256)
-  expect(source).not.toBeNull()
-  await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
-  await state.setCursor(1)
-  const change: ChangeItem = {
-    seq: 2,
-    file_id: 'old',
-    version_id: 'moved',
-    path: 'm19.md',
-    prev_path: 'f7.md',
-    op: 'move',
-    sha: await sha256(remote),
-    size: remote.length,
-    mtime: 1,
-    kind: 'note',
-    actor: { kind: 'key', id: 'other', name: 'other' },
-    at: '',
-  }
-  const client = {
-    changes: async () => ({ items: [change], head_seq: 2, next_since: 2 }),
-    manifest: async () => ({ items: [], head_seq: 2, next: null, generation: 'g' }),
-    getBlob: async () => remote,
-  } as unknown as EngineClient
-  await pull(client, fs, state, {
-    dirty: new Set(['f7.md']),
-    noted: new Set(),
-    filter: { excluded: () => false },
-    expected: new ExpectedWrites(),
-  })
-  expect(await state.getCursor()).toBe(2)
-  expect(await fs.stat('f7.md')).toBeNull()
-  expect(await fs.read(copy)).toEqual(bytes)
-  expect(await fs.read('m19.md')).toEqual(remote)
-})
+for (const host of ['memory', 'node'] as const)
+  it(`settles a deleted untracked path whose bytes are already an owned conflict copy (${host})`, async () =>
+    withHost(host, async (fs) => {
+      const state = new MemoryStateStore()
+      const bytes = new TextEncoder().encode('unsent edit')
+      const sha = await sha256(bytes)
+      const copy = 'f7 (Conflicted copy Test).md'
+      await fs.writeAtomic('f7.md', bytes, 2)
+      await fs.writeAtomic(copy, bytes, 2)
+      await state.put({
+        path: copy,
+        wirePath: copy,
+        fileId: 'copy',
+        versionId: 'copy-v1',
+        sha,
+        size: bytes.length,
+        mtime: 2,
+      })
+      const source = await captureConflictSource(fs, 'f7.md', sha, bytes.length, sha256)
+      expect(source).not.toBeNull()
+      await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
+      await state.setCursor(1)
+      const change: ChangeItem = {
+        seq: 2,
+        file_id: 'old',
+        version_id: 'deleted',
+        path: 'f7.md',
+        prev_path: null,
+        op: 'delete',
+        sha: null,
+        size: null,
+        mtime: null,
+        kind: 'note',
+        actor: { kind: 'key', id: 'other', name: 'other' },
+        at: '',
+      }
+      const client = {
+        changes: async () => ({ items: [change], head_seq: 2, next_since: 2 }),
+        manifest: async () => ({ items: [], head_seq: 2, next: null, generation: 'g' }),
+      } as unknown as EngineClient
+      await pull(client, fs, state, {
+        dirty: new Set(['f7.md']),
+        noted: new Set(),
+        filter: { excluded: () => false },
+        expected: new ExpectedWrites(),
+      })
+      expect(await state.getCursor()).toBe(2)
+      expect(await fs.stat('f7.md')).toBeNull()
+      expect(await fs.read(copy)).toEqual(bytes)
+    }))
+
+for (const host of ['memory', 'node'] as const)
+  it(`settles a moved untracked path whose bytes are already an owned conflict copy (${host})`, async () =>
+    withHost(host, async (fs) => {
+      const state = new MemoryStateStore()
+      const bytes = new TextEncoder().encode('unsent edit')
+      const remote = new TextEncoder().encode('remote base')
+      const sha = await sha256(bytes)
+      const copy = 'f7 (Conflicted copy Test).md'
+      await fs.writeAtomic('f7.md', bytes, 2)
+      await fs.writeAtomic(copy, bytes, 2)
+      await state.put({
+        path: copy,
+        wirePath: copy,
+        fileId: 'copy',
+        versionId: 'copy-v1',
+        sha,
+        size: bytes.length,
+        mtime: 2,
+      })
+      const source = await captureConflictSource(fs, 'f7.md', sha, bytes.length, sha256)
+      expect(source).not.toBeNull()
+      await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
+      await state.setCursor(1)
+      const change: ChangeItem = {
+        seq: 2,
+        file_id: 'old',
+        version_id: 'moved',
+        path: 'm19.md',
+        prev_path: 'f7.md',
+        op: 'move',
+        sha: await sha256(remote),
+        size: remote.length,
+        mtime: 1,
+        kind: 'note',
+        actor: { kind: 'key', id: 'other', name: 'other' },
+        at: '',
+      }
+      const client = {
+        changes: async () => ({ items: [change], head_seq: 2, next_since: 2 }),
+        manifest: async () => ({ items: [], head_seq: 2, next: null, generation: 'g' }),
+        getBlob: async () => remote,
+      } as unknown as EngineClient
+      await pull(client, fs, state, {
+        dirty: new Set(['f7.md']),
+        noted: new Set(),
+        filter: { excluded: () => false },
+        expected: new ExpectedWrites(),
+      })
+      expect(await state.getCursor()).toBe(2)
+      expect(await fs.stat('f7.md')).toBeNull()
+      expect(await fs.read(copy)).toEqual(bytes)
+      expect(await fs.read('m19.md')).toEqual(remote)
+    }))
 
 it('keeps an unrelated untracked draft even when tracked template bytes match', async () => {
   const fs = new MemoryFileSystem()

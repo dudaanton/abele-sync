@@ -88,19 +88,12 @@ export async function retireConflictResidue(
     return false
   }
   if (saved.path !== path || !saved.identity || !saved.copyFileId || !saved.copyPath) return false
+  // The Node adapter moves the victim into private retention before authorize.
+  // Recheck durable ownership and copy coverage there; the adapter verifies
+  // the captured victim against `expected` before committing its removal.
   const covered = async () => {
     if ((await state.getMeta!(key(path))) !== raw) return false
     if ((await pathOccupant(fs, state, path, fileId)) !== null) return false
-    const info = await fs.stat(path)
-    if (
-      info === null ||
-      info.size !== saved.size ||
-      info.mtime !== saved.mtime ||
-      (await fs.fileIdentity!(path)) !== saved.identity
-    )
-      return false
-    const source = await fingerprintFile(fs, path, hash)
-    if (source.sha !== saved.sha || source.size !== saved.size) return false
     const copy = await state.byFileId(saved.copyFileId)
     if (
       copy === null ||
@@ -119,6 +112,16 @@ export async function retireConflictResidue(
     )
   }
   if (!(await covered())) return false
+  const info = await fs.stat(path)
+  if (
+    info === null ||
+    info.size !== saved.size ||
+    info.mtime !== saved.mtime ||
+    (await fs.fileIdentity!(path)) !== saved.identity
+  )
+    return false
+  const source = await fingerprintFile(fs, path, hash)
+  if (source.sha !== saved.sha || source.size !== saved.size) return false
   const removed = await fs.conditionalFile({
     path,
     expected: {
