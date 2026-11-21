@@ -282,6 +282,16 @@ export class Puller {
       )
     }
     const checkpoint = await this.state.getMeta?.(MANIFEST_PROGRESS)
+    if (this.report.cursor === 0) {
+      // A crash can leave committed publication entries before the first pull
+      // cursor. The live manifest omits a later deletion of one of those files;
+      // inventory must reconcile every retained identity, not only scope returns.
+      const work = new ScanWork(scanScheduling(this.state))
+      for await (const entry of this.state.all()) {
+        await work.step()
+        ;(this.opts.recheck ??= new Set()).add(entry.fileId)
+      }
+    }
     if (checkpoint || this.report.cursor === 0) await this.bootstrap()
     if (!this.inventoryComplete) {
       // An expired inventory may yield its partial result. Neither following
