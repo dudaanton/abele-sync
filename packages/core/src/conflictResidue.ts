@@ -26,15 +26,21 @@ export async function captureConflictSource(
   sha: string,
   size: number,
   hash: (bytes: Uint8Array) => Promise<string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  verifiedByScan = false
 ): Promise<ConflictSource | null> {
   checkCancellation(signal)
   if (!fs.fileIdentity) return null
   const info = await fs.stat(path)
   const identity = await fs.fileIdentity(path)
   if (info === null || identity === null || info.size !== size) return null
-  const found = await fingerprintFile(fs, path, hash, signal)
-  if (found.sha !== sha || found.size !== size || (await fs.stat(path))?.mtime !== info.mtime)
+  // Fresh push ops already carry a verified scan SHA. Avoid reading every outgoing
+  // file twice; the conflict receipt verifies bytes again before recording proof.
+  if (!verifiedByScan) {
+    const found = await fingerprintFile(fs, path, hash, signal)
+    if (found.sha !== sha || found.size !== size) return null
+  }
+  if ((await fs.stat(path))?.mtime !== info.mtime || (await fs.fileIdentity(path)) !== identity)
     return null
   return { path, sha, size, mtime: info.mtime, identity }
 }

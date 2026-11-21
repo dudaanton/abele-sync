@@ -705,7 +705,8 @@ class Pusher {
                 op.sha,
                 op.size,
                 this.hash,
-                this.opts.signal
+                this.opts.signal,
+                true
               )
               return source === null ? null : { op: JSON.stringify(op), source }
             })
