@@ -462,7 +462,23 @@ export class Puller {
         progress.recheck ??= payload.recheck ?? []
         if (progress.firstHeld !== null && !Array.isArray(progress.heldChanges)) progress = null
       }
+      const coveredRecheck = new Set(progress?.recheck ?? [])
+      const currentPageIds = new Set(progress?.page.items.map((item) => item.file_id) ?? [])
+      if (
+        progress !== null &&
+        recheck.some((id) => !coveredRecheck.has(id) && !currentPageIds.has(id))
+      ) {
+        // Earlier pages may have named these entries before they joined recheck.
+        // Only the current page can prove that a new recheck identity is present;
+        // the saved `seen` set cannot prove absence over earlier pages.
+        await transact(this.state, async (tx) => {
+          await tx.setMeta?.(MANIFEST_PROGRESS, null)
+          await tx.setMeta?.(MANIFEST_PAGE_DATA, null)
+        })
+        progress = null
+      }
       if (progress !== null) {
+        progress.recheck = recheck
         await this.client.rememberManifest?.([
           ...progress.page.items,
           ...(progress.heldChanges ?? [])

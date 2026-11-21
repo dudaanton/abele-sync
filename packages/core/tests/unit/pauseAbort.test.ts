@@ -213,7 +213,7 @@ it.each(['embedded', 'array-zero-head'] as const)(
   }
 )
 
-it('D-035 resumes later manifest pages while unchanged scope recheck marks remain', async () => {
+it('D-035 restarts an incomplete manifest before rechecking newly installed files', async () => {
   const f = await fixture()
   await f.fs.writeAtomic('0.md', f.bytes[0]!, 1)
   const item = f.items[0]!
@@ -228,6 +228,18 @@ it('D-035 resumes later manifest pages while unchanged scope recheck marks remai
   })
   await f.state.setCursor(13)
   await new ScopeMarks(f.state).review(f.fs, { excluded: () => true })
+  // A pre-cursor ledger entry absent from the server still has to be removed.
+  const gone = new TextEncoder().encode('gone on server')
+  await f.fs.writeAtomic('gone.md', gone, 1)
+  await f.state.put({
+    path: 'gone.md',
+    wirePath: 'gone.md',
+    fileId: 'gone',
+    versionId: 'old',
+    sha: await sha256(gone),
+    size: gone.length,
+    mtime: 1,
+  })
   f.client.manifest = vi.fn(async (cursor) => ({
     items: cursor === null ? f.items.slice(0, 4) : f.items.slice(4),
     next: cursor === null ? 'later' : null,
@@ -248,12 +260,15 @@ it('D-035 resumes later manifest pages while unchanged scope recheck marks remai
   await f.engine.sync()
   expect(
     vi.mocked(f.client.manifest).mock.calls.filter(([cursor]) => cursor === null)
-  ).toHaveLength(1)
+  ).toHaveLength(2)
   // Retained-removal safety copies can vary; the resumed manifest must still
   // leave exactly the expected user-visible files on disk.
   expect(
     [...f.fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/')).sort()
-  ).toEqual(['0.md', '4.md', '5.md', '6.md', '7.md', '8.md', '9.md', '10.md', '11.md'].sort())
+  ).toEqual(f.items.map((item) => item.path).sort())
+  for (const item of f.items)
+    expect(await f.state.byFileId(item.file_id)).toMatchObject({ path: item.path })
+  expect(await f.state.byFileId('gone')).toBeNull()
   expect(await f.state.getMeta('out-of-scope-files')).toBeNull()
   await f.engine.stop()
 })
