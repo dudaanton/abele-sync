@@ -551,8 +551,11 @@ export class PullPlacer {
       return this.streamPlace(change, sha, entry, target, from, firstTarget, beforeFrom, local)
     }
     if (entry !== null && (await this.edited(entry, target))) {
+      // A recreated source still needs its original ledger so scan can classify
+      // the offline move and the independent create. Do not split that evidence.
       if (
         change.op !== 'move' ||
+        (await sourceRecreation(this.state, entry)) !== null ||
         from === null ||
         pending !== null ||
         (await this.fs.stat(entry.path)) === null
