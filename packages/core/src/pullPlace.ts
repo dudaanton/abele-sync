@@ -911,6 +911,8 @@ export class PullPlacer {
       return await this.smallBytes(source, sha, size)
     } catch (error) {
       checkCancellation(this.opts.signal)
+      if (error instanceof EngineError && error.code !== 'io') throw error
+      if (error instanceof Error && error.name === 'AbortError') throw error
       this.opts.log?.(`pull: local source changed during verification: ${String(error)}`)
       return null
     }

@@ -10,6 +10,7 @@ import { placementFootprints, placementWaves } from '../../src/placement.js'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { SimScheduler } from '../sim/scheduler.js'
 import { PendingPullWrites } from '../../src/pullWrite.js'
+import { EngineError } from '../../src/errors.js'
 
 async function fixture(count = 32) {
   const fs = new MemoryFileSystem(),
@@ -414,5 +415,54 @@ it.each(['valid', 'hash', 'identity'] as const)(
     expect(remote).not.toHaveBeenCalled()
     expect(validations).toBeGreaterThan(0)
     expect(reads).toBe(1)
+  }
+)
+
+it.each(['read', 'assertUnchanged', 'abort'] as const)(
+  'propagates %s failure while verifying a small local source',
+  async (failure) => {
+    const fs = new MemoryStreamingFS(new SimScheduler(62)),
+      state = new MemoryStateStore()
+    const bytes = new Uint8Array([1, 2, 3]),
+      sha = await sha256(bytes)
+    await fs.writeAtomic('source.bin', bytes, 1)
+    await state.put({
+      path: 'source.bin',
+      wirePath: 'source.bin',
+      fileId: 'source',
+      versionId: 'v1',
+      sha,
+      size: bytes.length,
+      mtime: 1,
+    })
+    Object.assign(fs, { fingerprint: undefined })
+    const open = fs.openRead.bind(fs)
+    fs.openRead = async (path) => {
+      const source = await open(path)
+      return {
+        ...source,
+        read: async (at, length, signal) => {
+          if (failure === 'read') throw new EngineError('lost', 'claim revoked')
+          return source.read(at, length, signal)
+        },
+        assertUnchanged: async () => {
+          if (failure === 'assertUnchanged') throw new EngineError('lost', 'claim revoked')
+          if (failure === 'abort')
+            throw Object.assign(new Error('read aborted'), { name: 'AbortError' })
+          await source.assertUnchanged()
+        },
+      }
+    }
+    const f = await fixture(1),
+      change = { ...f.changes[0]!, sha, size: bytes.length }
+    const remote = vi.fn(async () => {
+      throw new Error('unexpected remote transfer')
+    })
+    const client = { ...f.client, openVersion: remote, getBlob: remote }
+    await expect(applyStaged(client, fs, state, [change], f.options)).rejects.toMatchObject(
+      failure === 'abort' ? { name: 'AbortError' } : { code: 'lost' }
+    )
+    expect(remote).not.toHaveBeenCalled()
+    expect(await state.byFileId(change.file_id)).toBeNull()
   }
 )
