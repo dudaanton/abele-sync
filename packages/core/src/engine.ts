@@ -601,7 +601,9 @@ export class SyncEngine implements ExclusiveOperationPort {
 
   /** Stop triggers and interrupt the current run; `sync()` still runs when asked. */
   pause(): void {
-    if (this.paused) return
+    // An explicit sync can run while already paused. A second pause must still
+    // abort that active run, even though the paused flag needs no change.
+    if (this.paused && this.running === null) return
     this.paused = true
     this.cancellation.abort()
     this.wake.disconnect()
