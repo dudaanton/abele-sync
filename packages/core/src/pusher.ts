@@ -711,7 +711,7 @@ class Pusher {
               return source === null ? null : { op: JSON.stringify(op), source }
             })
           ).then((rows) => rows.filter((row) => row !== null))
-        : (conflictSources ?? [])
+        : conflictSources
     const journal: Journal = {
       ...(startedAt === undefined
         ? {
@@ -727,7 +727,7 @@ class Pusher {
       ops,
       idempotencyKey: key,
       startedAt: startedAt ?? new Date().toISOString(),
-      conflictSources: sourcesBeforeCommit,
+      ...(sourcesBeforeCommit === undefined ? {} : { conflictSources: sourcesBeforeCommit }),
     }
     await this.state.setJournal(journal)
     await this.upload(ops, sources)
