@@ -11,6 +11,7 @@ import { fingerprintFile, type FileInfo, type FileSystem, type FileVersion } fro
 import type { StateEntry, StateStore } from './state.js'
 import { chunks, MAX_CHUNK_BYTES, type ChunkSource } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
+import { EngineError } from './errors.js'
 import { retentionSnapshot } from './removalRetention.js'
 
 const sourcePaths = new WeakMap<FileSystem, Map<string, string>>()
@@ -83,35 +84,46 @@ export async function localContentSource(
 ): Promise<ChunkSource | null> {
   const paths = sourcePaths.get(fs) ?? new Map<string, string>()
   sourcePaths.set(fs, paths)
+  const candidateFailure = (error: unknown): void => {
+    checkCancellation(signal)
+    if (error instanceof EngineError && error.code !== 'io') throw error
+    if (error instanceof Error && error.name === 'AbortError') throw error
+  }
   const read = async (path: string, verify = true): Promise<ChunkSource | null> => {
     checkCancellation(signal)
-    const info = await fs.stat(path)
+    let info: FileInfo | null
+    try {
+      info = await fs.stat(path)
+    } catch (error) {
+      candidateFailure(error)
+      return null
+    }
     if (!info || (size !== undefined && info.size !== size)) return null
     // A host without bounded reads cannot supply a large local replay safely.
     if (!fs.openRead && info.size > MAX_CHUNK_BYTES) return null
     let source: ChunkSource
-    if (fs.openRead) {
-      try {
+    try {
+      if (fs.openRead) {
         if (verify && (await fingerprintFile(fs, path, hash, signal)).sha !== sha) return null
         source = await fs.openRead(path)
-      } catch (error) {
-        checkCancellation(signal)
-        // The server remains authoritative when this host cannot replay locally.
-        return null
+      } else {
+        const bytes = await fs.read(path)
+        if ((await hash(bytes)) !== sha) return null
+        source = {
+          size: bytes.length,
+          read: async (at, length, cancellation) => {
+            checkCancellation(signal)
+            checkCancellation(cancellation)
+            return bytes.slice(at, at + length)
+          },
+          assertUnchanged: async () => {}, // Owned immutable snapshot, not a live file handle.
+          close: async () => {},
+        }
       }
-    } else {
-      const bytes = await fs.read(path)
-      if ((await hash(bytes)) !== sha) return null
-      source = {
-        size: bytes.length,
-        read: async (at, length, cancellation) => {
-          checkCancellation(signal)
-          checkCancellation(cancellation)
-          return bytes.slice(at, at + length)
-        },
-        assertUnchanged: async () => {}, // Owned immutable snapshot, not a live file handle.
-        close: async () => {},
-      }
+    } catch (error) {
+      candidateFailure(error)
+      // The server remains authoritative when this host cannot replay locally.
+      return null
     }
     try {
       checkCancellation(signal)
@@ -278,7 +290,9 @@ async function readLocal(
     if (have === null) return null
     const bytes = await fs.read(entry.path)
     return (await hash(bytes)) === sha ? bytes : null
-  } catch {
+  } catch (error) {
+    if (error instanceof EngineError && error.code !== 'io') throw error
+    if (error instanceof Error && error.name === 'AbortError') throw error
     // The file went between the state and the read: the server still has the bytes.
     return null
   }
