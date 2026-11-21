@@ -8,7 +8,7 @@ import {
   sha256,
 } from '../../src/index.js'
 import type { EngineClient } from '../../src/engineClient.js'
-import { markConflictResidue } from '../../src/conflictResidue.js'
+import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
 
 it('settles a deleted untracked path whose bytes are already an owned conflict copy', async () => {
   const fs = new MemoryFileSystem()
@@ -27,7 +27,9 @@ it('settles a deleted untracked path whose bytes are already an owned conflict c
     size: bytes.length,
     mtime: 2,
   })
-  await markConflictResidue(fs, state, 'f7.md', copy, 'copy', sha, bytes.length, sha256)
+  const source = await captureConflictSource(fs, 'f7.md', sha, bytes.length, sha256)
+  expect(source).not.toBeNull()
+  await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
   await state.setCursor(1)
   const change: ChangeItem = {
     seq: 2,
@@ -76,7 +78,9 @@ it('settles a moved untracked path whose bytes are already an owned conflict cop
     size: bytes.length,
     mtime: 2,
   })
-  await markConflictResidue(fs, state, 'f7.md', copy, 'copy', sha, bytes.length, sha256)
+  const source = await captureConflictSource(fs, 'f7.md', sha, bytes.length, sha256)
+  expect(source).not.toBeNull()
+  await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
   await state.setCursor(1)
   const change: ChangeItem = {
     seq: 2,
@@ -152,4 +156,19 @@ it('keeps an unrelated untracked draft even when tracked template bytes match', 
   })
   expect(await fs.read('draft.md')).toEqual(bytes)
   expect(await state.getCursor()).toBe(1)
+})
+
+it('does not attribute a replacement file with identical bytes to an old conflict receipt', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new TextEncoder().encode('same bytes')
+  const sha = await sha256(bytes)
+  await fs.writeAtomic('draft.md', bytes, 2)
+  const source = await captureConflictSource(fs, 'draft.md', sha, bytes.length, sha256)
+  expect(source).not.toBeNull()
+  await fs.remove('draft.md')
+  await fs.writeAtomic('draft.md', bytes, 2)
+  await markConflictResidue(fs, state, source!, 'draft (Conflicted copy).md', 'copy', sha256)
+  expect(await state.getMeta('conflict-residue:draft.md')).toBeNull()
+  expect(await fs.read('draft.md')).toEqual(bytes)
 })

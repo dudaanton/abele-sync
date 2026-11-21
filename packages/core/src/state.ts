@@ -25,6 +25,8 @@ export interface Journal {
   ops: CommitOp[]
   idempotencyKey: string
   startedAt: string
+  /** Exact local objects scanned before commit; old journals without it cannot retire a name. */
+  conflictSources?: { op: string; source: import('./conflictResidue.js').ConflictSource }[]
 }
 
 /**

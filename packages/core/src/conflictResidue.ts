@@ -4,43 +4,64 @@ import type { StateStore } from './state.js'
 import { pathOccupant } from './pathOccupant.js'
 import { checkCancellation } from './cancellation.js'
 
-interface ConflictResidue {
+export interface ConflictSource {
   path: string
   sha: string
   size: number
   mtime: number
   identity: string
+}
+
+interface ConflictResidue extends ConflictSource {
   copyPath: string
   copyFileId: string
 }
 
 const key = (path: string) => `conflict-residue:${encodeURIComponent(path)}`
 
-/** A server conflict verdict names the copy that received this exact source file's bytes. */
-export async function markConflictResidue(
+/** Snapshot the exact file object before its content operation is journalled. */
+export async function captureConflictSource(
   fs: FileSystem,
-  state: StateStore,
   path: string,
-  copyPath: string,
-  copyFileId: string,
   sha: string,
   size: number,
   hash: (bytes: Uint8Array) => Promise<string>,
   signal?: AbortSignal
-): Promise<void> {
+): Promise<ConflictSource | null> {
   checkCancellation(signal)
-  if (!state.setMeta || !fs.fileIdentity) return
+  if (!fs.fileIdentity) return null
   const info = await fs.stat(path)
   const identity = await fs.fileIdentity(path)
-  if (info === null || identity === null || info.size !== size) return
+  if (info === null || identity === null || info.size !== size) return null
   const found = await fingerprintFile(fs, path, hash, signal)
   if (found.sha !== sha || found.size !== size || (await fs.stat(path))?.mtime !== info.mtime)
+    return null
+  return { path, sha, size, mtime: info.mtime, identity }
+}
+
+/** A server conflict verdict names the copy that received the journalled source's bytes. */
+export async function markConflictResidue(
+  fs: FileSystem,
+  state: StateStore,
+  source: ConflictSource,
+  copyPath: string,
+  copyFileId: string,
+  hash: (bytes: Uint8Array) => Promise<string>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!state.setMeta) return
+  const current = await captureConflictSource(
+    fs,
+    source.path,
+    source.sha,
+    source.size,
+    hash,
+    signal
+  )
+  if (current === null || current.identity !== source.identity || current.mtime !== source.mtime)
     return
   checkCancellation(signal)
-  await state.setMeta(
-    key(path),
-    JSON.stringify({ path, sha, size, mtime: info.mtime, identity, copyPath, copyFileId })
-  )
+  await state.setMeta(key(source.path), JSON.stringify({ ...source, copyPath, copyFileId }))
 }
 
 /** Remove only the same source object after its verdict's copy is owned and verified. */

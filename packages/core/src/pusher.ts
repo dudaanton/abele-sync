@@ -37,7 +37,7 @@ import { rejectedOp } from './pushRefusal.js'
 import { requestReconciliation } from './reconciliation.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
-import { markConflictResidue } from './conflictResidue.js'
+import { captureConflictSource, markConflictResidue } from './conflictResidue.js'
 export { batches } from './pushBatches.js'
 
 /**
@@ -301,7 +301,8 @@ export async function resumeJournal(
       await sourcesFromOps(fs, state, journal.ops),
       journal.batchId,
       journal.startedAt,
-      journal.origin
+      journal.origin,
+      journal.conflictSources
     )
   }
   return report
@@ -671,11 +672,12 @@ class Pusher {
     sources: Sources,
     batchId?: string,
     startedAt?: string,
-    origin?: Journal['origin']
+    origin?: Journal['origin'],
+    conflictSources?: Journal['conflictSources']
   ): Promise<void> {
     // Refused or recorded, a batch's ops are through once it has returned.
     const after = this.left - ops.length
-    await this.sendBatch(ops, key, sources, batchId, startedAt, origin)
+    await this.sendBatch(ops, key, sources, batchId, startedAt, origin, conflictSources)
     this.fall(this.left - after)
   }
 
@@ -685,9 +687,30 @@ class Pusher {
     sources: Sources,
     batchId?: string,
     startedAt?: string,
-    origin?: Journal['origin']
+    origin?: Journal['origin'],
+    conflictSources?: Journal['conflictSources']
   ): Promise<void> {
     checkCancellation(this.opts.signal)
+    const sourcesBeforeCommit =
+      startedAt === undefined
+        ? await Promise.all(
+            ops.map(async (op) => {
+              if (op.op !== 'create' && op.op !== 'modify') return null
+              const path =
+                op.op === 'create' ? op.path : (await this.state.byFileId(op.file_id))?.path
+              if (path === undefined) return null
+              const source = await captureConflictSource(
+                this.fs,
+                path,
+                op.sha,
+                op.size,
+                this.hash,
+                this.opts.signal
+              )
+              return source === null ? null : { op: JSON.stringify(op), source }
+            })
+          ).then((rows) => rows.filter((row) => row !== null))
+        : (conflictSources ?? [])
     const journal: Journal = {
       ...(startedAt === undefined
         ? {
@@ -703,6 +726,7 @@ class Pusher {
       ops,
       idempotencyKey: key,
       startedAt: startedAt ?? new Date().toISOString(),
+      conflictSources: sourcesBeforeCommit,
     }
     await this.state.setJournal(journal)
     await this.upload(ops, sources)
@@ -745,9 +769,7 @@ class Pusher {
     for (const [at, op] of sending.entries()) {
       const result = results[at]!
       if (result.status !== 'conflict') continue
-      const sent = op.op === 'create' || op.op === 'modify' ? op : null
-      if (sent === null) continue
-      const source = op.op === 'create' ? op.path : (await this.state.byFileId(op.file_id))?.path
+      const source = journal.conflictSources?.find((row) => row.op === JSON.stringify(op))?.source
       if (source === undefined) continue
       await markConflictResidue(
         this.fs,
@@ -755,8 +777,6 @@ class Pusher {
         source,
         result.conflict_path,
         result.conflict_file_id,
-        sent.sha,
-        sent.size,
         this.hash,
         this.opts.signal
       )
