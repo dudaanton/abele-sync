@@ -2,11 +2,14 @@ import { expect, it, vi } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { applyStaged, pull } from '../../src/puller.js'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
-import { MemoryStateStore } from '../../src/state.js'
+import { MemoryStateStore, type StateEntry } from '../../src/state.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { sha256 } from '../../src/hash.js'
 import type { EngineClient } from '../../src/engineClient.js'
 import { previousBytesForRename } from '../../src/cycle.js'
+import { scan } from '../../src/scanner.js'
+import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
+import { SimScheduler } from '../sim/scheduler.js'
 
 it.each([1, 3])(
   'holds a same-stat edit after a buffered rename carrying byte %i',
@@ -320,6 +323,96 @@ it('compares an edited rename using a verified tracked copy of its prior bytes',
   expect(await previousBytesForRename({ getBlob }, fs, entry)).toEqual(bytes)
   expect(getBlob).not.toHaveBeenCalled()
 })
+
+it('reuses bytes installed earlier in a page through streaming placement', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(451))
+  const state = new MemoryStateStore()
+  const bytes = new TextEncoder().encode('streamed content')
+  const sha = await sha256(bytes)
+  const allocate = vi.spyOn(fs, 'beginAtomicWrite')
+  const openVersion = vi.fn(async () => ({
+    size: bytes.length,
+    read: async (at: number, length: number) => bytes.slice(at, at + length),
+    assertUnchanged: async () => {},
+    close: async () => {},
+  }))
+  const changes: ChangeItem[] = ['first.bin', 'second.bin'].map((path, n) => ({
+    seq: n + 1,
+    file_id: `stream-${n}`,
+    version_id: `v-${n}`,
+    path,
+    prev_path: null,
+    op: 'create',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+    kind: 'attachment',
+    actor: { kind: 'system', id: 'server', name: 'server' },
+    at: '',
+  }))
+  const report = await applyStaged({ openVersion } as unknown as EngineClient, fs, state, changes, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+    prefetchBytes: 0,
+  })
+  expect(report.held).toEqual([])
+  expect(allocate).toHaveBeenCalledTimes(2)
+  expect(openVersion).toHaveBeenCalledOnce()
+  expect(await fs.read('first.bin')).toEqual(bytes)
+  expect(await fs.read('second.bin')).toEqual(bytes)
+  expect(fs.stages.size).toBe(0)
+})
+
+it.each([false, true])(
+  'classifies an edited rename with local prior bytes (candidate changed=%s)',
+  async (changed) => {
+    const fs = new MemoryFileSystem()
+    const state = new MemoryStateStore()
+    const bytes = new TextEncoder().encode('title\nfirst line\nsecond line\nthird line\n')
+    const edited = new TextEncoder().encode(
+      'title\nfirst line\nsecond line\nthird line\nadded line\n'
+    )
+    const sha = await sha256(bytes)
+    const entry = {
+      path: 'lost.md',
+      wirePath: 'lost.md',
+      fileId: 'lost',
+      versionId: 'v1',
+      sha,
+      size: bytes.length,
+      mtime: 1,
+    }
+    await state.put(entry)
+    await state.put({ ...entry, path: 'copy.md', wirePath: 'copy.md', fileId: 'copy' })
+    await fs.writeAtomic('copy.md', bytes, 1)
+    await fs.writeAtomic('fresh.md', edited, 2)
+    const read = vi.spyOn(fs, 'read')
+    const getBlob = vi.fn(async () => bytes)
+    const previous = vi.fn(async (lost: StateEntry) => {
+      // Classification has hashed the fresh candidate and observed the tracked
+      // copy. An editor can replace that copy before prior-byte reuse begins.
+      expect(read).toHaveBeenCalledWith('copy.md')
+      expect(read).toHaveBeenCalledWith('fresh.md')
+      if (changed) await fs.writeAtomic('copy.md', new Uint8Array(bytes.length).fill(88), 1)
+      return previousBytesForRename({ getBlob }, fs, lost)
+    })
+    const result = await scan(fs, state, { excluded: () => false }, { previous, revalidate: 'all' })
+    expect(previous).toHaveBeenCalledOnce()
+    expect(getBlob).toHaveBeenCalledTimes(changed ? 1 : 0)
+    expect(result.ops).toEqual([
+      { op: 'move', file_id: 'lost', base_version_id: 'v1', to_path: 'fresh.md' },
+      {
+        op: 'modify',
+        file_id: 'lost',
+        base_version_id: 'v1',
+        sha: await sha256(edited),
+        size: edited.length,
+        mtime: 2,
+      },
+    ])
+  }
+)
 
 for (const streaming of [false, true])
   for (const ledger of ['same-sha', 'old-sha', 'other-id'] as const)
