@@ -1,6 +1,7 @@
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
+import { retireConflictResidue } from './conflictResidue.js'
 import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
@@ -383,41 +384,9 @@ export class PullPlacer {
     return true
   }
 
-  /** Retire an untracked name only when another owned file already preserves its exact bytes. */
+  /** Retire only a source named by a durable conflict verdict, after verifying its copy. */
   async dropCoveredUntracked(change: ChangeItem, path = change.path): Promise<boolean> {
-    if (!this.fs.conditionalFile) return false
-    if ((await pathOccupant(this.fs, this.state, path, change.file_id)) !== null) return false
-    const info = await this.fs.stat(path)
-    if (info === null) return false
-    const fingerprint = await fingerprintFile(this.fs, path, this.hash)
-    if (fingerprint.size !== info.size) return false
-    let covered = false
-    for await (const other of this.state.all()) {
-      if (other.path === path || other.sha !== fingerprint.sha || other.size !== fingerprint.size)
-        continue
-      const source = await this.fs.stat(other.path)
-      if (
-        source !== null &&
-        source.size === other.size &&
-        (await fingerprintFile(this.fs, other.path, this.hash)).sha === other.sha &&
-        (await this.fs.stat(other.path))?.mtime === source.mtime
-      ) {
-        covered = true
-        break
-      }
-    }
-    if (!covered || (await this.fs.stat(path))?.mtime !== info.mtime) return false
-    return this.fs.conditionalFile({
-      path,
-      expected: {
-        ...fingerprint,
-        mtime: info.mtime,
-        identity: (await this.fs.fileIdentity?.(path)) ?? undefined,
-      },
-      authorize: async () =>
-        (await pathOccupant(this.fs, this.state, path, change.file_id)) === null,
-      effect: { kind: 'remove' },
-    })
+    return retireConflictResidue(this.fs, this.state, path, change.file_id, this.hash)
   }
 
   /** `remove`, with something in the way reported rather than thrown. */

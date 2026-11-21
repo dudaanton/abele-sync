@@ -37,6 +37,7 @@ import { rejectedOp } from './pushRefusal.js'
 import { requestReconciliation } from './reconciliation.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
+import { markConflictResidue } from './conflictResidue.js'
 export { batches } from './pushBatches.js'
 
 /**
@@ -736,6 +737,28 @@ class Pusher {
       throw new EngineError(
         'protocol',
         `the commit answered ${results.length} results for ${sending.length} ops`
+      )
+    }
+    // Persist the source object's conflict receipt before disk/ledger settlement.
+    // A crash in that later transaction must not erase the only proof that the
+    // server's copy belongs to this exact local object.
+    for (const [at, op] of sending.entries()) {
+      const result = results[at]!
+      if (result.status !== 'conflict') continue
+      const sent = op.op === 'create' || op.op === 'modify' ? op : null
+      if (sent === null) continue
+      const source = op.op === 'create' ? op.path : (await this.state.byFileId(op.file_id))?.path
+      if (source === undefined) continue
+      await markConflictResidue(
+        this.fs,
+        this.state,
+        source,
+        result.conflict_path,
+        result.conflict_file_id,
+        sent.sha,
+        sent.size,
+        this.hash,
+        this.opts.signal
       )
     }
     const superseded = new Set<number>()

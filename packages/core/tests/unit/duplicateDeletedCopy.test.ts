@@ -8,6 +8,7 @@ import {
   sha256,
 } from '../../src/index.js'
 import type { EngineClient } from '../../src/engineClient.js'
+import { markConflictResidue } from '../../src/conflictResidue.js'
 
 it('settles a deleted untracked path whose bytes are already an owned conflict copy', async () => {
   const fs = new MemoryFileSystem()
@@ -26,6 +27,7 @@ it('settles a deleted untracked path whose bytes are already an owned conflict c
     size: bytes.length,
     mtime: 2,
   })
+  await markConflictResidue(fs, state, 'f7.md', copy, 'copy', sha, bytes.length, sha256)
   await state.setCursor(1)
   const change: ChangeItem = {
     seq: 2,
@@ -74,6 +76,7 @@ it('settles a moved untracked path whose bytes are already an owned conflict cop
     size: bytes.length,
     mtime: 2,
   })
+  await markConflictResidue(fs, state, 'f7.md', copy, 'copy', sha, bytes.length, sha256)
   await state.setCursor(1)
   const change: ChangeItem = {
     seq: 2,
@@ -104,4 +107,49 @@ it('settles a moved untracked path whose bytes are already an owned conflict cop
   expect(await fs.stat('f7.md')).toBeNull()
   expect(await fs.read(copy)).toEqual(bytes)
   expect(await fs.read('m19.md')).toEqual(remote)
+})
+
+it('keeps an unrelated untracked draft even when tracked template bytes match', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new TextEncoder().encode('shared template')
+  const sha = await sha256(bytes)
+  await fs.writeAtomic('template.md', bytes, 2)
+  await fs.writeAtomic('draft.md', bytes, 2)
+  await state.put({
+    path: 'template.md',
+    wirePath: 'template.md',
+    fileId: 'template',
+    versionId: 'v1',
+    sha,
+    size: bytes.length,
+    mtime: 2,
+  })
+  await state.setCursor(1)
+  const change: ChangeItem = {
+    seq: 2,
+    file_id: 'old-draft',
+    version_id: 'deleted',
+    path: 'draft.md',
+    prev_path: null,
+    op: 'delete',
+    sha: null,
+    size: null,
+    mtime: null,
+    kind: 'note',
+    actor: { kind: 'key', id: 'other', name: 'other' },
+    at: '',
+  }
+  const client = {
+    changes: async () => ({ items: [change], head_seq: 2, next_since: 2 }),
+    manifest: async () => ({ items: [], head_seq: 2, next: null, generation: 'g' }),
+  } as unknown as EngineClient
+  await pull(client, fs, state, {
+    dirty: new Set(['draft.md']),
+    noted: new Set(),
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+  })
+  expect(await fs.read('draft.md')).toEqual(bytes)
+  expect(await state.getCursor()).toBe(1)
 })
