@@ -1119,7 +1119,13 @@ export class Puller {
       attempt.report.applied++
       return
     }
-    if (this.isDirty(change, entry)) {
+    const coveredMove =
+      entry === null &&
+      change.op === 'move' &&
+      change.prev_path !== null &&
+      this.isDirty(change, entry) &&
+      (await attempt.placer.dropCoveredUntracked(change, change.prev_path))
+    if (this.isDirty(change, entry) && !coveredMove) {
       await attempt.settle()
       if (await this.goneBoth(change, entry)) return
       if (this.walking && !this.heldFiles.has(change.file_id) && this.isNoted(change, entry))

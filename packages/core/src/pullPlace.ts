@@ -384,9 +384,8 @@ export class PullPlacer {
   }
 
   /** Retire an untracked name only when another owned file already preserves its exact bytes. */
-  async dropCoveredUntracked(change: ChangeItem): Promise<boolean> {
+  async dropCoveredUntracked(change: ChangeItem, path = change.path): Promise<boolean> {
     if (!this.fs.conditionalFile) return false
-    const path = change.path
     if ((await pathOccupant(this.fs, this.state, path, change.file_id)) !== null) return false
     const info = await this.fs.stat(path)
     if (info === null) return false
