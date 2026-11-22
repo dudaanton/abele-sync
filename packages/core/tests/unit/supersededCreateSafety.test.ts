@@ -64,6 +64,55 @@ async function fixture(fs: FileSystem) {
 }
 const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
 
+it.each(['buffered', 'streaming'] as const)(
+  'rejects pruning when an indexed fingerprint hides a same-stat copy (%s)',
+  async (mode) => {
+    const fs: FileSystem = new MemoryFileSystem()
+    const { state, journal, bytes } = await fixture(fs)
+    await fs.writeAtomic('copy.bin', encodeText('other!'), 20)
+    const cached = {
+      sha: await sha256(encodeText('other!')),
+      size: bytes.length,
+      mtime: 20,
+      generation: 'indexed',
+    }
+    fs.fingerprint = async (path) => {
+      if (path === 'copy.bin') return cached
+      const info = await fs.stat(path)
+      if (!info) throw new Error('missing file')
+      return {
+        sha: await sha256(await fs.read(path)),
+        size: info.size,
+        mtime: info.mtime,
+        generation: 'read',
+      }
+    }
+    let closed = false
+    if (mode === 'streaming')
+      fs.openRead = async (path) => {
+        const current = await fs.read(path)
+        return {
+          size: current.length,
+          read: async (at, length) => current.slice(at, at + length),
+          assertUnchanged: async () => {},
+          close: async () => {
+            closed = true
+          },
+        }
+      }
+    const before = await fs.stat('copy.bin')
+    await fs.writeAtomic('copy.bin', bytes, 20)
+    expect(await fs.stat('copy.bin')).toEqual(before)
+    expect(await fs.fingerprint!('copy.bin')).toEqual(cached)
+    await expect(fenceRestoredJournal(state, 11, fs, undefined, client)).rejects.toThrow(
+      'unsent bytes'
+    )
+    expect(await state.getJournal()).toEqual(journal)
+    expect(await fs.read('copy.bin')).toEqual(bytes)
+    expect(closed).toBe(mode === 'streaming')
+  }
+)
+
 it('revalidates all missing creates after the last server probe, including same-stat rewrites', async () => {
   const fs = new MemoryFileSystem(),
     { state, journal, bytes } = await fixture(fs)

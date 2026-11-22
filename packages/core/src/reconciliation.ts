@@ -7,7 +7,7 @@ import type { Journal, StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
 import { fingerprintFile } from './fs.js'
 import { encodeText, sha256 } from './hash.js'
-import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
+import { downloadToStage, fingerprintSource, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 import { AbeleError, fitGeneratedName, type ChangeItem } from '@abele/sync-protocol'
 import { isEngineOwn } from './selective.js'
 import { StagedChanges } from './defer.js'
@@ -77,7 +77,17 @@ async function supersededCreates(
   const inventory = async (): Promise<string | null> => {
     const rows: string[] = []
     for await (const file of list()) {
-      const sha = sizes.has(file.size) ? (await fingerprintFile(fs, file.path, sha256)).sha : null
+      let sha: string | null = null
+      if (sizes.has(file.size)) {
+        // Absence proof must read content now. fingerprintFile may legally use
+        // a host's cached/indexed hash, which cannot detect same-stat rewrites.
+        if (fs.openRead) sha = (await fingerprintSource(await fs.openRead(file.path))).sha
+        else {
+          // Do not trade conservative recovery for an unbounded buffered read.
+          if (file.size > MAX_TEXT_BYTES) return null
+          sha = await sha256(await fs.read(file.path))
+        }
+      }
       if (sha !== null && shas.has(sha)) return null
       // Record candidate content as well as stat: same-stat rewrites are mutations.
       rows.push(JSON.stringify({ ...file, sha }))
