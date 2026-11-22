@@ -1,7 +1,7 @@
 import { chain, ScanWork, type ScanScheduling } from './scanWork.js'
 import { AbeleError, caseKey, splitPath, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
-import { fingerprintFile, freshFingerprintFile } from './fs.js'
+import { fingerprintFile, freshFingerprintFile, sweepFingerprintFile } from './fs.js'
 import { MAX_TEXT_BYTES } from './streaming.js'
 import { sha256 } from './hash.js'
 import { alike, comparable } from './likeness.js'
@@ -592,9 +592,12 @@ export async function scan(
         sha = hint
         contentVerified = true
       } else {
-        const fingerprint = await (
-          opts.revalidate === 'all' ? freshFingerprintFile : fingerprintFile
-        )(fs, info.path, hash, opts.signal)
+        const fingerprint =
+          opts.revalidate === 'all'
+            ? await freshFingerprintFile(fs, info.path, hash, opts.signal)
+            : typeof opts.revalidate === 'number' && revalidate.has(wirePath)
+              ? await sweepFingerprintFile(fs, info.path, info.size, hash, opts.signal)
+              : await fingerprintFile(fs, info.path, hash, opts.signal)
         if (fingerprint.size !== info.size) throw new Error('file changed during scan')
         sha = fingerprint.sha
         contentVerified = true

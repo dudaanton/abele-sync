@@ -1,5 +1,35 @@
 import { expect, it } from 'vitest'
 import { MemoryFileSystem, MemoryStateStore, encodeText, scan, sha256 } from '../../src/index.js'
+import type { FileSystem } from '../../src/fs.js'
+
+it('holds an oversized numeric sweep before eager open when bounded reads are unavailable', async () => {
+  const fs: FileSystem = new MemoryFileSystem(),
+    state = new MemoryStateStore()
+  const info = { path: 'large.bin', size: 32 * 1024 * 1024, mtime: 10 },
+    sha = 'a'.repeat(64)
+  fs.list = async function* () {
+    yield info
+  }
+  fs.stat = async () => info
+  let availability = 0,
+    opens = 0
+  fs.boundedReadAvailable = async () => {
+    availability++
+    return false
+  }
+  fs.openRead = async () => {
+    opens++
+    throw new Error('eager whole-file fallback forbidden')
+  }
+  await state.put({ ...info, wirePath: info.path, fileId: 'f', versionId: 'v', sha })
+  const found = await scan(fs, state, { excluded: () => false }, { revalidate: 16 })
+  expect(availability).toBe(1)
+  expect(opens).toBe(0)
+  expect(found.ops).toEqual([])
+  expect(found.skipped).toMatchObject([{ path: info.path }])
+  expect(await state.get(info.path)).toMatchObject({ sha })
+  expect(await state.getMeta('content-sweep-after')).toBe(info.path)
+})
 
 it('detects a same-stat rewrite within a bounded rolling sweep across restarts', async () => {
   const fs = new MemoryFileSystem()
