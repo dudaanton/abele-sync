@@ -72,8 +72,8 @@ it('reads selected bytes fresh on both ordinary passes despite an indexed hash a
 })
 
 it('rotates within the byte budget and finds every same-stat edit within three passes', async () => {
-  const fs = new MemoryFileSystem(),
-    state = new MemoryStateStore()
+  const fs: FileSystem = new MemoryFileSystem()
+  const state = new MemoryStateStore()
   const old = encodeText('old'),
     next = encodeText('new'),
     sha = await sha256(old)
@@ -85,7 +85,7 @@ it('rotates within the byte budget and finds every same-stat edit within three p
   await state.setCursor(1)
   // A host's indexed hash can remain stale for a same-stat edit; selected reads
   // must bypass it as well as persisted scan hints.
-  fs.fingerprint = async () => ({ sha, size: 3, mtime: 10 })
+  fs.fingerprint = async () => ({ sha, size: 3, mtime: 10, generation: 'cached' })
   let bytes = 0
   const read = fs.read.bind(fs)
   fs.read = async (path) => {
