@@ -12,7 +12,7 @@ import { bytesFor, ctimeOfVerifiedIdentity, localContentSource } from './apply.j
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
-import { freshFingerprintFile } from './fs.js'
+import { pullFingerprintFile } from './fs.js'
 import {
   chunks,
   MAX_CHUNK_BYTES,
@@ -128,7 +128,15 @@ export class PullPlacer {
     if (have.size !== entry.size || have.mtime !== entry.mtime) return true
     // Metadata can be preserved by an editor (or rounded by a filesystem).
     // Never overwrite a target on that evidence alone.
-    if ((await freshFingerprintFile(this.fs, path, this.hash)).sha !== entry.sha) return true
+    try {
+      if ((await pullFingerprintFile(this.fs, path, entry, this.hash)).sha !== entry.sha)
+        return true
+    } catch (error) {
+      // An unproven large file without a bounded reader is local work to hold,
+      // never permission to fall back to a whole-file read or overwrite it.
+      if (!(error instanceof EngineError && error.code === 'io')) throw error
+      return true
+    }
     if (path !== entry.path && (await this.fs.stat(entry.path)) !== null) {
       await this.state.setMeta?.(
         sourceRecreationKey(entry.fileId),
@@ -189,7 +197,15 @@ export class PullPlacer {
     }
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
-    const fingerprint = await freshFingerprintFile(this.fs, pending.target, this.hash)
+    const fingerprint =
+      installed && have.size === change.size
+        ? { sha: change.sha, size: change.size ?? -1 }
+        : await pullFingerprintFile(
+            this.fs,
+            pending.target,
+            { sha: change.sha, size: change.size ?? -1 },
+            this.hash
+          )
     const sha = fingerprint.sha
     // The rename landed, but the following write did not. Keep its exact intent so
     // recovery can replace only the proven old base at the new target.
@@ -254,7 +270,12 @@ export class PullPlacer {
       (await this.edited(occupant))
     )
       return false
-    const fingerprint = await freshFingerprintFile(this.fs, target, this.hash)
+    const fingerprint = await pullFingerprintFile(
+      this.fs,
+      target,
+      { sha: change.sha!, size: change.size ?? -1 },
+      this.hash
+    )
     const sha = fingerprint.sha
     if (
       sha !== change.sha ||
@@ -315,7 +336,14 @@ export class PullPlacer {
       const before = await this.fs.stat(target)
       return (
         before !== null &&
-        (await freshFingerprintFile(this.fs, target, this.hash)).sha === change.sha &&
+        (
+          await pullFingerprintFile(
+            this.fs,
+            target,
+            { sha: change.sha, size: change.size ?? -1 },
+            this.hash
+          )
+        ).sha === change.sha &&
         sameStat(before, await this.fs.stat(target))
       )
     } catch {
@@ -576,7 +604,7 @@ export class PullPlacer {
       beforeFrom === null &&
       firstTarget !== null
     const movedBaseFingerprint = movedBasePossible
-      ? await freshFingerprintFile(this.fs, target, this.hash)
+      ? await pullFingerprintFile(this.fs, target, entry!, this.hash)
       : null
     const movedBaseCandidate =
       movedBasePossible &&
@@ -1110,7 +1138,7 @@ export class PullPlacer {
     if (this.opts.filter.excluded(change.path, there.size)) return 'aside'
     try {
       if (await this.unclassified(target, sha)) return 'held'
-      const found = await freshFingerprintFile(this.fs, target, this.hash)
+      const found = await pullFingerprintFile(this.fs, target, { sha, size: there.size }, this.hash)
       if (found.sha !== sha || found.size !== there.size) return 'held'
       const after = await this.fs.stat(target)
       if (!sameStat(there, after)) return 'held'

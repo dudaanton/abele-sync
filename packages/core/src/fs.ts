@@ -81,6 +81,13 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
   /** Exclusive publication evidence, not equality: the named file is this installation's
    * object with proven content. Checked hosts always return false, conservatively. */
   installedFile?(receipt: string, path: string, sha: string): Promise<boolean>
+  /** Still-bound installation evidence for these exact bytes at this path.
+   * This is not an indexed hash or stat match. The host must bind a verified
+   * installation to a current object/content revision, and return false after
+   * any uncertain mutation, replacement, or loss of that binding. No fallback
+   * to scan hints is permitted. Used only for pull settlement, never recovery
+   * of arbitrary unsent user bytes. Omission means fresh physical proof. */
+  verifiedInstallation?(path: string, expected: { sha: string; size: number }): Promise<boolean>
   discardInstallation?(receipt: string): Promise<void>
   recoverConditionalFiles?(): Promise<void>
   /** Every regular file. Symlinks are skipped, directories are never yielded. */
@@ -187,6 +194,8 @@ export async function sweepFingerprintFile(
   }
   const info = await fs.stat(path)
   if (!info || info.size !== admittedSize) throw changed()
+  if (info.size > 16 * 1024 * 1024)
+    throw new EngineError('io', 'oversized content sweep requires streaming reads')
   // Non-streaming hosts already expose whole-file reads. Unlike a recovery
   // proof, this ordinary read is admitted by the bounded sweep selector.
   const bytes = await fs.read(path)
@@ -211,6 +220,17 @@ export async function freshFingerprintFile(
   const bytes = await fs.read(path)
   checkCancellation(signal)
   return { size: bytes.length, sha: await hash(bytes) }
+}
+
+/** Exact installed bytes can retain their proof through a pull without readback. */
+export async function pullFingerprintFile(
+  fs: FileSystem,
+  path: string,
+  expected: { sha: string; size: number },
+  hash: (bytes: Uint8Array) => Promise<string>
+): Promise<{ size: number; sha: string }> {
+  if (await fs.verifiedInstallation?.(path, expected)) return { ...expected }
+  return freshFingerprintFile(fs, path, hash)
 }
 
 interface Entry {

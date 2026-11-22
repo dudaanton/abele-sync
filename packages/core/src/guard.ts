@@ -111,6 +111,7 @@ export function stoppableFileEffects(
     pathKey: 'read',
     conditionalFile: 'effect',
     installedFile: 'read',
+    verifiedInstallation: 'read',
     discardInstallation: 'cleanup',
     recoverConditionalFiles: 'effect',
     list: 'read',

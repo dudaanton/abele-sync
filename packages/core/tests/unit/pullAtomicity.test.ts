@@ -109,11 +109,12 @@ it('does not adopt a pre-write intent when the user independently saved the plan
   expect(await f.fs.read('old.bin')).toEqual(f.b)
 })
 
-it('keeps a proven installation intent when recovery fingerprinting has a transient read failure', async () => {
+it('keeps installation intent when its receipt is unavailable and fresh verification fails transiently', async () => {
   const f = await fixture()
   await f.placer.pending.prepare(f.change, f.base, 'old.bin', null)
-  // Installation identity was proved by the port; the independent final fingerprint fails.
-  f.fs.installedFile = async () => true
+  // Without bound installation evidence, fresh verification is still mandatory.
+  // A read failure must preserve intent so the receipt can be retried later.
+  f.fs.installedFile = async () => false
   await f.fs.writeAtomic('old.bin', f.b, 1)
   const key = 'pull-write:file',
     intent = (await f.state.getMeta(key))!
@@ -132,6 +133,7 @@ it('keeps a proven installation intent when recovery fingerprinting has a transi
   }
   await expect(f.placer.adopt(f.change, f.base)).rejects.toBe(failure)
   expect(await f.state.getMeta(key)).toBe(JSON.stringify(parsed))
+  f.fs.installedFile = async () => true
   expect(await f.placer.adopt(f.change, f.base)).toBe(true)
   expect((await f.state.get('old.bin'))?.versionId).toBe('b')
 })

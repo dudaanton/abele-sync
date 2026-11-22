@@ -685,7 +685,9 @@ export async function reconciliationScan(
           sweepCandidates.set(path, info)
       }
     const selected = await revalidationPaths(sweepCandidates, state, {
-      revalidate: 16,
+      // Focused publication replay proves its journal paths separately. Do not
+      // turn that preflight into an unrelated ordinary content sweep.
+      revalidate: liveJournal && !active ? 0 : 16,
       ...scheduling,
     })
     const epoch = await scanHintEpoch(state)

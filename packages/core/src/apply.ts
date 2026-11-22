@@ -350,6 +350,11 @@ export async function settledStat(
   if (have === null) return { size: wrote.size, mtime: wrote.mtime }
   if (have.size === wrote.size && have.mtime === wrote.mtime) return have
   try {
+    if (
+      have.size === wrote.size &&
+      (await fs.verifiedInstallation?.(path, { sha, size: wrote.size }))
+    )
+      return have
     if ((await freshFingerprintFile(fs, path, hash)).sha === sha) return have
   } catch {
     // Gone or unreadable between the stat and the read: what was written is what is known.
