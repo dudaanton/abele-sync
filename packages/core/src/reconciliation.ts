@@ -3,7 +3,7 @@ import { transact } from './stateTransaction.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import type { FileInfo, FileSystem } from './fs.js'
 import { revalidationPaths, scan, type ScanFilter, type ScanResult } from './scanner.js'
-import type { StateEntry, StateStore } from './state.js'
+import type { Journal, StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
 import { fingerprintFile } from './fs.js'
 import { encodeText, sha256 } from './hash.js'
@@ -15,6 +15,80 @@ import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
 import { authoredJournal } from './journalOrigin.js'
 import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
+import { retentionSnapshot } from './removalRetention.js'
+
+/** A deleted, never-submitted create is superseded intent, not lost user content.
+ * Never infer this from missing bytes alone: old/uncertain journals remain fenced. */
+async function supersededCreates(
+  state: StateStore,
+  journal: Journal,
+  fs?: FileSystem,
+  client?: EngineClient
+): Promise<boolean> {
+  const age = Date.now() - Date.parse(journal.startedAt)
+  if (
+    !fs ||
+    !client ||
+    !state.setMeta ||
+    journal.commitAttempted !== false ||
+    !journal.origin ||
+    !Number.isFinite(age) ||
+    age < 0 ||
+    age >= 86400000 ||
+    journal.origin.cursor !== (await state.getCursor()) ||
+    journal.origin.generation !== ((await state.getMeta?.('server-restore-generation')) ?? null)
+  )
+    return false
+  const dropped = new Set<Journal['ops'][number]>()
+  for (const op of journal.ops) {
+    if (op.op !== 'create' && op.op !== 'modify') continue
+    const path = op.op === 'create' ? op.path : (await state.byFileId(op.file_id))?.path
+    if (!path) return false
+    if ((await fs.stat(path)) !== null) {
+      if ((await fingerprintFile(fs, path, sha256)).sha !== op.sha) return false
+      continue
+    }
+    if (
+      op.op !== 'create' ||
+      !journal.conflictSources?.some(
+        (row) =>
+          row.op === JSON.stringify(op) &&
+          row.source.path === path &&
+          row.source.sha === op.sha &&
+          row.source.size === op.size
+      )
+    )
+      return false
+    // This exceptional recovery may inventory the vault; ordinary pull reuse stays bounded.
+    for await (const file of fs.list()) {
+      if (file.size === op.size && (await fingerprintFile(fs, file.path, sha256)).sha === op.sha)
+        return false
+    }
+    if ((await retentionSnapshot(fs)).some((row) => row.expected.sha === op.sha)) return false
+    if (fs.listStages) for await (const _stage of fs.listStages()) return false
+    if (await client.hasBlob(op.sha)) return false
+    dropped.add(op)
+  }
+  if (!dropped.size)
+    return (await state.getMeta?.(`superseded-create-journal:${journal.idempotencyKey}`)) != null
+  // Recheck absence after the read-only search. No recovery filesystem mutation is allowed.
+  for (const op of dropped)
+    if (op.op !== 'create' || (await fs.stat(op.path)) !== null) return false
+  const key = crypto.randomUUID()
+  await transact(state, async (tx) => {
+    await tx.setMeta!(`superseded-create-journal:${key}`, JSON.stringify(journal))
+    await tx.setJournal({
+      ...journal,
+      idempotencyKey: key,
+      batchId: crypto.randomUUID(),
+      ops: journal.ops.filter((op) => !dropped.has(op)),
+      conflictSources: journal.conflictSources?.filter(
+        (row) => ![...dropped].some((op) => row.op === JSON.stringify(op))
+      ),
+    })
+  })
+  return true
+}
 
 async function stagedPaths(
   state: StateStore,
@@ -83,6 +157,7 @@ export async function fenceRestoredJournal(
 ): Promise<void> {
   const journal = await state.getJournal()
   if (!journal?.ops.some((op) => op.op === 'delete' || op.op === 'move')) return
+  if (await supersededCreates(state, journal, fs, client)) return
   let reconciliation = await readReconciliation(state)
   if (
     (journal.idempotencyKey === liveJournalKey ||

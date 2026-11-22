@@ -40,6 +40,83 @@ async function fixture() {
 }
 const all = { excluded: () => false }
 
+for (const scenario of [
+  'absent',
+  'changed',
+  'legacy',
+  'attempted',
+  'generation',
+  'copy',
+  'uploaded',
+  'uncaptured',
+  'old',
+  'stage',
+] as const) {
+  it(`recovers only proven unsubmitted deleted creates: ${scenario}`, async () => {
+    const { fs, state } = await fixture()
+    const create = {
+      op: 'create' as const,
+      path: 'unsent.bin',
+      sha: await sha256(encodeText('unsent')),
+      size: 6,
+      mtime: 1,
+    }
+    const journal = {
+      origin: { cursor: 10, generation: scenario === 'generation' ? 'other' : null },
+      batchId: 'batch',
+      idempotencyKey: 'mixed',
+      startedAt: new Date().toISOString(),
+      commitAttempted: scenario === 'attempted',
+      ops: [
+        {
+          op: 'move' as const,
+          file_id: 'file',
+          base_version_id: 'old-version',
+          to_path: 'moved.bin',
+        },
+        create,
+      ],
+      conflictSources: [
+        {
+          op: JSON.stringify(create),
+          source: { path: create.path, sha: create.sha, size: 6, mtime: 1, identity: 'captured' },
+        },
+      ],
+    }
+    if (scenario === 'legacy') delete (journal as { commitAttempted?: boolean }).commitAttempted
+    if (scenario === 'uncaptured') journal.conflictSources = []
+    if (scenario === 'old') journal.startedAt = new Date(Date.now() - 86400001).toISOString()
+    if (scenario === 'stage')
+      (fs as FileSystem).listStages = async function* () {
+        yield { id: 'unknown', purpose: 'unknown' as const }
+      }
+    // Recreated source prevents the ordinary authored-journal shortcut.
+    await fs.writeAtomic('moved.bin', encodeText('old'), 10)
+    if (scenario === 'changed') await fs.writeAtomic(create.path, encodeText('edited'), 20)
+    if (scenario === 'copy') await fs.writeAtomic('copy.bin', encodeText('unsent'), 20)
+    await state.setJournal(journal)
+    const client = { hasBlob: async () => scenario === 'uploaded' } as unknown as EngineClient
+    if (scenario === 'absent') {
+      await fenceRestoredJournal(state, 11, fs, undefined, client)
+      const recovered = await state.getJournal()
+      expect(recovered?.ops).toEqual([journal.ops[0]])
+      expect(recovered?.idempotencyKey).not.toBe(journal.idempotencyKey)
+      expect(await readReconciliation(state)).toBeNull()
+      // Restart between pruning and replay must keep the remaining move replayable.
+      await fenceRestoredJournal(state, 11, fs, undefined, client)
+      expect(await state.getJournal()).toEqual(recovered)
+    } else {
+      await expect(fenceRestoredJournal(state, 11, fs, undefined, client)).rejects.toThrow(
+        'unsent bytes'
+      )
+      expect(await state.getJournal()).toEqual(journal)
+    }
+    expect(await fs.read('N.bin')).toEqual(encodeText('old'))
+    expect(await fs.read('moved.bin')).toEqual(encodeText('old'))
+    if (scenario === 'changed') expect(await fs.read(create.path)).toEqual(encodeText('edited'))
+  })
+}
+
 it('does not overwrite a save at the restored conflict destination during download', async () => {
   const { fs, state, entry } = await fixture()
   const sha = await sha256(encodeText('remote'))

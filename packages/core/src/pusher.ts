@@ -302,7 +302,8 @@ export async function resumeJournal(
       journal.batchId,
       journal.startedAt,
       journal.origin,
-      journal.conflictSources
+      journal.conflictSources,
+      journal.commitAttempted
     )
   }
   return report
@@ -673,11 +674,21 @@ class Pusher {
     batchId?: string,
     startedAt?: string,
     origin?: Journal['origin'],
-    conflictSources?: Journal['conflictSources']
+    conflictSources?: Journal['conflictSources'],
+    commitAttempted?: boolean
   ): Promise<void> {
     // Refused or recorded, a batch's ops are through once it has returned.
     const after = this.left - ops.length
-    await this.sendBatch(ops, key, sources, batchId, startedAt, origin, conflictSources)
+    await this.sendBatch(
+      ops,
+      key,
+      sources,
+      batchId,
+      startedAt,
+      origin,
+      conflictSources,
+      commitAttempted
+    )
     this.fall(this.left - after)
   }
 
@@ -688,7 +699,8 @@ class Pusher {
     batchId?: string,
     startedAt?: string,
     origin?: Journal['origin'],
-    conflictSources?: Journal['conflictSources']
+    conflictSources?: Journal['conflictSources'],
+    commitAttempted?: boolean
   ): Promise<void> {
     checkCancellation(this.opts.signal)
     const sourcesBeforeCommit =
@@ -713,6 +725,7 @@ class Pusher {
           ).then((rows) => rows.filter((row) => row !== null))
         : conflictSources
     const journal: Journal = {
+      commitAttempted: startedAt === undefined ? false : (commitAttempted ?? true),
       ...(startedAt === undefined
         ? {
             origin: {
@@ -741,6 +754,9 @@ class Pusher {
     if (sending.length !== ops.length) await this.state.setJournal({ ...journal, ops: sending })
 
     let outcome: CommitOutcome
+    // Persist uncertainty BEFORE the request, including its cancellation/transport awaits.
+    // Replay can never change an operation under a key that might have reached the server.
+    await this.state.setJournal({ ...journal, ops: sending, commitAttempted: true })
     try {
       outcome = await this.client.commitRaw(sending, key)
     } catch (error) {

@@ -19,6 +19,9 @@ export interface StateEntry {
 
 /** A commit in flight. Written before the request, cleared once its results are recorded. */
 export interface Journal {
+  /** False is durable proof that commitRaw has never been invoked for this key.
+   * Missing on legacy journals means uncertain, never permission to change ops. */
+  commitAttempted?: boolean
   /** Namespace and feed position where this core instance authored the immutable request. */
   origin?: { generation: string | null; cursor: number }
   batchId: string
