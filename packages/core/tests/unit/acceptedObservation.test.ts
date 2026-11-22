@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { MemoryFileSystem, type FileSystem, type FileInfo } from '../../src/fs.js'
 import { MemoryStateStore } from '../../src/state.js'
-import { push } from '../../src/pusher.js'
+import { push, resumeJournal } from '../../src/pusher.js'
 import { scan } from '../../src/scanner.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { sha256, encodeText } from '../../src/hash.js'
@@ -147,4 +147,33 @@ it('accepts a still-bound installation proof after acceptance without content IO
   expect(attestations).toBe(1)
   expect(f.counts().physical).toBe(0)
   expect((await f.state.get('0.md'))?.ctime).toBe(10)
+})
+
+it('commits settled receipts when cancellation interrupts the next post-acceptance proof', async () => {
+  const f = await fixture(2),
+    controller = new AbortController()
+  f.fs.fingerprintAfterAcceptance = undefined
+  f.fs.read = async (path) => {
+    const bytes = await f.read(path)
+    if (path === '1.md') controller.abort()
+    return bytes
+  }
+  await expect(
+    push(f.client, f.fs, f.state, f.found, {
+      expected: new ExpectedWrites(),
+      signal: controller.signal,
+    })
+  ).rejects.toThrow('sync stopped')
+  const settled = await f.state.get('0.md')
+  expect(settled).toMatchObject({ fileId: 'f0', versionId: 'v1', ctime: 10 })
+  expect(await f.state.get('1.md')).toBeNull()
+  expect(await f.state.getJournal()).not.toBeNull()
+  for (const path of ['0.md', '1.md']) expect(await f.read(path)).toEqual(encodeText('old'))
+
+  f.fs.read = f.read
+  f.client.versions = async () => []
+  await resumeJournal(f.client, f.fs, f.state, { expected: new ExpectedWrites() })
+  expect(await f.state.get('0.md')).toEqual(settled)
+  expect(await f.state.get('1.md')).toMatchObject({ fileId: 'f1', versionId: 'v1' })
+  expect(await f.state.getJournal()).toBeNull()
 })

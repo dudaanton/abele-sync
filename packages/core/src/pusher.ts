@@ -904,7 +904,12 @@ class Pusher {
                   recorder.withState(sub).take(op, results[at], at, verdicts)
                 )
               } catch (error) {
-                checkCancellation(this.opts.signal)
+                // The savepoint undid only this receipt. Commit earlier receipts,
+                // preserving the journal so this interrupted proof is retried.
+                if (this.opts.signal?.aborted) {
+                  interrupted = true
+                  return
+                }
                 await this.retainReceipt(op, results[at]!, error, tx)
                 recorded++
                 continue
