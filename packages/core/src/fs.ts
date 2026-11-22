@@ -154,6 +154,47 @@ export async function fingerprintFile(
   return { size: bytes.length, sha: await hash(bytes) }
 }
 
+/** Ordinary sweep only. The selector has admitted this exact size to its budget. */
+export async function sweepFingerprintFile(
+  fs: FileSystem,
+  path: string,
+  admittedSize: number,
+  hash: (bytes: Uint8Array) => Promise<string>,
+  signal?: AbortSignal
+): Promise<{ size: number; sha: string }> {
+  checkCancellation(signal)
+  const changed = () => new EngineError('io', 'file changed during content revalidation')
+  if (fs.openRead) {
+    const source = await fs.openRead(path)
+    if (source.size !== admittedSize) {
+      await source.close()
+      throw changed()
+    }
+    // Snapshot the admitted bound even if the host's source size later changes.
+    return fingerprintSource(
+      {
+        size: admittedSize,
+        read: (at, length, cancellation) => source.read(at, length, cancellation),
+        assertUnchanged: async () => {
+          if (source.size !== admittedSize) throw changed()
+          await source.assertUnchanged()
+        },
+        close: () => source.close(),
+      },
+      undefined,
+      signal
+    )
+  }
+  const info = await fs.stat(path)
+  if (!info || info.size !== admittedSize) throw changed()
+  // Non-streaming hosts already expose whole-file reads. Unlike a recovery
+  // proof, this ordinary read is admitted by the bounded sweep selector.
+  const bytes = await fs.read(path)
+  checkCancellation(signal)
+  if (bytes.length !== admittedSize) throw changed()
+  return { size: bytes.length, sha: await hash(bytes) }
+}
+
 /** Content proof for recovery/settlement. Never consult indexed fingerprints. */
 export async function freshFingerprintFile(
   fs: FileSystem,

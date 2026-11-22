@@ -123,3 +123,61 @@ it('skips an oversized first file without starving eligible files or bypassing t
     'b.bin',
   ])
 })
+
+it('finds a same-stat 2 MiB edit without streaming or a fresh host fingerprint', async () => {
+  const fs: FileSystem = new MemoryFileSystem(),
+    state = new MemoryStateStore()
+  const old = new Uint8Array(2 * 1024 * 1024),
+    next = old.slice()
+  next[0] = 1
+  const sha = await sha256(old)
+  await fs.writeAtomic('large.bin', old, 10)
+  await state.put({
+    path: 'large.bin',
+    wirePath: 'large.bin',
+    fileId: 'f',
+    versionId: 'v',
+    sha,
+    size: old.length,
+    mtime: 10,
+  })
+  await state.setCursor(1)
+  fs.fingerprint = async () => ({ sha, size: old.length, mtime: 10, generation: 'cached' })
+  const scan = () =>
+    reconciliationScan(fs, state, { excluded: () => false }, 1, undefined, undefined, false)
+  await scan()
+  await fs.writeAtomic('large.bin', next, 10)
+  const result = await scan()
+  expect(result.found.skipped).toEqual([])
+  expect(result.found.ops).toMatchObject([{ op: 'modify', sha: await sha256(next) }])
+})
+
+it('closes a grown stream before reading bytes beyond its admitted size', async () => {
+  const f = await fixture(1024)
+  let bytes = 0,
+    closed = 0
+  f.fs.openRead = async () => ({
+    size: 64 * 1024 * 1024,
+    read: async (_at, length) => {
+      bytes += length
+      return new Uint8Array(length)
+    },
+    assertUnchanged: async () => {},
+    close: async () => {
+      closed++
+    },
+  })
+  const result = await reconciliationScan(
+    f.fs,
+    f.state,
+    { excluded: () => false },
+    1,
+    undefined,
+    undefined,
+    false
+  )
+  expect(bytes).toBe(0)
+  expect(closed).toBe(1)
+  expect(result.found.ops).toEqual([])
+  expect(result.found.skipped).toMatchObject([{ path: 'unchanged.bin' }])
+})

@@ -5,7 +5,7 @@ import type { FileInfo, FileSystem } from './fs.js'
 import { revalidationPaths, scan, type ScanFilter, type ScanResult } from './scanner.js'
 import type { Journal, StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
-import { fingerprintFile, freshFingerprintFile } from './fs.js'
+import { fingerprintFile, freshFingerprintFile, sweepFingerprintFile } from './fs.js'
 import { encodeText, sha256 } from './hash.js'
 import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 import { AbeleError, fitGeneratedName, type ChangeItem } from '@abele/sync-protocol'
@@ -708,9 +708,13 @@ export async function reconciliationScan(
         const fresh = proofRequired || selected.has(path)
         const cached = fresh ? null : await readScanHint(state, info, epoch)
         const fingerprint =
-          cached === null
-            ? await (fresh ? freshFingerprintFile : fingerprintFile)(fs, info.path, sha256, signal)
-            : { sha: cached, size: info.size }
+          cached !== null
+            ? { sha: cached, size: info.size }
+            : proofRequired
+              ? await freshFingerprintFile(fs, info.path, sha256, signal)
+              : selected.has(path)
+                ? await sweepFingerprintFile(fs, info.path, info.size, sha256, signal)
+                : await fingerprintFile(fs, info.path, sha256, signal)
         if (fingerprint.size !== info.size)
           throw new Error('file changed during content revalidation')
         if (cached === null) {
