@@ -1,5 +1,5 @@
 import type { ConditionalFileOperation, FileSystem, FileVersion } from './fs.js'
-import { fingerprintFile } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { sha256 } from './hash.js'
 import { EngineError } from './errors.js'
@@ -407,7 +407,7 @@ async function version(fs: FileSystem, path: string): Promise<FileVersion | null
   const info = await fs.stat(path)
   if (!info) return null
   const identity = await fs.fileIdentity?.(path)
-  const content = await fingerprintFile(fs, path, sha256)
+  const content = await freshFingerprintFile(fs, path, sha256)
   const after = await fs.stat(path)
   if (!after) return null
   if (

@@ -7,7 +7,7 @@ import {
 } from '@abele/sync-protocol'
 import type { EngineClient } from './engineClient.js'
 import type { ExpectedWrites } from './echo.js'
-import { fingerprintFile, type FileInfo, type FileSystem, type FileVersion } from './fs.js'
+import { freshFingerprintFile, type FileInfo, type FileSystem, type FileVersion } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { chunks, MAX_CHUNK_BYTES, type ChunkSource } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
@@ -104,7 +104,7 @@ export async function localContentSource(
     let source: ChunkSource
     try {
       if (fs.openRead) {
-        if (verify && (await fingerprintFile(fs, path, hash, signal)).sha !== sha) return null
+        if (verify && (await freshFingerprintFile(fs, path, hash, signal)).sha !== sha) return null
         source = await fs.openRead(path)
       } else {
         const bytes = await fs.read(path)
@@ -350,7 +350,7 @@ export async function settledStat(
   if (have === null) return { size: wrote.size, mtime: wrote.mtime }
   if (have.size === wrote.size && have.mtime === wrote.mtime) return have
   try {
-    if ((await fingerprintFile(fs, path, hash)).sha === sha) return have
+    if ((await freshFingerprintFile(fs, path, hash)).sha === sha) return have
   } catch {
     // Gone or unreadable between the stat and the read: what was written is what is known.
   }
@@ -374,7 +374,7 @@ export async function verifiedCtime(
       before.mtime !== recorded.mtime
     )
       return undefined
-    const content = await fingerprintFile(fs, path, hash)
+    const content = await freshFingerprintFile(fs, path, hash)
     if (content.sha !== sha || content.size !== before.size) return undefined
     const after = await fs.stat(path)
     return after?.size === before.size &&

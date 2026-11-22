@@ -64,6 +64,37 @@ async function fixture(fs: FileSystem) {
 }
 const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
 
+it.each(['single', 'with-missing-create'] as const)(
+  'preserves a journal whose present payload only matches a cached hash (%s)',
+  async (mode) => {
+    const fs: FileSystem = new MemoryFileSystem()
+    const { state, journal, bytes } = await fixture(fs)
+    const sha = await sha256(bytes)
+    await fs.writeAtomic('unsent.bin', encodeText('other!'), 1)
+    fs.fingerprint = async () => ({ sha, size: bytes.length, mtime: 1, generation: 'stale-index' })
+    if (mode === 'with-missing-create') {
+      const create = {
+        op: 'create' as const,
+        path: 'missing.bin',
+        sha: await sha256(encodeText('missing')),
+        size: 7,
+        mtime: 1,
+      }
+      journal.ops.push(create)
+      journal.conflictSources!.push({
+        op: JSON.stringify(create),
+        source: { path: create.path, sha: create.sha, size: 7, mtime: 1, identity: 'missing' },
+      })
+      await state.setJournal(journal)
+    }
+    await expect(fenceRestoredJournal(state, 11, fs, undefined, client)).rejects.toThrow(
+      'unsent bytes'
+    )
+    expect(await state.getJournal()).toEqual(journal)
+    expect(await fs.read('unsent.bin')).toEqual(encodeText('other!'))
+  }
+)
+
 it.each(['buffered', 'streaming'] as const)(
   'rejects pruning when an indexed fingerprint hides a same-stat copy (%s)',
   async (mode) => {

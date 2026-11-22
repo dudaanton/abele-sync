@@ -2,7 +2,7 @@ import { caseKey } from '@abele/sync-protocol'
 import { pathAdmission, type PathAdmission } from './pathAdmission.js'
 import { EngineError } from './errors.js'
 import type { StreamingFileSystem } from './streaming.js'
-import { fingerprintSource } from './streaming.js'
+import { fingerprintSource, MAX_CHUNK_BYTES } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
 import { sha256 as digest } from '@noble/hashes/sha256'
 
@@ -140,7 +140,7 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
   watch?(cb: (paths: string[]) => void): () => void
 }
 
-/** Binary identity checks prefer bounded host I/O, including recovery checks. */
+/** Ordinary scan hint; a host may answer from its index. Not recovery authority. */
 export async function fingerprintFile(
   fs: FileSystem,
   path: string,
@@ -151,6 +151,24 @@ export async function fingerprintFile(
   if (fs.fingerprint) return fs.fingerprint(path, signal)
   if (fs.openRead) return fingerprintSource(await fs.openRead(path), undefined, signal)
   const bytes = await fs.read(path)
+  return { size: bytes.length, sha: await hash(bytes) }
+}
+
+/** Content proof for recovery/settlement. Never consult indexed fingerprints. */
+export async function freshFingerprintFile(
+  fs: FileSystem,
+  path: string,
+  hash: (bytes: Uint8Array) => Promise<string>,
+  signal?: AbortSignal
+): Promise<{ size: number; sha: string }> {
+  checkCancellation(signal)
+  if (fs.openRead) return fingerprintSource(await fs.openRead(path), undefined, signal)
+  const info = await fs.stat(path)
+  if (!info) throw new EngineError('io', `no such file: ${path}`)
+  if (info.size > MAX_CHUNK_BYTES)
+    throw new EngineError('io', 'fresh content verification requires streaming reads')
+  const bytes = await fs.read(path)
+  checkCancellation(signal)
   return { size: bytes.length, sha: await hash(bytes) }
 }
 

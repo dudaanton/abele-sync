@@ -5,7 +5,7 @@ import { pathOccupant } from './pathOccupant.js'
 import { EngineError } from './errors.js'
 import { assertHostPath } from './pathAdmission.js'
 import { touchesDeferred } from './defer.js'
-import { fingerprintFile, type FileSystem, type ConditionalFileOperation } from './fs.js'
+import { freshFingerprintFile, type FileSystem, type ConditionalFileOperation } from './fs.js'
 import type { ResumeOptions } from './pusher.js'
 import type { StateEntry, StateStore } from './state.js'
 import { resolveLocalFile } from './localPaths.js'
@@ -87,7 +87,7 @@ export class PushDisk {
     if (sent === null || have.size !== sent.size || have.mtime !== sent.mtime) return false
     // A negative holds() read is not replacement authority. Preserved/rounded
     // metadata cannot prove that the bytes still match the submitted operation.
-    const fingerprint = await fingerprintFile(this.fs, file, this.hash)
+    const fingerprint = await freshFingerprintFile(this.fs, file, this.hash)
     if (fingerprint.size !== sent.size || fingerprint.sha !== sent.sha) return false
     const after = await this.fs.stat(file)
     return after !== null && after.size === have.size && after.mtime === have.mtime
@@ -192,8 +192,8 @@ export class PushDisk {
     expected: Content
   ): Promise<boolean> {
     if (old.size !== there.size || old.mtime !== there.mtime) return false
-    const a = await fingerprintFile(this.fs, from, this.hash)
-    const b = await fingerprintFile(this.fs, to, this.hash)
+    const a = await freshFingerprintFile(this.fs, from, this.hash)
+    const b = await freshFingerprintFile(this.fs, to, this.hash)
     if (a.size !== b.size || a.sha !== b.sha) return false
     try {
       return await this.effect({ path: from, expected, effect: { kind: 'move', to } })
@@ -269,6 +269,6 @@ export class PushDisk {
   /** Whether the file at `path` is already the bytes named. */
   async holds(path: string, sha: string): Promise<boolean> {
     if ((await this.fs.stat(path)) === null) return false
-    return (await fingerprintFile(this.fs, path, this.hash)).sha === sha
+    return (await freshFingerprintFile(this.fs, path, this.hash)).sha === sha
   }
 }

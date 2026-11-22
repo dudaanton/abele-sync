@@ -15,7 +15,7 @@ import { isFileFailure } from './fileRetry.js'
 import { touchesDeferred, type Staged } from './defer.js'
 import { EngineError } from './errors.js'
 import type { FileSystem } from './fs.js'
-import { fingerprintFile } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import { receiveToStage, TransferBudget, type AtomicStage } from './streaming.js'
 import { sentBy, type Content, type PushDisk } from './pushDisk.js'
 import type { ResumeOptions } from './pusher.js'
@@ -309,7 +309,7 @@ export class VerdictPlanner {
           const base =
             (await this.fs.stat(sourcePath)) === null
               ? null
-              : await fingerprintFile(this.fs, sourcePath, this.hash)
+              : await freshFingerprintFile(this.fs, sourcePath, this.hash)
           // The result's content is already on the server (or still at a verified
           // local source). This prefetch is disposable after a process crash.
           const stage = await this.fs.beginAtomicWrite(

@@ -19,7 +19,7 @@ import { z } from 'zod'
 import type { FileSystem } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, wirePath } from './localPaths.js'
-import { fingerprintFile } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
 
 const KEY = 'v2-directories'
@@ -884,7 +884,7 @@ export class V2Directories {
           const path = inventory.resolve(target, 'file')
           const here = await this.fs.stat(path)
           if (!here || here.size !== child.size) continue
-          const found = await fingerprintFile(this.fs, path, sha256)
+          const found = await freshFingerprintFile(this.fs, path, sha256)
           const after = await this.fs.stat(path)
           if (found.sha === child.sha && after?.size === here.size && after.mtime === here.mtime) {
             corroborated.push(candidate)

@@ -5,9 +5,9 @@ import type { FileInfo, FileSystem } from './fs.js'
 import { revalidationPaths, scan, type ScanFilter, type ScanResult } from './scanner.js'
 import type { Journal, StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
-import { fingerprintFile } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import { encodeText, sha256 } from './hash.js'
-import { downloadToStage, fingerprintSource, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
+import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 import { AbeleError, fitGeneratedName, type ChangeItem } from '@abele/sync-protocol'
 import { isEngineOwn } from './selective.js'
 import { StagedChanges } from './defer.js'
@@ -45,7 +45,7 @@ async function supersededCreates(
     const path = op.op === 'create' ? op.path : (await state.byFileId(op.file_id))?.path
     if (!path) return false
     if ((await fs.stat(path)) !== null) {
-      if ((await fingerprintFile(fs, path, sha256)).sha !== op.sha) return false
+      if ((await freshFingerprintFile(fs, path, sha256)).sha !== op.sha) return false
       continue
     }
     if (
@@ -79,14 +79,7 @@ async function supersededCreates(
     for await (const file of list()) {
       let sha: string | null = null
       if (sizes.has(file.size)) {
-        // Absence proof must read content now. fingerprintFile may legally use
-        // a host's cached/indexed hash, which cannot detect same-stat rewrites.
-        if (fs.openRead) sha = (await fingerprintSource(await fs.openRead(file.path))).sha
-        else {
-          // Do not trade conservative recovery for an unbounded buffered read.
-          if (file.size > MAX_TEXT_BYTES) return null
-          sha = await sha256(await fs.read(file.path))
-        }
+        sha = (await freshFingerprintFile(fs, file.path, sha256)).sha
       }
       if (sha !== null && shas.has(sha)) return null
       // Record candidate content as well as stat: same-stat rewrites are mutations.
@@ -223,7 +216,7 @@ export async function fenceRestoredJournal(
     let recoverable = false
     if (fs && path) {
       try {
-        recoverable = (await fingerprintFile(fs, path, sha256)).sha === op.sha
+        recoverable = (await freshFingerprintFile(fs, path, sha256)).sha === op.sha
       } catch {
         // The ledger and exact journal stay intact for operator recovery.
       }
@@ -315,7 +308,7 @@ export async function preserveRestoredEdits(
           'restored conflict copy falls outside the sync selection; original bytes preserved'
         )
       if (await fs.stat(path)) {
-        if ((await fingerprintFile(fs, path, sha256)).sha === copy.sha) break
+        if ((await freshFingerprintFile(fs, path, sha256)).sha === copy.sha) break
         continue
       }
       if (fs.beginAtomicWrite && (copyRemote ? client.openVersion : fs.openRead)) {
@@ -524,7 +517,7 @@ export async function reconciliationScan(
       checkCancellation(signal)
       if (retries && !retries.ready(entry.wirePath, 'scan')) continue
       try {
-        if ((await fingerprintFile(fs, info.path, sha256, signal)).sha !== entry.sha)
+        if ((await freshFingerprintFile(fs, info.path, sha256, signal)).sha !== entry.sha)
           changedOlder.push({ entry, info })
       } catch (error) {
         checkCancellation(signal)
@@ -567,7 +560,7 @@ export async function reconciliationScan(
         info.mtime > latest.mtime
       ) {
         try {
-          const { sha } = await fingerprintFile(fs, info.path, sha256, signal)
+          const { sha } = await freshFingerprintFile(fs, info.path, sha256, signal)
           if (sha !== entry.sha && sha !== latest.sha)
             reason =
               'backdated local binary diverges from a newer remote version with an older clock'
@@ -633,7 +626,7 @@ export async function reconciliationScan(
   }
   if (retiredEntries && reason && reconciliation?.phase === 'requested')
     reconciliation.reason += `; local restore evidence: ${reason}`
-  const active = reconciliation !== null && reconciliation.phase !== 'complete'
+  let active = reconciliation !== null && reconciliation.phase !== 'complete'
   const directoryDocument = await state.getMeta?.('v2-directories')
   const pendingDirectory = directoryDocument
     ? (JSON.parse(directoryDocument) as { pending?: { op?: { op?: string } } }).pending
@@ -650,6 +643,8 @@ export async function reconciliationScan(
     )
   }
   await fenceRestoredJournal(state, head, fs, liveJournalKey, client)
+  reconciliation = await readReconciliation(state)
+  active = reconciliation !== null && reconciliation.phase !== 'complete'
   let found: ScanResult
   if (reconciliation?.phase === 'requested') {
     found = await scan(fs, basis, filter, {
@@ -710,7 +705,7 @@ export async function reconciliationScan(
         const cached = !selected.has(path) ? await readScanHint(state, info, epoch) : null
         const fingerprint =
           cached === null
-            ? await fingerprintFile(fs, info.path, sha256, signal)
+            ? await freshFingerprintFile(fs, info.path, sha256, signal)
             : { sha: cached, size: info.size }
         if (fingerprint.size !== info.size)
           throw new Error('file changed during content revalidation')

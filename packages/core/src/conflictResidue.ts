@@ -1,5 +1,5 @@
 import type { FileSystem } from './fs.js'
-import { fingerprintFile } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import type { StateStore } from './state.js'
 import { pathOccupant } from './pathOccupant.js'
 import { checkCancellation } from './cancellation.js'
@@ -37,7 +37,7 @@ export async function captureConflictSource(
   // Fresh push ops already carry a verified scan SHA. Avoid reading every outgoing
   // file twice; the conflict receipt verifies bytes again before recording proof.
   if (!verifiedByScan) {
-    const found = await fingerprintFile(fs, path, hash, signal)
+    const found = await freshFingerprintFile(fs, path, hash, signal)
     if (found.sha !== sha || found.size !== size) return null
   }
   if ((await fs.stat(path))?.mtime !== info.mtime || (await fs.fileIdentity(path)) !== identity)
@@ -104,7 +104,7 @@ export async function retireConflictResidue(
       return false
     const copyInfo = await fs.stat(copy.path)
     if (copyInfo === null || copyInfo.size !== copy.size) return false
-    const fingerprint = await fingerprintFile(fs, copy.path, hash)
+    const fingerprint = await freshFingerprintFile(fs, copy.path, hash)
     return (
       fingerprint.sha === saved.sha &&
       fingerprint.size === saved.size &&
@@ -120,7 +120,7 @@ export async function retireConflictResidue(
     (await fs.fileIdentity!(path)) !== saved.identity
   )
     return false
-  const source = await fingerprintFile(fs, path, hash)
+  const source = await freshFingerprintFile(fs, path, hash)
   if (source.sha !== saved.sha || source.size !== saved.size) return false
   const removed = await fs.conditionalFile({
     path,

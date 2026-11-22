@@ -8,7 +8,7 @@ import { deferredSource, StagedChanges, touchesDeferred, type Staged } from './d
 import { sha256 } from './hash.js'
 import type { ExpectedWrites } from './echo.js'
 import type { FileSystem } from './fs.js'
-import { fingerprintFile } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import { applyStaged } from './puller.js'
 import type { ScanFilter } from './scanner.js'
 import { isEngineOwn } from './selective.js'
@@ -295,7 +295,7 @@ export class Staging {
         settled.sha === null
           ? here === null
           : here !== null &&
-            (await fingerprintFile(this.ctx.fs, settled.path, sha256)).sha === settled.sha
+            (await freshFingerprintFile(this.ctx.fs, settled.path, sha256)).sha === settled.sha
       if (same) {
         waiting.add(one.change.file_id)
         paths.add(normalisePath(settled.path))
