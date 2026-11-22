@@ -1,20 +1,25 @@
 import { expect, it } from 'vitest'
-import { freshFingerprintFile, MemoryFileSystem, type FileSystem } from '../../src/fs.js'
+import {
+  EAGER_READ_CAP,
+  freshFingerprintFile,
+  MemoryFileSystem,
+  type FileSystem,
+} from '../../src/fs.js'
 import { MAX_CHUNK_BYTES } from '../../src/streaming.js'
 import { sha256, encodeText } from '../../src/hash.js'
 import { MemoryStateStore } from '../../src/state.js'
 import { scan } from '../../src/scanner.js'
 
-it('refuses a large buffered proof before reading or consulting a cached fingerprint', async () => {
+it('refuses an above-cap buffered proof before reading or consulting a cached fingerprint', async () => {
   const fs: FileSystem = new MemoryFileSystem()
-  await fs.writeAtomic('large.bin', new Uint8Array(MAX_CHUNK_BYTES + 1), 1)
+  fs.stat = async () => ({ path: 'large.bin', size: EAGER_READ_CAP + 1, mtime: 1 })
   fs.read = async () => {
     throw new Error('unbounded read')
   }
   fs.fingerprint = async () => {
     throw new Error('cached fingerprint')
   }
-  await expect(freshFingerprintFile(fs, 'large.bin', sha256)).rejects.toThrow('requires streaming')
+  await expect(freshFingerprintFile(fs, 'large.bin', sha256)).rejects.toThrow('eager read cap')
 })
 
 it('streams and closes a large physical proof without a cached fingerprint', async () => {

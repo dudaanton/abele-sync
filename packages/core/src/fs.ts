@@ -2,9 +2,12 @@ import { caseKey } from '@abele/sync-protocol'
 import { pathAdmission, type PathAdmission } from './pathAdmission.js'
 import { EngineError } from './errors.js'
 import type { StreamingFileSystem } from './streaming.js'
-import { fingerprintSource, MAX_CHUNK_BYTES } from './streaming.js'
+import { fingerprintSource } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
 import { sha256 as digest } from '@noble/hashes/sha256'
+
+/** Hard maximum for physical whole-file reads on eager-only hosts. */
+export const EAGER_READ_CAP = 64 * 1024 * 1024
 
 export interface FileVersion {
   identity?: string
@@ -82,15 +85,18 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
    * object with proven content. Checked hosts always return false, conservatively. */
   installedFile?(receipt: string, path: string, sha: string): Promise<boolean>
   /** Still-bound installation evidence for these exact bytes at this path.
-   * This is not an indexed hash or stat match. The host must bind a verified
-   * installation to a current object/content revision, and return false after
-   * any uncertain mutation, replacement, or loss of that binding. No fallback
+   * This is not an indexed hash or stat-only match. Prefer a current native
+   * object/content revision. Without one, a live installation receipt must match
+   * exact SHA/size/mtime, with unchanged per-path host mutation epoch and no
+   * observed change event since installation. Return false after uncertainty,
+   * receipt withdrawal, mutation or loss of binding. Never read physical bytes
+   * inside this predicate. Same-stat external edits are caught by the sweep. No fallback
    * to scan hints is permitted. Used only for pull settlement, never recovery
    * of arbitrary unsent user bytes. Omission means fresh physical proof. */
   verifiedInstallation?(path: string, expected: { sha: string; size: number }): Promise<boolean>
   /** Hosts whose openRead can use an eager whole-file fallback must report whether
    * bounded physical reads are currently available. Omission asserts openRead is
-   * always bounded. False forbids large recovery/pull proofs and oversized sweeps. */
+   * always bounded. False allows eager proofs/sweeps up to EAGER_READ_CAP only. */
   boundedReadAvailable?(path: string): Promise<boolean>
   discardInstallation?(receipt: string): Promise<void>
   recoverConditionalFiles?(): Promise<void>
@@ -165,7 +171,7 @@ export async function fingerprintFile(
   return { size: bytes.length, sha: await hash(bytes) }
 }
 
-/** Ordinary sweep only. The selector has admitted this exact size to its budget. */
+/** Fresh content at an admitted size, for rolling sweeps and capped eager proofs. */
 export async function sweepFingerprintFile(
   fs: FileSystem,
   path: string,
@@ -176,8 +182,8 @@ export async function sweepFingerprintFile(
   checkCancellation(signal)
   const changed = () => new EngineError('io', 'file changed during content revalidation')
   if (fs.openRead) {
-    if (admittedSize > 16 * 1024 * 1024 && (await fs.boundedReadAvailable?.(path)) === false)
-      throw new EngineError('io', 'oversized content sweep requires streaming reads')
+    if (admittedSize > EAGER_READ_CAP && (await fs.boundedReadAvailable?.(path)) === false)
+      throw new EngineError('io', 'content exceeds eager read cap')
     const source = await fs.openRead(path, undefined, admittedSize)
     if (source.size !== admittedSize) {
       await source.close()
@@ -200,10 +206,8 @@ export async function sweepFingerprintFile(
   }
   const info = await fs.stat(path)
   if (!info || info.size !== admittedSize) throw changed()
-  if (info.size > 16 * 1024 * 1024)
-    throw new EngineError('io', 'oversized content sweep requires streaming reads')
-  // Non-streaming hosts already expose whole-file reads. Unlike a recovery
-  // proof, this ordinary read is admitted by the bounded sweep selector.
+  if (info.size > EAGER_READ_CAP) throw new EngineError('io', 'content exceeds eager read cap')
+  // Non-streaming hosts expose whole-file reads under the same eager cap.
   const bytes = await fs.read(path)
   checkCancellation(signal)
   if (bytes.length !== admittedSize) throw changed()
@@ -221,22 +225,19 @@ export async function freshFingerprintFile(
   if (fs.openRead) {
     if ((await fs.boundedReadAvailable?.(path)) === false) {
       const info = await fs.stat(path)
-      if (!info || info.size > MAX_CHUNK_BYTES)
-        throw new EngineError('io', 'fresh content verification requires bounded reads')
-      return fingerprintSource(
-        await fs.openRead(path, undefined, MAX_CHUNK_BYTES),
-        undefined,
-        signal
-      )
+      if (!info || info.size > EAGER_READ_CAP)
+        throw new EngineError('io', 'content exceeds eager read cap')
+      return sweepFingerprintFile(fs, path, info.size, hash, signal)
     }
     return fingerprintSource(await fs.openRead(path), undefined, signal)
   }
   const info = await fs.stat(path)
   if (!info) throw new EngineError('io', `no such file: ${path}`)
-  if (info.size > MAX_CHUNK_BYTES)
-    throw new EngineError('io', 'fresh content verification requires streaming reads')
+  if (info.size > EAGER_READ_CAP) throw new EngineError('io', 'content exceeds eager read cap')
   const bytes = await fs.read(path)
   checkCancellation(signal)
+  if (bytes.length !== info.size)
+    throw new EngineError('io', 'file changed during content verification')
   return { size: bytes.length, sha: await hash(bytes) }
 }
 

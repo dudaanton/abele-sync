@@ -12,7 +12,7 @@ import type { EngineClient } from '../../src/engineClient.js'
 import { settledStat } from '../../src/apply.js'
 import { pull } from '../../src/puller.js'
 
-async function fixture() {
+async function fixture(size = 20 * 1024 * 1024) {
   const fs: FileSystem & {
     verifiedInstallation?: (
       path: string,
@@ -20,8 +20,7 @@ async function fixture() {
     ) => Promise<boolean>
   } = new MemoryFileSystem()
   const state = new MemoryStateStore(),
-    sha = 'a'.repeat(64),
-    size = 20 * 1024 * 1024
+    sha = 'a'.repeat(64)
   const base = {
     path: 'large.bin',
     wirePath: 'large.bin',
@@ -113,14 +112,14 @@ it('adopts an exact published installation receipt without reading the large tar
 })
 
 it('holds an unproven large base without a bounded reader before whole-file fallback', async () => {
-  const f = await fixture()
+  const f = await fixture(64 * 1024 * 1024 + 1)
   f.fs.verifiedInstallation = async () => false
   expect(await f.placer.edited(f.base)).toBe(true)
   expect(f.reads()).toBe(0)
 })
 
 it('holds unproven large adoption and preserves its pending receipt without eager reads', async () => {
-  const f = await fixture()
+  const f = await fixture(64 * 1024 * 1024 + 1)
   f.fs.verifiedInstallation = async () => false
   f.fs.installedFile = async () => false
   expect(await f.placer.adoptExisting(f.change, f.base, true)).toBe(false)
@@ -139,7 +138,7 @@ it('holds unproven large adoption and preserves its pending receipt without eage
 })
 
 it('refuses an eager openRead fallback when bounded large reads are unavailable', async () => {
-  const f = await fixture()
+  const f = await fixture(64 * 1024 * 1024 + 1)
   f.fs.verifiedInstallation = async () => false
   f.fs.boundedReadAvailable = async () => false
   let opens = 0

@@ -2,10 +2,10 @@ import { expect, it } from 'vitest'
 import { MemoryFileSystem, MemoryStateStore, encodeText, scan, sha256 } from '../../src/index.js'
 import type { FileSystem } from '../../src/fs.js'
 
-it('holds an oversized numeric sweep before eager open when bounded reads are unavailable', async () => {
+it('holds an above-cap numeric sweep before eager open when bounded reads are unavailable', async () => {
   const fs: FileSystem = new MemoryFileSystem(),
     state = new MemoryStateStore()
-  const info = { path: 'large.bin', size: 32 * 1024 * 1024, mtime: 10 },
+  const info = { path: 'large.bin', size: 64 * 1024 * 1024 + 1, mtime: 10 },
     sha = 'a'.repeat(64)
   fs.list = async function* () {
     yield info
