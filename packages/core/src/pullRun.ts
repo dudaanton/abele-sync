@@ -304,7 +304,11 @@ export class Puller {
       await this.follow()
       if (await this.retryObligations()) await this.save()
     }
-    if (this.report.bootstrapped) await this.recheck()
+    if (this.report.bootstrapped) {
+      await this.recheck()
+      // Recheck can add obligations after follow() has saved the frontier.
+      await this.save()
+    }
     if (this.opts.protectMissing && (await this.state.getMeta?.('pull-rewind-frontier')) != null)
       await this.state.setMeta?.('pull-rewind-frontier', null)
     this.syncHeld()
@@ -369,6 +373,9 @@ export class Puller {
         continue
       }
       if (this.opts.dirty.has(entry.wirePath) || (await this.placer.edited(entry))) {
+        // Scope rechecks are one-shot. Keep the observed remote deletion as a
+        // durable obligation until local publication settles the dirty hint.
+        this.holds.put({ change: gone, base: entry.versionId, firstSeq: gone.seq })
         this.opts.log?.(
           `pull: ${entry.path} was deleted elsewhere while this device did not sync it; ` +
             'the edit made here goes back'
