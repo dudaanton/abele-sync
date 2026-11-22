@@ -91,9 +91,23 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
    * observed change event since installation. Return false after uncertainty,
    * receipt withdrawal, mutation or loss of binding. Never read physical bytes
    * inside this predicate. Same-stat external edits are caught by the sweep. No fallback
-   * to scan hints is permitted. Used only for pull settlement, never recovery
+   * to scan hints is permitted. Used for installed-content pull/publication checks, never recovery
    * of arbitrary unsent user bytes. Omission means fresh physical proof. */
   verifiedInstallation?(path: string, expected: { sha: string; size: number }): Promise<boolean>
+  /** Post-acceptance observation, never an ordinary index-cache lookup. May reuse
+   * a previously hashed source only while its native content revision (or an
+   * installation proof under verifiedInstallation's contract) is still bound.
+   * A fresh bounded physical proof is also valid; return null when unavailable
+   * for core's fresh/bounded fallback. The SHA
+   * and FileInfo must describe one current verified observation. A mismatch is
+   * evidence of local work, not permission to replace it. Recovery fencing and
+   * payload-retirement proofs never use this port. Wrappers must classify it
+   * read-only and preserve scope/claim checks. */
+  fingerprintAfterAcceptance?(
+    path: string,
+    expected: { sha: string; size: number },
+    signal?: AbortSignal
+  ): Promise<(FileInfo & { sha: string }) | null>
   /** Hosts whose openRead can use an eager whole-file fallback must report whether
    * bounded physical reads are currently available. Omission asserts openRead is
    * always bounded. False allows eager proofs/sweeps up to EAGER_READ_CAP only. */

@@ -9,6 +9,7 @@ import { EngineError } from './errors.js'
 import { scanHintKey } from './scanHints.js'
 import { touchesDeferred } from './defer.js'
 import type { FileInfo, FileSystem } from './fs.js'
+import { freshFingerprintFile } from './fs.js'
 import type { ScanResult } from './scanner.js'
 import { inTheWay, sentBy, type Content, type PushDisk } from './pushDisk.js'
 import type { PushReport, Refusal, ResumeOptions } from './pusher.js'
@@ -152,10 +153,13 @@ export class VerdictRecorder {
     }
     const incoming = verdicts.writes.get(at)
     const kept = verdicts.aside.get(at)
+    const unchangedAcceptance = incoming === undefined && staged === undefined && kept === undefined
     const checkingSha = incoming ?? (op.op === 'create' || recreated ? sent?.sha : undefined)
     // Planning precedes downloads (and later runs may wait much longer). Ask
     // again at the write boundary; a plan is not permission to overwrite typing.
+    // Unchanged acceptance does not write: its single proof is obtained below.
     const changed =
+      !unchangedAcceptance &&
       checkingSha !== undefined &&
       !(await this.disk.holds(target, checkingSha)) &&
       !(await this.disk.untouched(op, sent, target))
@@ -180,19 +184,23 @@ export class VerdictRecorder {
     } else if (kept !== undefined && sent !== null) {
       await this.setAside(result, target, sent, kept)
     } else if (incoming === undefined) {
-      // The server took the op as it was sent, so what is on disk is already the version it
-      // named. The size and mtime recorded are the disk's own — the ones the op read off it —
-      // and not the server's echo of them, so the next scan finds them and hashes nothing.
+      // The server acknowledged the submitted bytes, but the local file may have
+      // changed while publication awaited. Never certify its clocks from the scan.
       if (sent === null) {
         throw new EngineError('protocol', `nothing on this disk to record for ${result.path}`)
       }
-      const observed =
-        this.scan?.verified?.has(result.path) &&
-        this.scan.hashes.get(result.path) === sent.sha &&
-        this.scan.diskPaths.get(result.path) === target
-          ? this.scan.infos.get(result.path)
-          : undefined
-      await this.remember(target, result, sent.sha, sent.size, sent.mtime, false, observed)
+      const observed = await this.acceptedObservation(target, sent)
+      if (observed === null) await this.keepBase(op, result, previous, target)
+      else
+        await this.remember(
+          target,
+          result,
+          sent.sha,
+          observed.size,
+          observed.mtime,
+          false,
+          observed
+        )
     } else {
       const stage = verdicts.stages.get(at)
       let placed: FileInfo | undefined
@@ -246,6 +254,37 @@ export class VerdictRecorder {
     if (result.status === 'applied') this.report.applied++
     else if (result.status === 'merged') this.report.merged++
     else this.report.conflicts++
+  }
+
+  /** Acceptance is later than the scan/upload; only a proof obtained now can
+   * authorize recording its current metadata. Keep this observation through ctime
+   * certification instead of reading the file a second time. */
+  private async acceptedObservation(target: string, expected: Content): Promise<FileInfo | null> {
+    const before = await this.fs.stat(target)
+    if (before === null) return null
+    let proof = await this.fs.fingerprintAfterAcceptance?.(target, expected, this.opts.signal)
+    if (proof == null) {
+      const content = (await this.fs.verifiedInstallation?.(target, expected))
+        ? { sha: expected.sha, size: expected.size }
+        : await freshFingerprintFile(this.fs, target, this.hash, this.opts.signal)
+      proof = { ...before, ...content, path: target }
+    }
+    if (
+      proof.path !== target ||
+      proof.sha !== expected.sha ||
+      proof.size !== expected.size ||
+      proof.size !== before.size ||
+      proof.mtime !== before.mtime ||
+      (proof.ctime !== undefined && proof.ctime !== before.ctime)
+    )
+      return null
+    const after = await this.fs.stat(target)
+    return after !== null &&
+      after.size === before.size &&
+      after.mtime === before.mtime &&
+      after.ctime === before.ctime
+      ? after
+      : null
   }
 
   /**
