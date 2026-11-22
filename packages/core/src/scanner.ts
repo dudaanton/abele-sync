@@ -90,7 +90,7 @@ export interface ScanOptions extends ScanScheduling {
   readOnly?: boolean
   /** Extra tracked files to hash per scan; `all` forces content reconciliation. */
   revalidate?: number | 'all'
-  /** Strict rolling sweep byte budget, including the first file. Full scans bypass it. */
+  /** Rolling byte budget; one oversized candidate is admitted alone. Full scans bypass it. */
   revalidateBytes?: number
   /** Recheck paths discovered before a pull, even if their metadata still match. */
   verifyPaths?: ReadonlySet<string>
@@ -141,8 +141,10 @@ export async function revalidationPaths(
       if (selected.length >= (opts.revalidate ?? 0)) break
       const limit = opts.revalidateBytes ?? 16 * 1024 * 1024
       if (files.get(path)!.size > limit) {
+        if (selected.length > 0) break
         visited = path
-        continue // Oversized files must not block eligible files later in the sweep.
+        selected.push(path)
+        break // A single oversized file must make durable progress, never share a pass.
       }
       if (bytes + files.get(path)!.size > limit) break
     }

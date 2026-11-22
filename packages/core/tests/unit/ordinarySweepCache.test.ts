@@ -39,7 +39,7 @@ async function fixture(size: number) {
   return { fs, state, counts: () => ({ bytes, fingerprints }) }
 }
 
-it('keeps two ordinary passes over an unchanged 32 MiB file at zero physical bytes', async () => {
+it('admits an unchanged 32 MiB file alone per pass without exceeding its admitted size', async () => {
   const f = await fixture(32 * 1024 * 1024)
   for (let pass = 0; pass < 2; pass++) {
     const result = await reconciliationScan(
@@ -52,7 +52,7 @@ it('keeps two ordinary passes over an unchanged 32 MiB file at zero physical byt
       false
     )
     expect(result.found.ops).toEqual([])
-    expect(f.counts().bytes).toBe(0)
+    expect(f.counts().bytes).toBe((pass + 1) * 32 * 1024 * 1024)
   }
 })
 
@@ -108,7 +108,7 @@ it('rotates within the byte budget and finds every same-stat edit within three p
   expect(detected.size).toBe(33)
 })
 
-it('skips an oversized first file without starving eligible files or bypassing the budget', async () => {
+it('admits an oversized first file alone without starving the eligible next file', async () => {
   const state = new MemoryStateStore()
   const files = new Map([
     ['a.bin', { path: 'a.bin', size: 32 * 1024 * 1024, mtime: 1 }],
@@ -116,8 +116,11 @@ it('skips an oversized first file without starving eligible files or bypassing t
   ])
   expect([
     ...(await revalidationPaths(files, state, { revalidate: 16, revalidateBytes: 3 })),
+  ]).toEqual(['a.bin'])
+  expect(await state.getMeta('content-sweep-after')).toBe('a.bin')
+  expect([
+    ...(await revalidationPaths(files, state, { revalidate: 16, revalidateBytes: 3 })),
   ]).toEqual(['b.bin'])
-  expect(await state.getMeta('content-sweep-after')).toBe('b.bin')
   expect([...(await revalidationPaths(files, state, { revalidate: 'all' }))]).toEqual([
     'a.bin',
     'b.bin',

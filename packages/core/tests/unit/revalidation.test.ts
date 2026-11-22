@@ -39,7 +39,7 @@ it('detects a same-stat rewrite within a bounded rolling sweep across restarts',
   expect(detected).toBe(true)
 })
 
-it('caps sweep work on a thousand-file vault and enforces the byte budget including the first file', async () => {
+it('caps sweep work on a thousand-file vault and admits one oversized file alone within the byte budget exception', async () => {
   const fs = new MemoryFileSystem()
   const state = new MemoryStateStore()
   const sha = await sha256(encodeText('old'))
@@ -66,12 +66,11 @@ it('caps sweep work on a thousand-file vault and enforces the byte budget includ
   expect(await state.getMeta('content-sweep-after')).toBe('0015.bin')
   reads = 0
   await scan(fs, state, { excluded: () => false }, { revalidate: 16, revalidateBytes: 2, hash })
-  // A three-byte file cannot fit a two-byte rolling budget. Explicit full
-  // revalidation below still visits every file, without changing its checkpoint.
-  expect(reads).toBe(0)
-  expect(await state.getMeta('content-sweep-after')).toBe('0015.bin')
+  // One oversized candidate is admitted alone to guarantee eventual coverage.
+  expect(reads).toBe(1)
+  expect(await state.getMeta('content-sweep-after')).toBe('0016.bin')
   reads = 0
   await scan(fs, state, { excluded: () => false }, { revalidate: 'all', hash, readOnly: true })
   expect(reads).toBe(1000)
-  expect(await state.getMeta('content-sweep-after')).toBe('0015.bin')
+  expect(await state.getMeta('content-sweep-after')).toBe('0016.bin')
 })
