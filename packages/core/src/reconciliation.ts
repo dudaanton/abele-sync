@@ -59,30 +59,41 @@ async function supersededCreates(
       )
     )
       return false
-    // Ordinary listings may omit hidden/ignored content. Hosts without a complete
-    // recovery inventory cannot prove absence and must retain the original journal.
-    if (!fs.listRecoveryFiles) return false
-    const inventory: string[] = []
-    for await (const file of fs.listRecoveryFiles()) {
-      inventory.push(JSON.stringify(file))
-      if (file.size === op.size && (await fingerprintFile(fs, file.path, sha256)).sha === op.sha)
-        return false
-    }
-    if ((await retentionSnapshot(fs)).some((row) => row.expected.sha === op.sha)) return false
-    if (fs.listStages) for await (const _stage of fs.listStages()) return false
-    if (await client.hasBlob(op.sha)) return false
-    // Re-inventory after the remote await: a new copy at another name must not be
-    // mistaken for a deletion. Hash candidates again even when their stat is equal.
-    const after: string[] = []
-    for await (const file of fs.listRecoveryFiles()) {
-      after.push(JSON.stringify(file))
-      if (file.size === op.size && (await fingerprintFile(fs, file.path, sha256)).sha === op.sha)
-        return false
-    }
-    if (JSON.stringify(inventory.sort()) !== JSON.stringify(after.sort())) return false
     dropped.add(op)
   }
   if (!dropped.size) return false
+  // Validate the entire proposed retirement together. A later create's server
+  // probe can race with a copy of an earlier create, even with unchanged stat.
+  // Ordinary filtered listings cannot establish this absence proof.
+  const list = fs.listRecoveryFiles?.bind(fs)
+  if (!list) return false
+  const sizes = new Set<number>(),
+    shas = new Set<string>()
+  for (const op of dropped) {
+    if (op.op !== 'create') return false
+    sizes.add(op.size)
+    shas.add(op.sha)
+  }
+  const inventory = async (): Promise<string | null> => {
+    const rows: string[] = []
+    for await (const file of list()) {
+      const sha = sizes.has(file.size) ? (await fingerprintFile(fs, file.path, sha256)).sha : null
+      if (sha !== null && shas.has(sha)) return null
+      // Record candidate content as well as stat: same-stat rewrites are mutations.
+      rows.push(JSON.stringify({ ...file, sha }))
+    }
+    return JSON.stringify(rows.sort())
+  }
+  const before = await inventory()
+  if (before === null) return false
+  if ((await retentionSnapshot(fs)).some((row) => shas.has(row.expected.sha))) return false
+  if (fs.listStages) for await (const _stage of fs.listStages()) return false
+  for (const sha of shas) if (await client.hasBlob(sha)) return false
+  // One fresh complete inventory AFTER ALL probes checks every proposed drop.
+  const after = await inventory()
+  if (after === null || after !== before) return false
+  if ((await retentionSnapshot(fs)).some((row) => shas.has(row.expected.sha))) return false
+  if (fs.listStages) for await (const _stage of fs.listStages()) return false
   // Recheck absence after the read-only search. No recovery filesystem mutation is allowed.
   for (const op of dropped)
     if (op.op !== 'create' || (await fs.stat(op.path)) !== null) return false

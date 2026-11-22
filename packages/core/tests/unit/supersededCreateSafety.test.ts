@@ -64,6 +64,42 @@ async function fixture(fs: FileSystem) {
 }
 const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
 
+it('revalidates all missing creates after the last server probe, including same-stat rewrites', async () => {
+  const fs = new MemoryFileSystem(),
+    { state, journal, bytes } = await fixture(fs)
+  const second = {
+    op: 'create' as const,
+    path: 'second.bin',
+    sha: await sha256(encodeText('second payload')),
+    size: 14,
+    mtime: 1,
+  }
+  journal.ops.push(second)
+  journal.conflictSources!.push({
+    op: JSON.stringify(second),
+    source: { path: second.path, sha: second.sha, size: second.size, mtime: 1, identity: 'second' },
+  })
+  await state.setJournal(journal)
+  await fs.writeAtomic('copy.bin', encodeText('other!'), 20)
+  const before = await fs.stat('copy.bin')
+  const probes: string[] = []
+  const racing = {
+    ...client,
+    hasBlob: async (sha: string) => {
+      probes.push(sha)
+      if (sha === second.sha) await fs.writeAtomic('copy.bin', bytes, 20)
+      return false
+    },
+  }
+  await expect(fenceRestoredJournal(state, 11, fs, undefined, racing)).rejects.toThrow(
+    'unsent bytes'
+  )
+  expect(probes).toEqual([journal.ops[1]!.op === 'create' ? journal.ops[1]!.sha : '', second.sha])
+  expect(await fs.stat('copy.bin')).toEqual(before)
+  expect(await fs.read('copy.bin')).toEqual(bytes)
+  expect(await state.getJournal()).toEqual(journal)
+})
+
 for (const scenario of ['restored-delete', 'active-reconciliation'] as const) {
   it(`does not bypass remaining recovery checks: ${scenario}`, async () => {
     const fs = new MemoryFileSystem(),
