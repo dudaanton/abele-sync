@@ -146,6 +146,15 @@ export class PullPlacer {
     }
     return false
   }
+
+  private async proof(path: string, expected: { sha: string; size: number }) {
+    try {
+      return await pullFingerprintFile(this.fs, path, expected, this.hash)
+    } catch (error) {
+      if (error instanceof EngineError && error.code === 'io') return null
+      throw error
+    }
+  }
   async settled(change: ChangeItem): Promise<void> {
     if (await this.refusal(change, await this.state.byFileId(change.file_id))) return
     await this.pending.settled(change, (id) => discardPullStage(this.fs, id))
@@ -200,12 +209,8 @@ export class PullPlacer {
     const fingerprint =
       installed && have.size === change.size
         ? { sha: change.sha, size: change.size ?? -1 }
-        : await pullFingerprintFile(
-            this.fs,
-            pending.target,
-            { sha: change.sha, size: change.size ?? -1 },
-            this.hash
-          )
+        : await this.proof(pending.target, { sha: change.sha, size: change.size ?? -1 })
+    if (fingerprint === null) return false
     const sha = fingerprint.sha
     // The rename landed, but the following write did not. Keep its exact intent so
     // recovery can replace only the proven old base at the new target.
@@ -270,12 +275,8 @@ export class PullPlacer {
       (await this.edited(occupant))
     )
       return false
-    const fingerprint = await pullFingerprintFile(
-      this.fs,
-      target,
-      { sha: change.sha!, size: change.size ?? -1 },
-      this.hash
-    )
+    const fingerprint = await this.proof(target, { sha: change.sha!, size: change.size ?? -1 })
+    if (fingerprint === null) return false
     const sha = fingerprint.sha
     if (
       sha !== change.sha ||
@@ -603,9 +604,7 @@ export class PullPlacer {
       pending.from === from &&
       beforeFrom === null &&
       firstTarget !== null
-    const movedBaseFingerprint = movedBasePossible
-      ? await pullFingerprintFile(this.fs, target, entry!, this.hash)
-      : null
+    const movedBaseFingerprint = movedBasePossible ? await this.proof(target, entry!) : null
     const movedBaseCandidate =
       movedBasePossible &&
       movedBaseFingerprint?.sha === entry?.sha &&

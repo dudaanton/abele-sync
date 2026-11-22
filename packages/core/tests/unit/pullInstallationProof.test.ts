@@ -118,6 +118,25 @@ it('holds an unproven large base without a bounded reader before whole-file fall
   expect(f.reads()).toBe(0)
 })
 
+it('holds unproven large adoption and preserves its pending receipt without eager reads', async () => {
+  const f = await fixture()
+  f.fs.verifiedInstallation = async () => false
+  f.fs.installedFile = async () => false
+  expect(await f.placer.adoptExisting(f.change, f.base, true)).toBe(false)
+  await new PendingPullWrites(f.state).prepare(
+    f.change,
+    f.base,
+    f.base.path,
+    null,
+    undefined,
+    'receipt'
+  )
+  const intent = await f.state.getMeta('pull-write:f')
+  expect(await f.placer.adopt(f.change, f.base)).toBe(false)
+  expect(await f.state.getMeta('pull-write:f')).toBe(intent)
+  expect(f.reads()).toBe(0)
+})
+
 it('does not replace fresh proof with a stale indexed hash when installation binding is lost', async () => {
   const fs: FileSystem = new MemoryFileSystem(),
     state = new MemoryStateStore()
