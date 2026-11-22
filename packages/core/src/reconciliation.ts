@@ -703,15 +703,13 @@ export async function reconciliationScan(
       if (changed) found.dirty.add(path)
       if (!selected.has(path) && !changed) continue
       try {
-        const cached = proofRequired ? null : await readScanHint(state, info, epoch)
+        // Selected paths are the bounded same-stat sweep: neither a persisted
+        // hint nor the host's indexed hash can prove their current content.
+        const fresh = proofRequired || selected.has(path)
+        const cached = fresh ? null : await readScanHint(state, info, epoch)
         const fingerprint =
           cached === null
-            ? await (proofRequired ? freshFingerprintFile : fingerprintFile)(
-                fs,
-                info.path,
-                sha256,
-                signal
-              )
+            ? await (fresh ? freshFingerprintFile : fingerprintFile)(fs, info.path, sha256, signal)
             : { sha: cached, size: info.size }
         if (fingerprint.size !== info.size)
           throw new Error('file changed during content revalidation')

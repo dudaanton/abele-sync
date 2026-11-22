@@ -4,6 +4,7 @@ import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
 import { MemoryStateStore } from '../../src/state.js'
 import { reconciliationScan } from '../../src/reconciliation.js'
 import { revalidationPaths } from '../../src/scanner.js'
+import { encodeText, sha256 } from '../../src/hash.js'
 
 async function fixture(size: number) {
   const chunk = new Uint8Array(1024 * 1024),
@@ -55,7 +56,7 @@ it('keeps two ordinary passes over an unchanged 32 MiB file at zero physical byt
   }
 })
 
-it('uses the indexed fingerprint once and its scan hint on the next selected ordinary pass', async () => {
+it('reads selected bytes fresh on both ordinary passes despite an indexed hash and scan hint', async () => {
   const f = await fixture(1024)
   for (let pass = 0; pass < 2; pass++)
     await reconciliationScan(
@@ -67,7 +68,44 @@ it('uses the indexed fingerprint once and its scan hint on the next selected ord
       undefined,
       false
     )
-  expect(f.counts()).toEqual({ bytes: 0, fingerprints: 1 })
+  expect(f.counts()).toEqual({ bytes: 2048, fingerprints: 0 })
+})
+
+it('rotates within the byte budget and finds every same-stat edit within three passes', async () => {
+  const fs = new MemoryFileSystem(),
+    state = new MemoryStateStore()
+  const old = encodeText('old'),
+    next = encodeText('new'),
+    sha = await sha256(old)
+  for (let i = 0; i < 33; i++) {
+    const path = `${i.toString().padStart(2, '0')}.bin`
+    await fs.writeAtomic(path, old, 10)
+    await state.put({ path, wirePath: path, fileId: path, versionId: 'v', sha, size: 3, mtime: 10 })
+  }
+  await state.setCursor(1)
+  // A host's indexed hash can remain stale for a same-stat edit; selected reads
+  // must bypass it as well as persisted scan hints.
+  fs.fingerprint = async () => ({ sha, size: 3, mtime: 10 })
+  let bytes = 0
+  const read = fs.read.bind(fs)
+  fs.read = async (path) => {
+    const value = await read(path)
+    bytes += value.length
+    return value
+  }
+  const scan = () =>
+    reconciliationScan(fs, state, { excluded: () => false }, 1, undefined, undefined, false)
+  await scan()
+  for (let i = 0; i < 33; i++)
+    await fs.writeAtomic(`${i.toString().padStart(2, '0')}.bin`, next, 10)
+  const detected = new Set<string>()
+  for (let pass = 0; pass < 3; pass++) {
+    bytes = 0
+    const result = await scan()
+    expect(bytes).toBeLessThanOrEqual(48)
+    for (const op of result.found.ops) if (op.op === 'modify') detected.add(op.file_id)
+  }
+  expect(detected.size).toBe(33)
 })
 
 it('skips an oversized first file without starving eligible files or bypassing the budget', async () => {
