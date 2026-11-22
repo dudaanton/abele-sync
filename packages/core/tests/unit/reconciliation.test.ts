@@ -99,10 +99,11 @@ for (const scenario of [
     if (scenario === 'absent') {
       await fenceRestoredJournal(state, 11, fs, undefined, client)
       const recovered = await state.getJournal()
-      expect(recovered?.ops).toEqual([journal.ops[0]])
-      expect(recovered?.idempotencyKey).not.toBe(journal.idempotencyKey)
-      expect(await readReconciliation(state)).toBeNull()
-      // Restart between pruning and replay must keep the remaining move replayable.
+      // The remaining move still has a recreated source: prune the create, then
+      // archive/reconcile the move exactly as without the superseded create.
+      expect(recovered).toBeNull()
+      expect((await readReconciliation(state))?.phase).toBe('requested')
+      // Restart after pruning/archival must not resurrect publication authority.
       await fenceRestoredJournal(state, 11, fs, undefined, client)
       expect(await state.getJournal()).toEqual(recovered)
     } else {

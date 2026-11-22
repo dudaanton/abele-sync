@@ -1,0 +1,116 @@
+import { expect, it } from 'vitest'
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { NodeFileSystem } from '@abele/sync-node'
+import {
+  MemoryFileSystem,
+  MemoryStateStore,
+  encodeText,
+  sha256,
+  type FileSystem,
+  type Journal,
+  type EngineClient,
+} from '../../src/index.js'
+import {
+  fenceRestoredJournal,
+  readReconciliation,
+  requestReconciliation,
+} from '../../src/reconciliation.js'
+
+async function fixture(fs: FileSystem) {
+  const state = new MemoryStateStore()
+  const bytes = encodeText('unsent')
+  const create = {
+    op: 'create' as const,
+    path: 'unsent.bin',
+    sha: await sha256(bytes),
+    size: bytes.length,
+    mtime: 1,
+  }
+  await fs.writeAtomic('N.bin', encodeText('old'), 1)
+  await state.put({
+    path: 'N.bin',
+    wirePath: 'N.bin',
+    fileId: 'file',
+    versionId: 'v1',
+    sha: await sha256(encodeText('old')),
+    size: 3,
+    mtime: 1,
+  })
+  await state.setCursor(10)
+  const journal: Journal = {
+    origin: { cursor: 10, generation: null },
+    commitAttempted: false,
+    batchId: 'batch',
+    idempotencyKey: 'key',
+    startedAt: new Date().toISOString(),
+    ops: [{ op: 'delete', file_id: 'file', base_version_id: 'v1' }, create],
+    conflictSources: [
+      {
+        op: JSON.stringify(create),
+        source: {
+          path: create.path,
+          sha: create.sha,
+          size: create.size,
+          mtime: 1,
+          identity: 'captured',
+        },
+      },
+    ],
+  }
+  await state.setJournal(journal)
+  return { state, journal, bytes }
+}
+const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
+
+for (const scenario of ['restored-delete', 'active-reconciliation'] as const) {
+  it(`does not bypass remaining recovery checks: ${scenario}`, async () => {
+    const fs = new MemoryFileSystem(),
+      { state } = await fixture(fs)
+    if (scenario === 'active-reconciliation') {
+      await fs.remove('N.bin')
+      await requestReconciliation(state, 'existing review')
+    }
+    await fenceRestoredJournal(state, 11, fs, undefined, client)
+    expect(await state.getJournal()).toBeNull()
+    expect((await readReconciliation(state))?.phase).toBe('requested')
+    if (scenario === 'restored-delete') expect(await fs.read('N.bin')).toEqual(encodeText('old'))
+  })
+}
+
+for (const folder of ['ignored', '.hidden']) {
+  it(`does not drop a create whose bytes survive in ${folder} on Node`, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'superseded-'))
+    try {
+      const fs = new NodeFileSystem(root, { ignoreDirs: ['ignored'], skipHidden: true })
+      const { state, journal, bytes } = await fixture(fs)
+      await mkdir(join(root, folder))
+      await writeFile(join(root, folder, 'copy.bin'), bytes)
+      await expect(fenceRestoredJournal(state, 11, fs, undefined, client)).rejects.toThrow(
+        'unsent bytes'
+      )
+      expect(await state.getJournal()).toEqual(journal)
+      expect(await fs.read(`${folder}/copy.bin`)).toEqual(bytes)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+}
+
+it('refuses when bytes appear elsewhere between inventory and the server probe', async () => {
+  const fs = new MemoryFileSystem(),
+    { state, journal, bytes } = await fixture(fs)
+  const racing = {
+    ...client,
+    hasBlob: async () => {
+      await fs.writeAtomic('elsewhere.bin', bytes, 20)
+      return false
+    },
+  }
+  await expect(fenceRestoredJournal(state, 11, fs, undefined, racing)).rejects.toThrow(
+    'unsent bytes'
+  )
+  expect(await state.getJournal()).toEqual(journal)
+  expect(await fs.read('elsewhere.bin')).toEqual(bytes)
+})

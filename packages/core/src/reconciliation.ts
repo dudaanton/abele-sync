@@ -59,18 +59,30 @@ async function supersededCreates(
       )
     )
       return false
-    // This exceptional recovery may inventory the vault; ordinary pull reuse stays bounded.
-    for await (const file of fs.list()) {
+    // Ordinary listings may omit hidden/ignored content. Hosts without a complete
+    // recovery inventory cannot prove absence and must retain the original journal.
+    if (!fs.listRecoveryFiles) return false
+    const inventory: string[] = []
+    for await (const file of fs.listRecoveryFiles()) {
+      inventory.push(JSON.stringify(file))
       if (file.size === op.size && (await fingerprintFile(fs, file.path, sha256)).sha === op.sha)
         return false
     }
     if ((await retentionSnapshot(fs)).some((row) => row.expected.sha === op.sha)) return false
     if (fs.listStages) for await (const _stage of fs.listStages()) return false
     if (await client.hasBlob(op.sha)) return false
+    // Re-inventory after the remote await: a new copy at another name must not be
+    // mistaken for a deletion. Hash candidates again even when their stat is equal.
+    const after: string[] = []
+    for await (const file of fs.listRecoveryFiles()) {
+      after.push(JSON.stringify(file))
+      if (file.size === op.size && (await fingerprintFile(fs, file.path, sha256)).sha === op.sha)
+        return false
+    }
+    if (JSON.stringify(inventory.sort()) !== JSON.stringify(after.sort())) return false
     dropped.add(op)
   }
-  if (!dropped.size)
-    return (await state.getMeta?.(`superseded-create-journal:${journal.idempotencyKey}`)) != null
+  if (!dropped.size) return false
   // Recheck absence after the read-only search. No recovery filesystem mutation is allowed.
   for (const op of dropped)
     if (op.op !== 'create' || (await fs.stat(op.path)) !== null) return false
@@ -155,9 +167,14 @@ export async function fenceRestoredJournal(
   liveJournalKey?: string,
   client?: EngineClient
 ): Promise<void> {
-  const journal = await state.getJournal()
+  let journal = await state.getJournal()
   if (!journal?.ops.some((op) => op.op === 'delete' || op.op === 'move')) return
-  if (await supersededCreates(state, journal, fs, client)) return
+  if (await supersededCreates(state, journal, fs, client)) {
+    journal = (await state.getJournal())!
+    // Pruning content intent confers no authority on the remaining deletes/moves.
+    // In particular, retain authoredJournal's restored-source checks and active review.
+    liveJournalKey = undefined
+  }
   let reconciliation = await readReconciliation(state)
   if (
     (journal.idempotencyKey === liveJournalKey ||

@@ -259,6 +259,10 @@ export class NodeFileSystem implements FileSystem {
     yield* this.walk(this.base, '')
   }
 
+  async *listRecoveryFiles(): AsyncIterable<FileInfo> {
+    yield* this.walk(this.base, '', true)
+  }
+
   async listChildren(
     parent: string
   ): Promise<Array<{ path: string; kind: 'file' | 'directory'; identity?: string }>> {
@@ -674,7 +678,11 @@ export class NodeFileSystem implements FileSystem {
   }
 
   /** Depth-first, ignoring what vanishes under us: a scan races with whoever is editing. */
-  private async *walk(directory: string, prefix: string): AsyncIterable<FileInfo> {
+  private async *walk(
+    directory: string,
+    prefix: string,
+    recovery = false
+  ): AsyncIterable<FileInfo> {
     let entries
     try {
       entries = await opendir(directory)
@@ -683,13 +691,13 @@ export class NodeFileSystem implements FileSystem {
       throw new EngineError('io', `cannot list ${prefix === '' ? '.' : prefix}`, cause)
     }
     for await (const entry of entries) {
-      if (prefix === '' && this.ignoreDirs.has(entry.name)) continue
+      if (!recovery && prefix === '' && this.ignoreDirs.has(entry.name)) continue
       const path = prefix === '' ? entry.name : `${prefix}/${entry.name}`
       // A dirent describes the entry itself, so a symlink is a symlink whatever it points at.
       if (entry.isSymbolicLink()) continue
       if (entry.isDirectory()) {
-        if (this.skipHidden && isHiddenFolder(entry.name, prefix)) continue
-        yield* this.walk(join(directory, entry.name), path)
+        if (!recovery && this.skipHidden && isHiddenFolder(entry.name, prefix)) continue
+        yield* this.walk(join(directory, entry.name), path, recovery)
         continue
       }
       if (!entry.isFile()) continue

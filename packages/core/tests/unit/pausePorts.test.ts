@@ -18,6 +18,7 @@ const ports = {
   discardInstallation: 'cleanup',
   recoverConditionalFiles: 'effect',
   list: 'read',
+  listRecoveryFiles: 'read',
   listStages: 'read',
   listDirectories: 'read',
   listChildren: 'read',

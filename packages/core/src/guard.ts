@@ -114,6 +114,7 @@ export function stoppableFileEffects(
     discardInstallation: 'cleanup',
     recoverConditionalFiles: 'effect',
     list: 'read',
+    listRecoveryFiles: 'read',
     listStages: 'read',
     listDirectories: 'read',
     listChildren: 'read',
@@ -169,7 +170,7 @@ export function stoppableListings(
     get(target, key) {
       const value: unknown = Reflect.get(target, key)
       if (typeof value !== 'function') return value
-      if (key === 'list' || key === 'listDirectories')
+      if (key === 'list' || key === 'listDirectories' || key === 'listRecoveryFiles')
         return async function* (...args: unknown[]) {
           const signal = signalFor()
           checkCancellation(signal)

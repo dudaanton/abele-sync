@@ -85,6 +85,9 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
   recoverConditionalFiles?(): Promise<void>
   /** Every regular file. Symlinks are skipped, directories are never yielded. */
   list(): AsyncIterable<FileInfo>
+  /** Recovery-only complete inventory, including hidden, ignored and private files.
+   * Same containment/no-symlink rules as list(). Omission cannot prove absent bytes. */
+  listRecoveryFiles?(): AsyncIterable<FileInfo>
   /** Stable local directory identities let a rename preserve its server selector. */
   listDirectories?(): AsyncIterable<{ path: string; identity: string; mtime: number }>
   /** Raw immediate children for bounded alias rechecks; never collapse Unicode spellings. */
@@ -206,6 +209,10 @@ export class MemoryFileSystem implements FileSystem {
   async *list(): AsyncIterable<FileInfo> {
     for (const entry of [...this.files.values()])
       if (!entry.path.startsWith('.abele-sync/')) yield info(entry.path, entry)
+  }
+
+  async *listRecoveryFiles(): AsyncIterable<FileInfo> {
+    for (const entry of [...this.files.values()]) yield info(entry.path, entry)
   }
 
   async read(path: string): Promise<Uint8Array> {
