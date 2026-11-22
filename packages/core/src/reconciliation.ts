@@ -5,7 +5,7 @@ import type { FileInfo, FileSystem } from './fs.js'
 import { revalidationPaths, scan, type ScanFilter, type ScanResult } from './scanner.js'
 import type { Journal, StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
-import { freshFingerprintFile } from './fs.js'
+import { fingerprintFile, freshFingerprintFile } from './fs.js'
 import { encodeText, sha256 } from './hash.js'
 import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 import { AbeleError, fitGeneratedName, type ChangeItem } from '@abele/sync-protocol'
@@ -656,6 +656,7 @@ export async function reconciliationScan(
       persistHints: true,
     })
   } else {
+    const proofRequired = active || (await state.getJournal()) !== null
     // The ordinary preflight already stats tracked entries. Reuse it for rolling
     // hashes and pull protection; fresh files and rename pairing belong to the final scan.
     found = {
@@ -702,10 +703,15 @@ export async function reconciliationScan(
       if (changed) found.dirty.add(path)
       if (!selected.has(path) && !changed) continue
       try {
-        const cached = !selected.has(path) ? await readScanHint(state, info, epoch) : null
+        const cached = proofRequired ? null : await readScanHint(state, info, epoch)
         const fingerprint =
           cached === null
-            ? await freshFingerprintFile(fs, info.path, sha256, signal)
+            ? await (proofRequired ? freshFingerprintFile : fingerprintFile)(
+                fs,
+                info.path,
+                sha256,
+                signal
+              )
             : { sha: cached, size: info.size }
         if (fingerprint.size !== info.size)
           throw new Error('file changed during content revalidation')

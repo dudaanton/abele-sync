@@ -90,7 +90,7 @@ export interface ScanOptions extends ScanScheduling {
   readOnly?: boolean
   /** Extra tracked files to hash per scan; `all` forces content reconciliation. */
   revalidate?: number | 'all'
-  /** Sweep byte budget; one oversized file still advances the sweep. Default 16 MiB. */
+  /** Strict rolling sweep byte budget, including the first file. Full scans bypass it. */
   revalidateBytes?: number
   /** Recheck paths discovered before a pull, even if their metadata still match. */
   verifyPaths?: ReadonlySet<string>
@@ -133,22 +133,25 @@ export async function revalidationPaths(
   const ordered = chain(later, earlier)
   const selected: string[] = []
   let bytes = 0
+  let visited: string | undefined
   for (const path of ordered) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
-    if (
-      opts.revalidate !== 'all' &&
-      (selected.length >= (opts.revalidate ?? 0) ||
-        (selected.length > 0 &&
-          bytes + files.get(path)!.size > (opts.revalidateBytes ?? 16 * 1024 * 1024)))
-    )
-      break
+    if (opts.revalidate !== 'all') {
+      if (selected.length >= (opts.revalidate ?? 0)) break
+      const limit = opts.revalidateBytes ?? 16 * 1024 * 1024
+      if (files.get(path)!.size > limit) {
+        visited = path
+        continue // Oversized files must not block eligible files later in the sweep.
+      }
+      if (bytes + files.get(path)!.size > limit) break
+    }
+    visited = path
     selected.push(path)
     bytes += files.get(path)!.size
   }
   checkCancellation(opts.signal)
-  if (!opts.readOnly && selected.length > 0)
-    await state.setMeta?.('content-sweep-after', selected[selected.length - 1]!)
+  if (!opts.readOnly && visited !== undefined) await state.setMeta?.('content-sweep-after', visited)
 
   return work.set(selected)
 }
