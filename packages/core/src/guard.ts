@@ -112,6 +112,7 @@ export function stoppableFileEffects(
     conditionalFile: 'effect',
     installedFile: 'read',
     verifiedInstallation: 'read',
+    boundedReadAvailable: 'read',
     discardInstallation: 'cleanup',
     recoverConditionalFiles: 'effect',
     list: 'read',

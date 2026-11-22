@@ -88,6 +88,10 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
    * to scan hints is permitted. Used only for pull settlement, never recovery
    * of arbitrary unsent user bytes. Omission means fresh physical proof. */
   verifiedInstallation?(path: string, expected: { sha: string; size: number }): Promise<boolean>
+  /** Hosts whose openRead can use an eager whole-file fallback must report whether
+   * bounded physical reads are currently available. Omission asserts openRead is
+   * always bounded. False forbids large recovery/pull proofs and oversized sweeps. */
+  boundedReadAvailable?(path: string): Promise<boolean>
   discardInstallation?(receipt: string): Promise<void>
   recoverConditionalFiles?(): Promise<void>
   /** Every regular file. Symlinks are skipped, directories are never yielded. */
@@ -172,7 +176,9 @@ export async function sweepFingerprintFile(
   checkCancellation(signal)
   const changed = () => new EngineError('io', 'file changed during content revalidation')
   if (fs.openRead) {
-    const source = await fs.openRead(path)
+    if (admittedSize > 16 * 1024 * 1024 && (await fs.boundedReadAvailable?.(path)) === false)
+      throw new EngineError('io', 'oversized content sweep requires streaming reads')
+    const source = await fs.openRead(path, undefined, admittedSize)
     if (source.size !== admittedSize) {
       await source.close()
       throw changed()
@@ -212,7 +218,19 @@ export async function freshFingerprintFile(
   signal?: AbortSignal
 ): Promise<{ size: number; sha: string }> {
   checkCancellation(signal)
-  if (fs.openRead) return fingerprintSource(await fs.openRead(path), undefined, signal)
+  if (fs.openRead) {
+    if ((await fs.boundedReadAvailable?.(path)) === false) {
+      const info = await fs.stat(path)
+      if (!info || info.size > MAX_CHUNK_BYTES)
+        throw new EngineError('io', 'fresh content verification requires bounded reads')
+      return fingerprintSource(
+        await fs.openRead(path, undefined, MAX_CHUNK_BYTES),
+        undefined,
+        signal
+      )
+    }
+    return fingerprintSource(await fs.openRead(path), undefined, signal)
+  }
   const info = await fs.stat(path)
   if (!info) throw new EngineError('io', `no such file: ${path}`)
   if (info.size > MAX_CHUNK_BYTES)

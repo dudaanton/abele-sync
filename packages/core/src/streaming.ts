@@ -34,7 +34,10 @@ export interface AtomicStage {
 }
 
 export interface StreamingFileSystem {
-  openRead(path: string, expected?: SourceStamp): Promise<ChunkSource>
+  /** Range-bounded source. If opening may eagerly read bytes, maxBytes must be
+   * enforced before that read; reject growth beyond admission. Hosts permitting
+   * whole-file fallback must expose FileSystem.boundedReadAvailable. */
+  openRead(path: string, expected?: SourceStamp, maxBytes?: number): Promise<ChunkSource>
   fingerprint(path: string, signal?: AbortSignal): Promise<ContentIdentity & SourceStamp>
   beginAtomicWrite(
     path: string,

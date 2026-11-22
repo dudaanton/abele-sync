@@ -39,6 +39,7 @@ async function fixture() {
   }
   fs.verifiedInstallation = async (path, expected) =>
     path === base.path && expected.sha === sha && expected.size === size
+  fs.boundedReadAvailable = async () => false
   await state.put(base)
   const placer = new PullPlacer(
     {} as EngineClient,
@@ -134,6 +135,20 @@ it('holds unproven large adoption and preserves its pending receipt without eage
   const intent = await f.state.getMeta('pull-write:f')
   expect(await f.placer.adopt(f.change, f.base)).toBe(false)
   expect(await f.state.getMeta('pull-write:f')).toBe(intent)
+  expect(f.reads()).toBe(0)
+})
+
+it('refuses an eager openRead fallback when bounded large reads are unavailable', async () => {
+  const f = await fixture()
+  f.fs.verifiedInstallation = async () => false
+  f.fs.boundedReadAvailable = async () => false
+  let opens = 0
+  f.fs.openRead = async () => {
+    opens++
+    throw new Error('eager whole-file fallback forbidden')
+  }
+  expect(await f.placer.edited(f.base)).toBe(true)
+  expect(opens).toBe(0)
   expect(f.reads()).toBe(0)
 })
 

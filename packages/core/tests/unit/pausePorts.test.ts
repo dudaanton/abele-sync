@@ -16,6 +16,7 @@ const ports = {
   conditionalFile: 'effect',
   installedFile: 'read',
   verifiedInstallation: 'read',
+  boundedReadAvailable: 'read',
   discardInstallation: 'cleanup',
   recoverConditionalFiles: 'effect',
   list: 'read',
