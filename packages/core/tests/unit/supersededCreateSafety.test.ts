@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { NodeFileSystem } from '@abele/sync-node'
+import { NodeFileSystem, SettlingFileSystem } from '@abele/sync-node'
 import {
   MemoryFileSystem,
   MemoryStateStore,
@@ -63,6 +63,77 @@ async function fixture(fs: FileSystem) {
   return { state, journal, bytes }
 }
 const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
+
+it('recovers a deleted create through the production settling Node wrapper', async () => {
+  await mkdir('.scratch', { recursive: true })
+  const root = await mkdtemp(join(process.cwd(), '.scratch/recovery-wrapper-'))
+  try {
+    const raw = new NodeFileSystem(root),
+      wrapped = new SettlingFileSystem(raw)
+    for (const fs of [raw, wrapped]) {
+      const { state } = await fixture(fs)
+      await fenceRestoredJournal(state, 11, fs, undefined, client)
+      expect(await state.getJournal()).toBeNull()
+      expect(await fs.read('N.bin')).toEqual(encodeText('old'))
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.each([
+  '.abele-sync/lock',
+  '.abele-sync/stages/11111111111111111111111111111111/meta.json',
+  '.abele-sync/stages/11111111111111111111111111111111/foreign.md',
+  '.abele-sync/journal.json',
+  '.abele-sync/stages/11111111-1111-1111-1111-111111111111/meta.json',
+  '.abele-sync/retained-removals/summary.json',
+  '.abele-sync/foreign.bin',
+  '.abele-sync/stages/foreign/notes.md',
+  '.abele-sync/tmp/foreign',
+  '.hidden/foreign.bin',
+])(
+  'distinguishes engine housekeeping from foreign recovery inventory changes (%s)',
+  async (path) => {
+    const fs = new MemoryFileSystem(),
+      { state, journal } = await fixture(fs)
+    const owned = !path.includes('foreign')
+    // Keep the retained summary valid; payloads are still checked separately.
+    await fs.writeAtomic(path, encodeText(path.endsWith('summary.json') ? '[]' : 'beat'), 1)
+    const probing = {
+      ...client,
+      hasBlob: async () => {
+        await fs.writeAtomic(
+          path,
+          encodeText(path.endsWith('summary.json') ? '[]' : 'next beat'),
+          2
+        )
+        return false
+      },
+    } as EngineClient
+    if (owned) {
+      await fenceRestoredJournal(state, 11, fs, undefined, probing)
+      expect(await state.getJournal()).toBeNull()
+    } else {
+      await expect(fenceRestoredJournal(state, 11, fs, undefined, probing)).rejects.toThrow(
+        'unsent bytes'
+      )
+      expect(await state.getJournal()).toEqual(journal)
+    }
+    expect(await fs.read('N.bin')).toEqual(encodeText('old'))
+  }
+)
+
+it('keeps a deleted-create journal when an engine-private payload still holds its bytes', async () => {
+  const fs = new MemoryFileSystem(),
+    { state, journal, bytes } = await fixture(fs)
+  await fs.writeAtomic('.abele-sync/tmp/foreign-payload', bytes, 1)
+  await expect(fenceRestoredJournal(state, 11, fs, undefined, client)).rejects.toThrow(
+    'unsent bytes'
+  )
+  expect(await state.getJournal()).toEqual(journal)
+  expect(await fs.read('.abele-sync/tmp/foreign-payload')).toEqual(bytes)
+})
 
 it.each(['later-edit', 'same-stat', 'submitted', 'uncaptured'] as const)(
   'handles a mixed edited/deleted-create journal conservatively (%s)',

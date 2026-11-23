@@ -17,6 +17,22 @@ import { authoredJournal } from './journalOrigin.js'
 import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { retentionSnapshot } from './removalRetention.js'
 
+/** Reserved engine storage, not an arbitrary file under .abele-sync. Payloads
+ * here still participate in SHA absence proofs and durable owner checks; only
+ * housekeeping metadata is excluded from the before/after mutation comparison. */
+function recoveryHousekeeping(path: string): boolean {
+  return (
+    /^\.abele-sync\/(?:lock|journal\.json|state\.db(?:-wal|-shm)?|agent\.sqlite(?:-wal|-shm)?)$/.test(
+      path
+    ) ||
+    path === '.abele-sync/retained-removals/summary.json' ||
+    /^\.abele-sync\/tmp\/[a-f0-9]{24}$/.test(path) ||
+    /^\.abele-sync\/(?:stages|conditional|installations|retained-removals)\/(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/(?:meta\.json|meta\.next|intent\.json|data|base|victim)$/.test(
+      path
+    )
+  )
+}
+
 async function currentUnsubmittedJournal(state: StateStore, journal: Journal): Promise<boolean> {
   const age = Date.now() - Date.parse(journal.startedAt)
   return (
@@ -143,13 +159,23 @@ async function supersededCreates(
   const inventory = async (): Promise<string | null> => {
     const rows: string[] = []
     for await (const file of list()) {
+      const housekeeping = recoveryHousekeeping(file.path)
+      // Lock/ledger/journal metadata is not a user-payload candidate. Reserved
+      // payload objects still need fresh SHA checks, even when their stat changes
+      // are housekeeping; ownership checks below cover stages and retention too.
+      if (
+        housekeeping &&
+        !/\/(?:data|base|victim)$/.test(file.path) &&
+        !/^\.abele-sync\/tmp\/[a-f0-9]{24}$/.test(file.path)
+      )
+        continue
       let sha: string | null = null
       if (sizes.has(file.size)) {
         sha = (await freshFingerprintFile(fs, file.path, sha256)).sha
       }
       if (sha !== null && shas.has(sha)) return null
       // Record candidate content as well as stat: same-stat rewrites are mutations.
-      rows.push(JSON.stringify({ ...file, sha }))
+      if (!housekeeping) rows.push(JSON.stringify({ ...file, sha }))
     }
     return JSON.stringify(rows.sort())
   }
