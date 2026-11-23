@@ -231,18 +231,40 @@ export async function push(
     // The conflict copy may only become owned after the old identity's delete
     // has passed. Do not submit its proven leftover source as a new create.
     // The receipt check requires an untracked source (any ledger owner holds it).
-    if (
-      op.op === 'create' &&
-      (await retireConflictResidue(
-        fs,
-        state,
-        scan.diskPaths.get(op.path) ?? op.path,
-        '',
-        opts.hash ?? sha256
-      ))
-    ) {
-      await opts.retries?.succeeded(op.path, 'push')
-      continue
+    if (op.op === 'create') {
+      if (opts.retries && !opts.retries.ready(op.path, 'push', retryAttempt(op))) {
+        report.kept.push(op.path)
+        continue
+      }
+      try {
+        if (
+          await retireConflictResidue(
+            fs,
+            state,
+            scan.diskPaths.get(op.path) ?? op.path,
+            '',
+            opts.hash ?? sha256
+          )
+        ) {
+          await opts.retries?.succeeded(op.path, 'push')
+          continue
+        }
+      } catch (error) {
+        checkCancellation(opts.signal)
+        if (!isFileFailure(error)) throw error
+        await opts.retries?.failed(
+          op.path,
+          'push',
+          error,
+          false,
+          state,
+          undefined,
+          retryAttempt(op)
+        )
+        report.kept.push(op.path)
+        opts.log?.(`push: ${op.path}: conflict residue cleanup deferred`)
+        continue
+      }
     }
     fresh.push(op)
   }

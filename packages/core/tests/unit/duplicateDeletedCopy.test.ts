@@ -15,6 +15,85 @@ import {
 import type { EngineClient } from '../../src/engineClient.js'
 import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
 import type { FileSystem } from '../../src/fs.js'
+import { FileRetries, fileErrors } from '../../src/fileRetry.js'
+
+it('backs off unreadable residue independently while committing unrelated creates', async () => {
+  const fs = new MemoryFileSystem(),
+    state = new MemoryStateStore(),
+    bytes = new TextEncoder().encode('edit'),
+    sha = await sha256(bytes),
+    copy = 'conflict.md'
+  await fs.writeAtomic('source.md', bytes, 1)
+  await fs.writeAtomic(copy, bytes, 1)
+  const source = await captureConflictSource(fs, 'source.md', sha, bytes.length, sha256)
+  await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
+  await state.put({
+    path: copy,
+    wirePath: copy,
+    fileId: 'copy',
+    versionId: 'v1',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+  })
+  await fs.writeAtomic('good.md', new TextEncoder().encode('good'), 2)
+  const found = await scan(fs, state, { excluded: () => false }),
+    read = fs.read.bind(fs)
+  let denied = true,
+    reads = 0,
+    now = 100
+  fs.read = async (path) => {
+    if (path === copy) {
+      reads++
+      if (denied) throw Object.assign(new Error('copy denied'), { code: 'EACCES' })
+    }
+    return read(path)
+  }
+  const retries = new FileRetries(
+      state,
+      () => now,
+      () => {}
+    ),
+    submitted: string[] = []
+  const client = {
+    hasBlob: async () => true,
+    commitRaw: async (ops: Array<{ path: string; sha: string; size: number; mtime: number }>) => {
+      submitted.push(...ops.map((op) => op.path))
+      return {
+        replayed: false,
+        body: {
+          head_seq: 1,
+          results: ops.map((op) => ({
+            status: 'applied',
+            file_id: op.path,
+            version_id: 'v1',
+            seq: 1,
+            ...op,
+          })),
+        },
+      }
+    },
+  } as unknown as EngineClient
+  const opts = { expected: new ExpectedWrites(), retries }
+  const report = await push(client, fileErrors(fs), state, found, opts)
+  expect(report.kept).toContain('source.md')
+  expect(submitted).toEqual(['good.md'])
+  expect(await state.get('good.md')).not.toBeNull()
+  expect(await read('source.md')).toEqual(bytes)
+  expect(JSON.parse((await state.getMeta('file-retry:source.md'))!)).toMatchObject({
+    phase: 'push',
+    local: true,
+    attempts: 1,
+  })
+  await push(client, fileErrors(fs), state, await scan(fs, state, { excluded: () => false }), opts)
+  expect(reads).toBe(1)
+  denied = false
+  now = 10000
+  await push(client, fileErrors(fs), state, await scan(fs, state, { excluded: () => false }), opts)
+  expect(await fs.stat('source.md')).toBeNull()
+  expect(await state.getMeta('file-retry:source.md')).toBeNull()
+  expect(submitted).toEqual(['good.md'])
+})
 
 async function withHost(host: 'memory' | 'node', run: (fs: FileSystem) => Promise<void>) {
   if (host === 'memory') return run(new MemoryFileSystem())
