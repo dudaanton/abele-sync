@@ -7,7 +7,14 @@ import {
 } from '@abele/sync-protocol'
 import type { EngineClient } from './engineClient.js'
 import type { ExpectedWrites } from './echo.js'
-import { freshFingerprintFile, type FileInfo, type FileSystem, type FileVersion } from './fs.js'
+import {
+  freshFingerprintFile,
+  sweepFingerprintFile,
+  EAGER_READ_CAP,
+  type FileInfo,
+  type FileSystem,
+  type FileVersion,
+} from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { chunks, MAX_CHUNK_BYTES, type ChunkSource } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
@@ -16,6 +23,18 @@ import { retentionSnapshot } from './removalRetention.js'
 
 const sourcePaths = new WeakMap<FileSystem, Map<string, string>>()
 const indexedPaths = new WeakMap<ReadonlyMap<string, StateEntry>, Map<string, StateEntry>>()
+export const LOCAL_REUSE_CANDIDATES = 32
+export const LOCAL_REUSE_BYTES = 16 * 1024 * 1024
+// The index belongs to one read pass. Never retain negative evidence across passes.
+const reusePasses = new WeakMap<
+  ReadonlyMap<string, StateEntry>,
+  {
+    candidates: number
+    bytes: number
+    missed: Map<string, StateEntry | undefined>
+    checked: Map<string, string>
+  }
+>()
 
 /**
  * The few things the puller and the pusher both do to a disk.
@@ -72,7 +91,8 @@ export async function shaIndex(state: StateStore): Promise<Map<string, StateEntr
 
 /** Ledger paths can disappear after an offline move or an interrupted placement.
  * Search matching sizes before asking for bytes already held elsewhere. Positive
- * hints are always verified; absence is never cached across filesystem effects. */
+ * hints are always verified; negative evidence expires with the pass index or
+ * when a newly installed ledger hint replaces the observed entry. */
 export async function localContentSource(
   fs: FileSystem,
   sha: string,
@@ -84,12 +104,21 @@ export async function localContentSource(
 ): Promise<ChunkSource | null> {
   const paths = sourcePaths.get(fs) ?? new Map<string, string>()
   sourcePaths.set(fs, paths)
+  let pass = reusePasses.get(local)
+  if (!pass) {
+    pass = { candidates: 0, bytes: 0, missed: new Map(), checked: new Map() }
+    reusePasses.set(local, pass)
+  }
   const candidateFailure = (error: unknown): void => {
     checkCancellation(signal)
     if (error instanceof EngineError && error.code !== 'io') throw error
     if (error instanceof Error && error.name === 'AbortError') throw error
   }
-  const read = async (path: string, verify = true): Promise<ChunkSource | null> => {
+  const read = async (
+    path: string,
+    verify = true,
+    admitted?: number
+  ): Promise<ChunkSource | null> => {
     checkCancellation(signal)
     let info: FileInfo | null
     try {
@@ -99,16 +128,29 @@ export async function localContentSource(
       return null
     }
     if (!info || (size !== undefined && info.size !== size)) return null
+    if (admitted !== undefined && info.size !== admitted) return null
     // A host without bounded reads cannot supply a large local replay safely.
-    if (!fs.openRead && info.size > MAX_CHUNK_BYTES) return null
+    if (!fs.openRead && info.size > EAGER_READ_CAP) return null
     let source: ChunkSource
     try {
       if (fs.openRead) {
-        if (verify && (await freshFingerprintFile(fs, path, hash, signal)).sha !== sha) return null
-        source = await fs.openRead(path)
+        if (verify) {
+          const proof = await (admitted === undefined
+            ? freshFingerprintFile(fs, path, hash, signal)
+            : sweepFingerprintFile(fs, path, admitted, hash, signal))
+          if (admitted !== undefined) pass.checked.set(path, proof.sha)
+          if (proof.sha !== sha) return null
+        }
+        source = await fs.openRead(path, undefined, admitted)
+        if (admitted !== undefined && source.size !== admitted) {
+          await source.close()
+          return null
+        }
       } else {
         const bytes = await fs.read(path)
-        if ((await hash(bytes)) !== sha) return null
+        const actual = await hash(bytes)
+        if (admitted !== undefined) pass.checked.set(path, actual)
+        if (bytes.length !== info.size || actual !== sha) return null
         source = {
           size: bytes.length,
           read: async (at, length, cancellation) => {
@@ -135,18 +177,28 @@ export async function localContentSource(
     return source
   }
   const known = local.get(sha)?.path ?? paths.get(sha)
-  if (known !== undefined) {
+  const missed = pass.missed.has(sha) && pass.missed.get(sha) === local.get(sha)
+  if (known !== undefined && !missed) {
     const source = await read(known, verifyKnown)
     if (source !== null) return source
   }
+  const positive = paths.get(sha)
+  if (positive !== undefined && positive !== known) {
+    const source = await read(positive)
+    if (source !== null) return source
+    paths.delete(sha)
+  }
   // An unknown SHA must not force a full local inventory before incoming work.
   // A ledger or positive hint gives the bounded search a reason to run.
-  if (known !== undefined) {
+  if (known !== undefined && !missed) {
     const work = new ScanWork({ signal })
     for await (const file of fs.list()) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
       if (size !== undefined && file.size !== size) continue
+      if (file.path === known) continue
+      const checked = pass.checked.get(file.path)
+      if (checked !== undefined && checked !== sha) continue
       const entry = indexedPaths.get(local)?.get(file.path)
       if (
         fs.trustedIndexIdentities &&
@@ -157,9 +209,14 @@ export async function localContentSource(
         entry.sha !== sha
       )
         continue
-      const source = await read(file.path)
+      if (pass.candidates >= LOCAL_REUSE_CANDIDATES || pass.bytes + file.size > LOCAL_REUSE_BYTES)
+        break
+      pass.candidates++
+      pass.bytes += file.size
+      const source = await read(file.path, true, file.size)
       if (source !== null) return source
     }
+    pass.missed.set(sha, local.get(sha))
   }
   // Recovery payloads intentionally stay out of the ordinary filesystem listing.
   // Their durable owner summary supplies candidates without exposing private files.
@@ -190,11 +247,6 @@ export async function bytesFor(
   size?: number,
   signal?: AbortSignal
 ): Promise<Uint8Array | null> {
-  const entry = local.get(sha)
-  if (entry !== undefined) {
-    const bytes = await readLocal(fs, entry, sha, hash)
-    if (bytes !== null) return bytes
-  }
   const source = await localContentSource(fs, sha, local, hash, size, signal)
   if (source !== null) {
     let closed = false
@@ -276,26 +328,6 @@ export function resultProblem(result: CommitOpResult): string | null {
   if (result.status !== 'conflict') return null
   const copy = pathProblem(result.conflict_path)
   return copy === null ? null : `${copy}: ${result.conflict_path}`
-}
-
-/** The bytes an entry's file still holds, if they really are the ones asked for. */
-async function readLocal(
-  fs: FileSystem,
-  entry: StateEntry,
-  sha: string,
-  hash: (bytes: Uint8Array) => Promise<string>
-): Promise<Uint8Array | null> {
-  try {
-    const have = await fs.stat(entry.path)
-    if (have === null) return null
-    const bytes = await fs.read(entry.path)
-    return (await hash(bytes)) === sha ? bytes : null
-  } catch (error) {
-    if (error instanceof EngineError && error.code !== 'io') throw error
-    if (error instanceof Error && error.name === 'AbortError') throw error
-    // The file went between the state and the read: the server still has the bytes.
-    return null
-  }
 }
 
 /**

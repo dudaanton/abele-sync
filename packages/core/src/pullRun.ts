@@ -185,6 +185,7 @@ function newest(changes: ChangeItem[]): ChangeItem[] {
 
 /** One run of the puller: the adapters, the options and the report it is filling in. */
 export class Puller {
+  private localReuseIndex?: Map<string, StateEntry>
   private readonly hash: (bytes: Uint8Array) => Promise<string>
   /** Where a taken change is put onto the disk; see `pullPlace.ts`. */
   private readonly placer: PullPlacer
@@ -837,7 +838,7 @@ export class Puller {
       this.firstHeld = this.holds.earliest()
       return
     }
-    const local = await shaIndex(this.state)
+    const local = (this.localReuseIndex ??= await shaIndex(this.state))
     const budget = this.opts.prefetchBytes ?? DEFAULT_PREFETCH_BYTES
     // Streaming stages retain chunks under the shared transfer budget, not a
     // whole prefetched body. A zero prefetch budget must not serialize stages.

@@ -84,11 +84,13 @@ export function previousBytesForRename(
   client: Pick<EngineClient, 'getBlob'>,
   fs: FileSystem,
   entry: StateEntry,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  local = new Map<string, StateEntry>()
 ): Promise<Uint8Array | null> {
   // The lost path itself may be gone, but its ledger SHA is still a bounded
   // search hint for a verified copy elsewhere on this disk.
-  return bytesFor(client, fs, entry.sha, new Map([[entry.sha, entry]]), sha256, entry.size, signal)
+  local.set(entry.sha, entry)
+  return bytesFor(client, fs, entry.sha, local, sha256, entry.size, signal)
 }
 
 export class SyncCycle {
@@ -545,8 +547,9 @@ export class SyncCycle {
     const seen = await work.collect(reported)
     // A lost note's text is only on the server now; it is read back to tell an edited rename
     // from a delete and an unrelated create (`likeness.ts`).
+    const previousLocal = new Map<string, StateEntry>()
     const previous = (entry: StateEntry): Promise<Uint8Array | null> =>
-      previousBytesForRename(client, scanningFs, entry, this.ctx.signal?.())
+      previousBytesForRename(client, scanningFs, entry, this.ctx.signal?.(), previousLocal)
     await this.scanWork(
       () => client.scanLocal?.(scanningFs, this.ctx.signal?.(), reported) ?? Promise.resolve()
     )

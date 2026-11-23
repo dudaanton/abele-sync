@@ -4,6 +4,86 @@ import { EngineError } from '../../src/errors.js'
 import type { FileSystem } from '../../src/fs.js'
 import { encodeText, MemoryFileSystem, sha256, type VaultClient } from '../legacy/index.js'
 
+it('downloads verified server bytes when the reuse candidate budget is exhausted', async () => {
+  const fs = new MemoryFileSystem(),
+    bytes = encodeText('wanted'),
+    sha = await sha256(bytes)
+  for (let i = 0; i < 40; i++) await fs.writeAtomic(`other-${i}.md`, encodeText('other!'), 1)
+  await fs.writeAtomic('last.md', bytes, 1)
+  const getBlob = vi.fn(async () => bytes)
+  const local = new Map([
+    [
+      sha,
+      {
+        path: 'gone.md',
+        wirePath: 'gone.md',
+        fileId: 'f',
+        versionId: 'v',
+        sha,
+        size: bytes.length,
+        mtime: 1,
+      },
+    ],
+  ])
+  expect(await bytesFor({ getBlob }, fs, sha, local, sha256, bytes.length)).toEqual(bytes)
+  expect(getBlob).toHaveBeenCalledOnce()
+  // A new installation is a positive hint despite this pass's earlier miss.
+  local.set(sha, { ...local.get(sha)!, path: 'last.md', wirePath: 'last.md', versionId: 'v2' })
+  expect(await bytesFor({ getBlob }, fs, sha, local, sha256, bytes.length)).toEqual(bytes)
+  expect(getBlob).toHaveBeenCalledOnce()
+})
+
+it.each([1, 1024 * 1024])(
+  'bounds and memoizes fallback candidate proofs per pass (%s bytes)',
+  async (size) => {
+    const fs = new MemoryFileSystem(),
+      bytes = new Uint8Array(size),
+      sha = await sha256(bytes),
+      local = new Map([
+        [
+          sha,
+          {
+            path: 'missing.md',
+            wirePath: 'missing.md',
+            fileId: 'f',
+            versionId: 'v',
+            sha,
+            size,
+            mtime: 1,
+          },
+        ],
+      ])
+    const other = new Uint8Array(size).fill(1)
+    for (let i = 0; i < 100; i++) await fs.writeAtomic(`candidate-${i}.md`, other, 1)
+    let reads = 0,
+      readBytes = 0
+    const read = fs.read.bind(fs)
+    fs.read = async (path) => {
+      const data = await read(path)
+      reads++
+      readBytes += data.length
+      return data
+    }
+    expect(await localContentSource(fs, sha, local, sha256, size)).toBeNull()
+    expect(reads).toBeLessThanOrEqual(32)
+    expect(readBytes).toBeLessThanOrEqual(16 * 1024 * 1024)
+    const before = reads
+    expect(await localContentSource(fs, sha, local, sha256, size)).toBeNull()
+    expect(reads).toBe(before)
+    // A new pass may discover a copy created after the previous pass's miss.
+    await fs.remove('candidate-0.md')
+    await fs.writeAtomic('found.md', bytes, 2)
+    const list = fs.list.bind(fs)
+    fs.list = async function* () {
+      yield (await fs.stat('found.md'))!
+      for await (const info of list()) if (info.path !== 'found.md') yield info
+    }
+    const source = await localContentSource(fs, sha, new Map(local), sha256, size)
+    expect(source).not.toBeNull()
+    await source?.close()
+  }
+)
+
 it('hashes local bytes even when the stat before reading matched the ledger', async () => {
   const fs = new MemoryFileSystem()
   const original = encodeText('original'),
