@@ -8,6 +8,8 @@ import {
   MemoryFileSystem,
   MemoryStateStore,
   pull,
+  push,
+  scan,
   sha256,
 } from '../../src/index.js'
 import type { EngineClient } from '../../src/engineClient.js'
@@ -24,6 +26,67 @@ async function withHost(host: 'memory' | 'node', run: (fs: FileSystem) => Promis
     await rm(root, { recursive: true, force: true })
   }
 }
+
+for (const host of ['memory', 'node'] as const)
+  it.each(['receipt', 'no-receipt', 'new-source', 'changed-copy'] as const)(
+    `retires only proven untracked conflict residue before publishing a fresh create (${host}, %s)`,
+    async (scenario) =>
+      withHost(host, async (fs) => {
+        const state = new MemoryStateStore(),
+          bytes = new TextEncoder().encode('unsent edit'),
+          sha = await sha256(bytes),
+          copy = 'f4 (Conflicted copy Test).md'
+        await fs.writeAtomic('f4.md', bytes, 2)
+        await fs.writeAtomic(copy, bytes, 2)
+        const source = await captureConflictSource(fs, 'f4.md', sha, bytes.length, sha256)
+        if (scenario !== 'no-receipt')
+          await markConflictResidue(fs, state, source!, copy, 'copy', sha256)
+        // Installation/ownership arrives after the destructive feed event has
+        // passed. There will be no further delete/move to trigger pull cleanup.
+        await state.put({
+          path: copy,
+          wirePath: copy,
+          fileId: 'copy',
+          versionId: 'v1',
+          sha,
+          size: bytes.length,
+          mtime: 2,
+        })
+        await state.setCursor(6)
+        if (scenario === 'new-source') {
+          await fs.remove('f4.md')
+          await fs.writeAtomic('f4.md', bytes, 2)
+        }
+        if (scenario === 'changed-copy')
+          await fs.writeAtomic(copy, new TextEncoder().encode('newer bytes'), 3)
+        const found = await scan(fs, state, { excluded: () => false })
+        let creates = 0
+        const client = {
+          hasBlob: async () => true,
+          commitRaw: async (ops: Array<{ op: string; path?: string }>) => {
+            creates += ops.filter((op) => op.op === 'create').length
+            return {
+              replayed: false,
+              body: {
+                head_seq: 6,
+                results: ops.map(() => ({
+                  status: 'rejected',
+                  code: 'not_found',
+                  message: 'existing conflict outcome unavailable',
+                })),
+              },
+            }
+          },
+        } as unknown as EngineClient
+        await push(client, fs, state, found, { expected: new ExpectedWrites() })
+        expect(creates).toBe(scenario === 'receipt' ? 0 : 1)
+        if (scenario === 'receipt') expect(await fs.stat('f4.md')).toBeNull()
+        else expect(await fs.read('f4.md')).toEqual(bytes)
+        expect(await fs.read(copy)).toEqual(
+          scenario === 'changed-copy' ? new TextEncoder().encode('newer bytes') : bytes
+        )
+      })
+  )
 
 for (const host of ['memory', 'node'] as const)
   it(`settles a deleted untracked path whose bytes are already an owned conflict copy (${host})`, async () =>

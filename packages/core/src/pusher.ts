@@ -37,7 +37,11 @@ import { rejectedOp } from './pushRefusal.js'
 import { requestReconciliation } from './reconciliation.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
-import { captureConflictSource, markConflictResidue } from './conflictResidue.js'
+import {
+  captureConflictSource,
+  markConflictResidue,
+  retireConflictResidue,
+} from './conflictResidue.js'
 export { batches } from './pushBatches.js'
 
 /**
@@ -220,7 +224,29 @@ export async function push(
   const sources = sourcesFromScan(fs, scan, state)
   const scheduling = scanScheduling(state)
   const work = new ScanWork({ ...scheduling, signal: opts.signal ?? scheduling.signal })
-  const preferred = await preferring(scan.ops, opts.prefer, work)
+  const fresh: CommitOp[] = []
+  for (const op of scan.ops) {
+    await work.step()
+    checkCancellation(opts.signal)
+    // The conflict copy may only become owned after the old identity's delete
+    // has passed. Do not submit its proven leftover source as a new create.
+    // The receipt check requires an untracked source (any ledger owner holds it).
+    if (
+      op.op === 'create' &&
+      (await retireConflictResidue(
+        fs,
+        state,
+        scan.diskPaths.get(op.path) ?? op.path,
+        '',
+        opts.hash ?? sha256
+      ))
+    ) {
+      await opts.retries?.succeeded(op.path, 'push')
+      continue
+    }
+    fresh.push(op)
+  }
+  const preferred = await preferring(fresh, opts.prefer, work)
   const all = await batches(await pusher.sendable(preferred), work)
   const progress = opts.onProgress
   if (progress !== undefined) {
