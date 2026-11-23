@@ -64,6 +64,47 @@ async function fixture(fs: FileSystem) {
 }
 const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
 
+it.each(['later-edit', 'same-stat', 'submitted', 'uncaptured'] as const)(
+  'handles a mixed edited/deleted-create journal conservatively (%s)',
+  async (mode) => {
+    const fs = new MemoryFileSystem(),
+      { state, journal } = await fixture(fs)
+    const edited = {
+      ...journal.ops[1]!,
+      path: 'edited.bin',
+      sha: await sha256(encodeText('prior')),
+      size: 5,
+      mtime: 1,
+      op: 'create' as const,
+    }
+    journal.ops.push(edited)
+    journal.conflictSources!.push({
+      op: JSON.stringify(edited),
+      source: { path: edited.path, sha: edited.sha, size: 5, mtime: 1, identity: 'captured-edit' },
+    })
+    if (mode === 'submitted') journal.commitAttempted = true
+    if (mode === 'uncaptured') journal.conflictSources = []
+    await fs.writeAtomic(edited.path, encodeText('latest edit'), mode === 'same-stat' ? 1 : 2)
+    await state.setJournal(journal)
+    const recovery = fenceRestoredJournal(state, 11, fs, undefined, client)
+    if (mode === 'later-edit') {
+      await recovery
+      expect(await state.getJournal()).toBeNull()
+      expect((await readReconciliation(state))?.phase).toBe('requested')
+      const archived = JSON.parse(
+        (await state.getMeta((await state.metadataKeys('reconciliation-journal:'))[0]!))!
+      )
+      expect(archived.ops).toEqual([journal.ops[0], edited])
+      expect(await fs.stat('unsent.bin')).toBeNull()
+    } else {
+      await expect(recovery).rejects.toThrow('unsent bytes')
+      expect(await state.getJournal()).toEqual(journal)
+    }
+    expect(await fs.read(edited.path)).toEqual(encodeText('latest edit'))
+    expect(await fs.read('N.bin')).toEqual(encodeText('old'))
+  }
+)
+
 it.each([
   'local-copy',
   'server-copy',

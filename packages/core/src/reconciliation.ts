@@ -107,7 +107,11 @@ async function supersededCreates(
     const path = op.op === 'create' ? op.path : (await state.byFileId(op.file_id))?.path
     if (!path) return false
     if ((await fs.stat(path)) !== null) {
-      if ((await freshFingerprintFile(fs, path, sha256)).sha !== op.sha) return false
+      if (
+        (await freshFingerprintFile(fs, path, sha256)).sha !== op.sha &&
+        (op.op !== 'create' || !(await recoverableEditedCreate(state, journal, op, fs, client)))
+      )
+        return false
       continue
     }
     if (
