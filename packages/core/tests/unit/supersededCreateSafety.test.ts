@@ -64,6 +64,57 @@ async function fixture(fs: FileSystem) {
 }
 const client = { hasBlob: async () => false, versions: async () => [] } as unknown as EngineClient
 
+it.each([
+  'local-copy',
+  'server-copy',
+  'unrecoverable',
+  'cached-copy',
+  'uncertain',
+  'submitted',
+  'probe-race',
+] as const)(
+  'reconciles an edited unsent create only when its old payload remains recoverable (%s)',
+  async (mode) => {
+    const fs: FileSystem = new MemoryFileSystem(),
+      { state, journal, bytes } = await fixture(fs)
+    await fs.writeAtomic('unsent.bin', encodeText('latest edit'), 2)
+    if (mode === 'local-copy' || mode === 'probe-race') await fs.writeAtomic('copy.bin', bytes, 1)
+    if (mode === 'uncertain') journal.conflictSources = undefined
+    if (mode === 'submitted') journal.commitAttempted = true
+    await state.setJournal(journal)
+    if (mode === 'cached-copy') {
+      await fs.writeAtomic('copy.bin', encodeText('other!'), 1)
+      fs.fingerprint = async () => ({
+        sha: await sha256(bytes),
+        size: bytes.length,
+        mtime: 1,
+        generation: 'cached',
+      })
+    }
+    const recoveryClient = {
+      ...client,
+      hasBlob: async () => ['server-copy', 'uncertain', 'submitted'].includes(mode),
+      versions: async () => {
+        if (mode === 'probe-race') await fs.writeAtomic('copy.bin', encodeText('other!'), 1)
+        return []
+      },
+    } as EngineClient
+    const recovery = fenceRestoredJournal(state, 11, fs, undefined, recoveryClient)
+    if (mode === 'local-copy' || mode === 'server-copy') {
+      await recovery
+      expect(await state.getJournal()).toBeNull()
+      expect(await state.getMeta(`reconciliation-journal:${journal.idempotencyKey}`)).toBe(
+        JSON.stringify(journal)
+      )
+    } else {
+      await expect(recovery).rejects.toThrow('unsent bytes')
+      expect(await state.getJournal()).toEqual(journal)
+    }
+    expect(await fs.read('unsent.bin')).toEqual(encodeText('latest edit'))
+    expect(await fs.read('N.bin')).toEqual(encodeText('old'))
+  }
+)
+
 it.each(['single', 'with-missing-create'] as const)(
   'preserves a journal whose present payload only matches a cached hash (%s)',
   async (mode) => {

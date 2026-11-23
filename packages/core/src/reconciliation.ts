@@ -17,6 +17,51 @@ import { authoredJournal } from './journalOrigin.js'
 import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { retentionSnapshot } from './removalRetention.js'
 
+async function currentUnsubmittedJournal(state: StateStore, journal: Journal): Promise<boolean> {
+  const age = Date.now() - Date.parse(journal.startedAt)
+  return (
+    journal.commitAttempted === false &&
+    journal.origin !== undefined &&
+    Number.isFinite(age) &&
+    age >= 0 &&
+    age < 86400000 &&
+    journal.origin.cursor === (await state.getCursor()) &&
+    journal.origin.generation === ((await state.getMeta?.('server-restore-generation')) ?? null)
+  )
+}
+
+/** A later edit supersedes this unsubmitted create, but archiving the journal
+ * is safe only if its exact earlier payload still exists independently. This
+ * grants no delete/move authority and never replaces the user's current bytes. */
+async function recoverableEditedCreate(
+  state: StateStore,
+  journal: Journal,
+  op: Extract<Journal['ops'][number], { op: 'create' }>,
+  fs: FileSystem,
+  client?: EngineClient
+): Promise<false | { path: string | null }> {
+  if (
+    !(await currentUnsubmittedJournal(state, journal)) ||
+    !journal.conflictSources?.some(
+      (row) =>
+        row.op === JSON.stringify(op) &&
+        row.source.path === op.path &&
+        row.source.sha === op.sha &&
+        row.source.size === op.size
+    ) ||
+    (await fs.stat(op.path)) === null
+  )
+    return false
+  if (client && (await client.hasBlob(op.sha))) return { path: null }
+  if (!fs.listRecoveryFiles) return false
+  for await (const file of fs.listRecoveryFiles()) {
+    if (file.path === op.path || file.size !== op.size) continue
+    const proof = await freshFingerprintFile(fs, file.path, sha256)
+    if (proof.size === op.size && proof.sha === op.sha) return { path: file.path }
+  }
+  return false
+}
+
 /** A deleted, never-submitted create is superseded intent, not lost user content.
  * Never infer this from missing bytes alone: old/uncertain journals remain fenced. */
 async function supersededCreates(
@@ -210,21 +255,36 @@ export async function fenceRestoredJournal(
   }
   if (!reconciliation || reconciliation.phase === 'complete') return
   if (!state.setMeta) throw new Error('cannot preserve a restored publication journal')
+  const payloads: { path: string; sha: string; size: number }[] = []
+  let editedCreate = false
   for (const op of journal.ops) {
     if (op.op !== 'create' && op.op !== 'modify') continue
     const path = op.op === 'create' ? op.path : (await state.byFileId(op.file_id))?.path
-    let recoverable = false
+    let recoverable = false,
+      observedDifferent = false,
+      payloadPath = path
     if (fs && path) {
       try {
-        recoverable = (await freshFingerprintFile(fs, path, sha256)).sha === op.sha
+        const proof = await freshFingerprintFile(fs, path, sha256)
+        recoverable = proof.sha === op.sha && proof.size === op.size
+        observedDifferent = !recoverable
       } catch {
         // The ledger and exact journal stay intact for operator recovery.
+      }
+    }
+    if (observedDifferent && fs && op.op === 'create') {
+      const proof = await recoverableEditedCreate(state, journal, op, fs, client)
+      recoverable = proof !== false
+      if (proof) {
+        editedCreate = true
+        payloadPath = proof.path ?? undefined
       }
     }
     if (!recoverable)
       throw new Error(
         'restored mixed publication has unsent bytes missing or changed on disk; journal preserved, manual recovery required'
       )
+    if (payloadPath) payloads.push({ path: payloadPath, sha: op.sha, size: op.size })
   }
   let alreadyDeleted = 0
   const generation = (await state.getMeta?.('server-restore-generation')) ?? 'legacy'
@@ -239,6 +299,16 @@ export async function fenceRestoredJournal(
       // Read evidence only: never replay ambiguous destructive intent to discover a receipt.
       if (history[0]?.op === 'delete' && history[1]?.version_id === op.base_version_id)
         alreadyDeleted++
+    }
+  // New server probes must not invalidate an earlier local-copy proof. Recheck
+  // all local payloads after ALL probes, including the destructive history reads.
+  if (editedCreate && fs)
+    for (const payload of payloads) {
+      const proof = await freshFingerprintFile(fs, payload.path, sha256)
+      if (proof.sha !== payload.sha || proof.size !== payload.size)
+        throw new Error(
+          'restored mixed publication has unsent bytes missing or changed on disk; journal preserved, manual recovery required'
+        )
     }
   await transact(state, async (tx) => {
     await tx.setMeta!(`reconciliation-journal:${journal.idempotencyKey}`, JSON.stringify(journal))
