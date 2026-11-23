@@ -49,6 +49,12 @@ export class SettlingFileSystem implements FileSystem, PathMatcher {
   /** Present only when the adapter watches, so the engine's `fs.watch !== undefined` is honest. */
   readonly watch?: (cb: (paths: string[]) => void) => () => void
   readonly pathKey?: FileSystem['pathKey']
+  readonly trustedIndexIdentities?: FileSystem['trustedIndexIdentities']
+  readonly trustedPathCandidates?: FileSystem['trustedPathCandidates']
+  readonly listRecoveryFiles?: FileSystem['listRecoveryFiles']
+  readonly verifiedInstallation?: FileSystem['verifiedInstallation']
+  readonly boundedReadAvailable?: FileSystem['boundedReadAvailable']
+  readonly fingerprintAfterAcceptance?: FileSystem['fingerprintAfterAcceptance']
   readonly [pathAdmission]?: FileSystem[typeof pathAdmission]
   readonly openRead?: FileSystem['openRead']
   readonly fingerprint?: FileSystem['fingerprint']
@@ -70,6 +76,13 @@ export class SettlingFileSystem implements FileSystem, PathMatcher {
   readonly removeDirectory?: FileSystem['removeDirectory']
 
   constructor(private readonly disk: SettleableFileSystem) {
+    this.trustedIndexIdentities = disk.trustedIndexIdentities
+    this.trustedPathCandidates = disk.trustedPathCandidates
+    if (disk.listRecoveryFiles) this.listRecoveryFiles = disk.listRecoveryFiles.bind(disk)
+    if (disk.verifiedInstallation) this.verifiedInstallation = disk.verifiedInstallation.bind(disk)
+    if (disk.boundedReadAvailable) this.boundedReadAvailable = disk.boundedReadAvailable.bind(disk)
+    if (disk.fingerprintAfterAcceptance)
+      this.fingerprintAfterAcceptance = disk.fingerprintAfterAcceptance.bind(disk)
     if (disk[pathAdmission]) this[pathAdmission] = disk[pathAdmission].bind(disk)
     if (disk.pathKey) this.pathKey = disk.pathKey.bind(disk)
     const watch = disk.watch
