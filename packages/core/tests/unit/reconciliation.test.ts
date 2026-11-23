@@ -43,6 +43,7 @@ const all = { excluded: () => false }
 for (const scenario of [
   'absent',
   'changed',
+  'same-stat-change',
   'legacy',
   'attempted',
   'generation',
@@ -52,7 +53,7 @@ for (const scenario of [
   'old',
   'stage',
 ] as const) {
-  it(`recovers only proven unsubmitted deleted creates: ${scenario}`, async () => {
+  it(`recovers only proven superseded unsubmitted creates: ${scenario}`, async () => {
     const { fs, state } = await fixture()
     const create = {
       op: 'create' as const,
@@ -93,14 +94,15 @@ for (const scenario of [
     // Recreated source prevents the ordinary authored-journal shortcut.
     await fs.writeAtomic('moved.bin', encodeText('old'), 10)
     if (scenario === 'changed') await fs.writeAtomic(create.path, encodeText('edited'), 20)
+    if (scenario === 'same-stat-change') await fs.writeAtomic(create.path, encodeText('edited'), 1)
     if (scenario === 'copy') await fs.writeAtomic('copy.bin', encodeText('unsent'), 20)
     await state.setJournal(journal)
     const client = { hasBlob: async () => scenario === 'uploaded' } as unknown as EngineClient
-    if (scenario === 'absent') {
+    if (scenario === 'absent' || scenario === 'changed') {
       await fenceRestoredJournal(state, 11, fs, undefined, client)
       const recovered = await state.getJournal()
-      // The remaining move still has a recreated source: prune the create, then
-      // archive/reconcile the move exactly as without the superseded create.
+      // Product rule: a later authored local edit supersedes an unsubmitted
+      // create too. Archive/reconcile the recreated-source move, never replay it.
       expect(recovered).toBeNull()
       expect((await readReconciliation(state))?.phase).toBe('requested')
       // Restart after pruning/archival must not resurrect publication authority.
@@ -114,7 +116,8 @@ for (const scenario of [
     }
     expect(await fs.read('N.bin')).toEqual(encodeText('old'))
     expect(await fs.read('moved.bin')).toEqual(encodeText('old'))
-    if (scenario === 'changed') expect(await fs.read(create.path)).toEqual(encodeText('edited'))
+    if (scenario === 'changed' || scenario === 'same-stat-change')
+      expect(await fs.read(create.path)).toEqual(encodeText('edited'))
   })
 }
 

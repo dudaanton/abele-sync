@@ -30,36 +30,53 @@ async function currentUnsubmittedJournal(state: StateStore, journal: Journal): P
   )
 }
 
-/** A later edit supersedes this unsubmitted create, but archiving the journal
- * is safe only if its exact earlier payload still exists independently. This
- * grants no delete/move authority and never replaces the user's current bytes. */
+/** Archiving grants no delete/move authority and never replaces current bytes.
+ * Preserve an independently available old payload, or a proven later local
+ * version of a recent authored, never-submitted create. */
 async function recoverableEditedCreate(
   state: StateStore,
   journal: Journal,
   op: Extract<Journal['ops'][number], { op: 'create' }>,
   fs: FileSystem,
   client?: EngineClient
-): Promise<false | { path: string | null }> {
+): Promise<false | { path: string | null; current?: { sha: string; size: number } }> {
+  const source = journal.conflictSources?.find(
+    (row) =>
+      row.op === JSON.stringify(op) &&
+      row.source.path === op.path &&
+      row.source.sha === op.sha &&
+      row.source.size === op.size
+  )?.source
   if (
     !(await currentUnsubmittedJournal(state, journal)) ||
-    !journal.conflictSources?.some(
-      (row) =>
-        row.op === JSON.stringify(op) &&
-        row.source.path === op.path &&
-        row.source.sha === op.sha &&
-        row.source.size === op.size
-    ) ||
+    !source ||
     (await fs.stat(op.path)) === null
   )
     return false
   if (client && (await client.hasBlob(op.sha))) return { path: null }
-  if (!fs.listRecoveryFiles) return false
-  for await (const file of fs.listRecoveryFiles()) {
-    if (file.path === op.path || file.size !== op.size) continue
-    const proof = await freshFingerprintFile(fs, file.path, sha256)
-    if (proof.size === op.size && proof.sha === op.sha) return { path: file.path }
-  }
-  return false
+  if (fs.listRecoveryFiles)
+    for await (const file of fs.listRecoveryFiles()) {
+      if (file.path === op.path || file.size !== op.size) continue
+      const proof = await freshFingerprintFile(fs, file.path, sha256)
+      if (proof.size === op.size && proof.sha === op.sha) return { path: file.path }
+    }
+  // With recent same-generation authorship and no attempted submission, a
+  // physically different, later local version supersedes the captured create.
+  // No engine action discarded the old bytes: the local writer replaced them.
+  // Same-stat/older replacements remain ambiguous and retain the refusal.
+  const before = await fs.stat(op.path)
+  if (!source.identity || !before || before.mtime <= source.mtime) return false
+  const current = await freshFingerprintFile(fs, op.path, sha256)
+  const after = await fs.stat(op.path)
+  if (
+    current.sha === op.sha ||
+    current.size !== before.size ||
+    after?.size !== before.size ||
+    after.mtime !== before.mtime ||
+    after.ctime !== before.ctime
+  )
+    return false
+  return { path: op.path, current }
 }
 
 /** A deleted, never-submitted create is superseded intent, not lost user content.
@@ -262,7 +279,8 @@ export async function fenceRestoredJournal(
     const path = op.op === 'create' ? op.path : (await state.byFileId(op.file_id))?.path
     let recoverable = false,
       observedDifferent = false,
-      payloadPath = path
+      payloadPath = path,
+      payload = { sha: op.sha, size: op.size }
     if (fs && path) {
       try {
         const proof = await freshFingerprintFile(fs, path, sha256)
@@ -278,13 +296,14 @@ export async function fenceRestoredJournal(
       if (proof) {
         editedCreate = true
         payloadPath = proof.path ?? undefined
+        payload = proof.current ?? payload
       }
     }
     if (!recoverable)
       throw new Error(
         'restored mixed publication has unsent bytes missing or changed on disk; journal preserved, manual recovery required'
       )
-    if (payloadPath) payloads.push({ path: payloadPath, sha: op.sha, size: op.size })
+    if (payloadPath) payloads.push({ path: payloadPath, ...payload })
   }
   let alreadyDeleted = 0
   const generation = (await state.getMeta?.('server-restore-generation')) ?? 'legacy'

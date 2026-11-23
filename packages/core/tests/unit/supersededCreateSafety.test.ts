@@ -72,12 +72,15 @@ it.each([
   'uncertain',
   'submitted',
   'probe-race',
+  'later-edit',
 ] as const)(
-  'reconciles an edited unsent create only when its old payload remains recoverable (%s)',
+  'reconciles an edited unsent create only with recoverable bytes or a later authored version (%s)',
   async (mode) => {
     const fs: FileSystem = new MemoryFileSystem(),
       { state, journal, bytes } = await fixture(fs)
-    await fs.writeAtomic('unsent.bin', encodeText('latest edit'), 2)
+    // Same-stat replacements remain ambiguous. A later edit has an advancing
+    // source timestamp within this recent, never-submitted authored journal.
+    await fs.writeAtomic('unsent.bin', encodeText('latest edit'), mode === 'later-edit' ? 2 : 1)
     if (mode === 'local-copy' || mode === 'probe-race') await fs.writeAtomic('copy.bin', bytes, 1)
     if (mode === 'uncertain') journal.conflictSources = undefined
     if (mode === 'submitted') journal.commitAttempted = true
@@ -100,7 +103,7 @@ it.each([
       },
     } as EngineClient
     const recovery = fenceRestoredJournal(state, 11, fs, undefined, recoveryClient)
-    if (mode === 'local-copy' || mode === 'server-copy') {
+    if (mode === 'local-copy' || mode === 'server-copy' || mode === 'later-edit') {
       await recovery
       expect(await state.getJournal()).toBeNull()
       expect(await state.getMeta(`reconciliation-journal:${journal.idempotencyKey}`)).toBe(
