@@ -38,7 +38,15 @@ function wrapState(state, method, where) {
       return work(tx)
     })
 }
-if (cut === 'scan') wrap(vault.fs, 'fingerprint', 'after')
+// The scan reads the bytes themselves; it is over a file once it has checked it unchanged.
+if (cut === 'scan') {
+  const openRead = vault.fs.openRead.bind(vault.fs)
+  vault.fs.openRead = async (...args) => {
+    const source = await openRead(...args)
+    if (args[0] === 'note.md') wrap(source, 'assertUnchanged', 'after')
+    return source
+  }
+}
 if (cut === 'upload') wrap(vault.client, 'putBlobSource', 'after')
 if (cut === 'upload-read' || cut === 'upload-second-pass') {
   const original = vault.client.putBlobSource.bind(vault.client)
