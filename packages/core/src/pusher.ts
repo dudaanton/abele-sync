@@ -26,7 +26,9 @@ import {
   currentHead,
   keepCopy,
   moveToCopy,
+  noteCopyMove,
   outcomeUnavailable,
+  settleCopyMove,
 } from './conflictCopy.js'
 import { sha256 } from './hash.js'
 import type { ScanFilter, ScanResult } from './scanner.js'
@@ -1084,11 +1086,14 @@ class Pusher {
       if (head === null || touchesDeferred(this.opts.defer, head.path)) return null
       if (head.sha !== op.sha) {
         if (this.opts.filter?.excluded(head.path, head.size)) {
-          // The head is more than this device syncs, so its path is left empty here. Without
-          // the entry first: cut off in between, the file is sent as a new one.
-          await this.state.delete(entry.path)
-          const copy = await moveToCopy(this.client, this.fs, this.opts.filter, source)
-          this.opts.log?.(`${said}; the text here is now ${copy ?? path}`)
+          // The head is more than this device syncs, so its path is left empty here. The entry
+          // goes only once the file has: one that stays keeps its history and is asked about again.
+          await moveToCopy(this.client, this.fs, this.opts.filter, source, (copy) =>
+            noteCopyMove(this.state, entry, copy)
+          )
+          const copy = await settleCopyMove(this.fs, this.state)
+          if (copy === null) return null
+          this.opts.log?.(`${said}; the text here is now ${copy}`)
           return 'moved'
         }
         const copy = await keepCopy(this.client, this.fs, this.opts.filter, source)
@@ -1108,7 +1113,8 @@ class Pusher {
       checkCancellation(this.opts.signal)
       if (!(error instanceof ConflictCopyError) && !isFileFailure(error)) throw error
       this.opts.log?.(`push: ${wirePath}: no copy could be kept: ${(error as Error).message}`)
-      return null
+      // A move that failed late may have been made all the same.
+      return (await settleCopyMove(this.fs, this.state)) === null ? null : 'moved'
     }
   }
 

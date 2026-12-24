@@ -38,6 +38,7 @@ import { recoverPendingPullWrites } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
+import { settleCopyMove } from './conflictCopy.js'
 import { FINAL_REFUSALS } from './pushRecord.js'
 import { GENERATION_KEY, MEMBERS_KEY, RECONCILING_KEY } from './restoreGeneration.js'
 import {
@@ -324,6 +325,8 @@ export class SyncCycle {
     }
     if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
     await fs.recoverConditionalFiles?.()
+    const copied = await settleCopyMove(fs, state)
+    if (copied !== null) log(`push: finished moving a file to its copy ${copied}`)
     await recoverPullEvictions(fs, state, this.ctx.signal?.(), this.retries, client)
     await recoverRemovals(fs, state, {
       ...this.ctx.opts.removalRetention,

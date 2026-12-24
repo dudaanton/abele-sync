@@ -4,6 +4,8 @@ import type { FileSystem } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
 import type { ScanFilter } from './scanner.js'
+import type { StateEntry, StateStore } from './state.js'
+import { transact } from './stateTransaction.js'
 import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 
 /** A copy this device cannot make: outside what it syncs, or on a host that cannot write it. */
@@ -114,11 +116,14 @@ export async function moveToCopy(
   client: EngineClient,
   fs: FileSystem,
   filter: ScanFilter | undefined,
-  source: CopySource
+  source: CopySource,
+  /** Told the name about to be taken, before the file moves to it. */
+  before?: (copy: string) => Promise<void>
 ): Promise<string | null> {
   if (!fs.conditionalFile) return null
   for (const path of copyNames(client, filter, source)) {
     if (await fs.stat(path)) continue
+    await before?.(path)
     const moved = await fs.conditionalFile({
       path: source.path,
       expected: source.content,
@@ -127,6 +132,44 @@ export async function moveToCopy(
     return moved ? path : null
   }
   return null
+}
+
+/** The move of a synced file to its copy that is under way: which entry goes once it is made. */
+const COPY_MOVE_KEY = 'conflict-copy-move'
+interface CopyMove {
+  fileId: string
+  path: string
+  copy: string
+}
+
+/** File the move of a synced file to its copy, before it is made; see `settleCopyMove`. */
+export async function noteCopyMove(
+  state: StateStore,
+  { fileId, path }: StateEntry,
+  copy: string
+): Promise<void> {
+  await state.setMeta?.(COPY_MOVE_KEY, JSON.stringify({ fileId, path, copy } satisfies CopyMove))
+}
+
+/**
+ * Let go of the entry of a file that became its own copy, once the disk shows that it did. A
+ * file still at its path keeps its entry, and with it its history. Answers the copy's path when
+ * the file is there. Run again after a stop, it finishes what was filed before the stop.
+ */
+export async function settleCopyMove(fs: FileSystem, state: StateStore): Promise<string | null> {
+  const raw = await state.getMeta?.(COPY_MOVE_KEY)
+  if (raw == null) return null
+  const { fileId, path, copy } = JSON.parse(raw) as CopyMove
+  const ours = (await state.byFileId(fileId))?.path === path
+  const left = (await fs.stat(path)) === null
+  const moved = ours && left && (await fs.stat(copy)) !== null
+  // At neither name, the disk may still be putting it back: that is looked at again.
+  if (ours && left && !moved) return null
+  await transact(state, async (tx) => {
+    if (moved) await tx.delete(path)
+    await tx.setMeta?.(COPY_MOVE_KEY, null)
+  })
+  return moved ? copy : null
 }
 
 /**

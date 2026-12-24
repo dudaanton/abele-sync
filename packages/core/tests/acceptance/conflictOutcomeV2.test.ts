@@ -181,3 +181,71 @@ it('keeps its own text as a copy when the head is more than this device syncs', 
   expect(await b.text('N.md')).toBe(long)
   await quiet()
 })
+
+const LONG = 'theirs, and a good deal longer\n'
+/** The same, up to the moment the text here is about to become the copy. */
+async function beforeTheCopy(): Promise<string> {
+  await start(true)
+  const { engine, state } = a.connection(S).binding
+  ;(engine as unknown as { opts: EngineOptions }).opts.selective.maxFileBytes = 20
+  await lose('N.md', 'deleted', async () => {
+    await a.write('N.md', 'base\n')
+    await a.sync(S)
+    await b.sync(S)
+    await b.write('N.md', LONG)
+    await b.sync(S)
+    await a.write('N.md', 'mine\n')
+  })
+  await refusedOnce('N.md')
+  return (await state.get('N.md'))!.fileId
+}
+
+it('keeps the history of a file whose move to its copy is turned down', async () => {
+  const fileId = await beforeTheCopy()
+  const { fs } = a
+  const { state } = a.connection(S).binding
+  const conditional = fs.conditionalFile.bind(fs)
+  let refused = 0
+  fs.conditionalFile = async (op) => {
+    if (op.path !== 'N.md' || op.effect.kind !== 'move') return conditional(op)
+    refused++
+    return false
+  }
+  const report = await a.sync(S)
+  expect(refused).toBe(1)
+  expect(report.push.rejected.length).toBeGreaterThan(0)
+  expect(await a.text('N.md')).toBe('mine\n')
+  expect((await state.get('N.md'))?.fileId).toBe(fileId)
+
+  fs.conditionalFile = conditional
+  vi.setSystemTime(Date.now() + 60_000)
+  for (const d of [a, b, a, b]) await d.sync(S)
+  expect(Object.values(await files(a))).toEqual(['mine\n'])
+  expect(await b.text('N.md')).toBe(LONG)
+  await quiet()
+})
+
+it.each(['before', 'after'] as const)(
+  'finishes the copy after a stop just %s the file is moved',
+  async (when) => {
+    await beforeTheCopy()
+    const { fs } = a
+    const conditional = fs.conditionalFile.bind(fs)
+    fs.conditionalFile = async (op) => {
+      if (op.path !== 'N.md' || op.effect.kind !== 'move') return conditional(op)
+      if (when === 'after') expect(await conditional(op)).toBe(true)
+      throw new Error('the app closed')
+    }
+    await expect(a.sync(S)).rejects.toThrow('the app closed')
+    fs.conditionalFile = conditional
+    await a.restart()
+    const { engine } = a.connection(S).binding
+    ;(engine as unknown as { opts: EngineOptions }).opts.selective.maxFileBytes = 20
+    vi.setSystemTime(Date.now() + 60_000)
+    for (const d of [a, b, a, b]) await d.sync(S)
+    expect(Object.values(await files(a))).toEqual(['mine\n'])
+    expect(Object.values(await files(b)).sort()).toEqual(['mine\n', LONG])
+    expect(await b.text('N.md')).toBe(LONG)
+    await quiet()
+  }
+)
