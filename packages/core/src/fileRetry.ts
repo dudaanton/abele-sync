@@ -50,6 +50,7 @@ export function isFileFailure(error: unknown): boolean {
  * the journal retains uncertain commits; this table never advances a cursor. */
 export class FileRetries {
   private rows = new Map<string, WaitingFile>()
+  private readonly askedAgain = new Set<string>()
   constructor(
     private readonly state: StateStore,
     private readonly now: () => number,
@@ -182,6 +183,19 @@ export class FileRetries {
   has(path: string, phase?: RetryPhase): boolean {
     const row = this.rows.get(path)
     return row !== undefined && (!phase || row.phase === phase)
+  }
+  /**
+   * Whether a recovery that used up its attempts gets one more. Each start asks once: what stood
+   * in the way may be gone, or be something this build knows how to settle.
+   */
+  retriesAtStart(path: string): boolean {
+    const row = this.rows.get(path)
+    if (row?.phase !== 'recovery' || !row.quarantined || row.attempts < 3) return false
+    if (this.askedAgain.has(path)) return false
+    const at = path.lastIndexOf('/')
+    if (at >= 0 && !this.ready(path.slice(0, at))) return false
+    this.askedAgain.add(path)
+    return true
   }
   ready(path: string, phase?: RetryPhase, attempt?: string): boolean {
     const target = path

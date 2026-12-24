@@ -1,3 +1,4 @@
+import { AbeleError } from '@abele/sync-protocol'
 import { EngineError } from './errors.js'
 import { MAX_CHUNK_BYTES, type ChunkSource } from './streaming.js'
 
@@ -127,6 +128,9 @@ export function downloadSource(
           controller.signal.throwIfAborted()
           await dispose()
           if (cause instanceof EngineError && cause.code !== 'offline') throw cause
+          // An answer, not a broken connection: asked again, the server says the same.
+          if (cause instanceof AbeleError && cause.status < 500 && cause.code !== 'rate_limited')
+            throw cause
           if (attempt >= 2) throw new EngineError('offline', 'download response interrupted', cause)
         } finally {
           stopTimer()

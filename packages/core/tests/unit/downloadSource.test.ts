@@ -1,4 +1,6 @@
+import { AbeleError } from '@abele/sync-protocol'
 import { expect, it, vi } from 'vitest'
+import { downloadSource } from '../../src/downloadSource.js'
 import { Http } from '../../src/http.js'
 import {
   downloadToStage,
@@ -255,4 +257,22 @@ it('cancels stalled bodies and bounds reconnect attempts', async () => {
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('reports what the server answered instead of a broken connection', async () => {
+  let asked = 0
+  const refused = downloadSource(3, async () => {
+    asked++
+    throw new AbeleError('not_found', 'no version in this scope')
+  })
+  await expect(refused.read(0, 3)).rejects.toMatchObject({ code: 'not_found' })
+  expect(asked).toBe(1)
+  await refused.close()
+  const busy = downloadSource(3, async () => {
+    asked++
+    throw new AbeleError('rate_limited', 'later')
+  })
+  await expect(busy.read(0, 3)).rejects.toMatchObject({ code: 'offline' })
+  expect(asked).toBe(4)
+  await busy.close()
 })

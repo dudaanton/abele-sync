@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { AbeleError } from '@abele/sync-protocol'
 import {
   MemoryFileSystem,
   MemoryStateStore,
@@ -45,6 +46,52 @@ async function fixture() {
   return { fs, state, intent, base }
 }
 describe('normal-pull recovery before engine activation', () => {
+  it.each(['already moved', 'moved and then edited here', 'not moved yet'] as const)(
+    'gives up a move whose version the server no longer has (%s)',
+    async (where) => {
+      const fs = new MemoryFileSystem(),
+        state = new MemoryStateStore(),
+        bytes = new Uint8Array([1, 2, 3])
+      const base = {
+        path: 'old.bin',
+        wirePath: 'old.bin',
+        fileId: 'file',
+        versionId: 'old',
+        sha: await sha256(bytes),
+        size: 3,
+        mtime: 1,
+      }
+      const edited = where === 'moved and then edited here'
+      const at = where === 'not moved yet' ? 'old.bin' : 'new.bin'
+      const here = edited ? new Uint8Array([7]) : bytes
+      await fs.writeAtomic(at, here, edited ? 5 : 1)
+      await state.put(base)
+      const intent = {
+        fileId: 'file',
+        versionId: 'new',
+        wirePath: 'new.bin',
+        sha: 'a'.repeat(64),
+        size: 9,
+        mtime: 2,
+        target: 'new.bin',
+        from: 'old.bin',
+        base,
+      }
+      await state.setMeta('pull-write:file', JSON.stringify(intent))
+      const client = {
+        getBlob: async () => {
+          throw new AbeleError('not_found', 'no file in this scope')
+        },
+      }
+      await recoverPendingPullWrites(fs, state, ['file'], client)
+      expect(await state.getMeta('pull-write:file')).toBeNull()
+      expect(await state.byFileId('file')).toEqual(base)
+      // Its own unfinished move is undone; what somebody typed since stays where it is.
+      const kept = edited ? 'new.bin' : 'old.bin'
+      expect(await fs.read(kept)).toEqual(here)
+      expect(await fs.stat(kept === 'old.bin' ? 'new.bin' : 'old.bin')).toBeNull()
+    }
+  )
   it.each([false, true])(
     'adopts an installed stage without replaying it when no streaming client is available (buffered=%s)',
     async (buffered) => {

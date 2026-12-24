@@ -169,6 +169,32 @@ it('quarantines only the recovery record after three failed attempts', async () 
   expect(retries.ready('broken.bin')).toBe(true)
 })
 
+it('asks a recovery that used up its attempts once more at each start, and only once', async () => {
+  const state = new MemoryStateStore()
+  let now = 0
+  const start = async () => {
+    const retries = new FileRetries(
+      state,
+      () => now,
+      () => {}
+    )
+    await retries.load()
+    return retries
+  }
+  await state.setMeta('pull-write:file', JSON.stringify({ wirePath: 'broken.bin' }))
+  const first = await start()
+  for (let n = 0; n < 3; n++, now += 300000)
+    await first.failed('broken.bin', 'recovery', new Error('record cannot settle'))
+  const next = await start()
+  expect(next.ready('broken.bin')).toBe(false)
+  expect(next.retriesAtStart('broken.bin')).toBe(true)
+  await next.failed('broken.bin', 'recovery', new Error('still cannot settle'))
+  await next.load()
+  expect(next.retriesAtStart('broken.bin')).toBe(false)
+  expect(next.retriesAtStart('healthy.bin')).toBe(false)
+  expect((await start()).retriesAtStart('broken.bin')).toBe(true)
+})
+
 it('does not infer a delete from an absent file awaiting recovery', async () => {
   const fs = new MemoryFileSystem(),
     state = new MemoryStateStore()

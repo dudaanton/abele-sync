@@ -1,4 +1,4 @@
-import { normalisePath, validatePath, type ChangeItem } from '@abele/sync-protocol'
+import { AbeleError, normalisePath, validatePath, type ChangeItem } from '@abele/sync-protocol'
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
@@ -103,6 +103,20 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
     throw new ExternalStateError('recovery-required', { cause })
   }
 }
+/** Put a file back where it was before an unfinished pull moved it. True when it is there. */
+async function undoMove(fs: FileSystem, { from, target, base }: Intent): Promise<boolean> {
+  if (from === null || (await fs.stat(from)) !== null || (await fs.stat(target)) === null)
+    return true
+  if (base === null) return false
+  const { sha, size, mtime } = base
+  return (
+    (await fs.conditionalFile?.({
+      path: target,
+      expected: { sha, size, mtime },
+      effect: { kind: 'move', to: from },
+    })) ?? false
+  )
+}
 /** Legacy intents use metadata-only recovery. Stage intents resume their authorized
  * immutable version before ordinary scanning, using the supplied streaming client.
  * Legacy recovery never installs,
@@ -160,7 +174,7 @@ export async function recoverPendingPullWrites(
       const placer = placerFor(intent.seq !== undefined)
       path = intent.wirePath
       protectedPaths.add(path)
-      if (opts.retries && !opts.retries.ready(path)) continue
+      if (opts.retries && !opts.retries.ready(path) && !opts.retries.retriesAtStart(path)) continue
       const change: ChangeItem = {
         seq: intent.seq ?? 1,
         file_id: fileId,
@@ -221,8 +235,16 @@ export async function recoverPendingPullWrites(
         try {
           await placer.place(change, intent.sha!, entry, new Map(), new Map())
         } catch (error) {
-          if (!stageMissing(error) || intent.stageId === undefined) throw error
-          await discardPullStage(fs, intent.stageId)
+          const gone = error instanceof AbeleError && error.code === 'not_found'
+          if (gone) {
+            // The server does not hand this version out any more: the file left what is shared
+            // with this device, or the version was too old to keep. The feed says which.
+            if (!(await undoMove(fs, intent))) throw error
+            opts.log?.(`pull: dropping the unfinished download of ${path}: ${error.message}`)
+          } else if (!stageMissing(error) || intent.stageId === undefined) throw error
+          const current = await state.getMeta?.(`pull-write:${fileId}`)
+          const stages = [intent.stageId, current && decodePullIntent(current, fileId).stageId]
+          for (const id of new Set(stages)) if (id) await discardPullStage(fs, id)
           await placer.pending.clear(fileId)
         }
       }
