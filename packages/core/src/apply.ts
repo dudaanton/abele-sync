@@ -101,6 +101,20 @@ export function unreadableCopy(error: unknown, signal?: AbortSignal): void {
   if (error instanceof Error && error.name === 'AbortError') throw error
 }
 
+export interface LocalSearch {
+  /** Every copy is read into memory once, and what was hashed is what is given (`snapshotOf`).
+   * For content of a size that may be held in memory. */
+  snapshot?: boolean
+  /** The most of a copy that is read at a time for a snapshot. */
+  chunkBytes?: number
+  /** Told of a copy that could not be read, or changed while it was. */
+  unreadable?: (error: unknown) => void
+}
+
+/** The bytes behind a source that is a verified copy in memory; nothing for any other. */
+export const snapshotOf = (source: ChunkSource): Uint8Array | undefined =>
+  hashedSnapshots.get(source)
+
 /** Ledger paths can disappear after an offline move or an interrupted placement.
  * Search matching sizes before asking for bytes already held elsewhere. Positive
  * hints are always verified; negative evidence expires with the pass index or
@@ -112,9 +126,7 @@ export async function localContentSource(
   hash: (bytes: Uint8Array) => Promise<string>,
   size?: number,
   signal?: AbortSignal,
-  /** `caller`: the likely copy comes unproved, and the caller hashes what it reads of it.
-   * `snapshot`: every copy is read into memory once, and what was hashed is what is given. */
-  proof: 'first' | 'caller' | 'snapshot' = 'first'
+  how: LocalSearch = {}
 ): Promise<ChunkSource | null> {
   const paths = sourcePaths.get(fs) ?? new Map<string, string>()
   sourcePaths.set(fs, paths)
@@ -123,11 +135,7 @@ export async function localContentSource(
     pass = { candidates: 0, bytes: 0, missed: new Map(), checked: new Map() }
     reusePasses.set(local, pass)
   }
-  const read = async (
-    path: string,
-    verify = true,
-    admitted?: number
-  ): Promise<ChunkSource | null> => {
+  const read = async (path: string, admitted?: number): Promise<ChunkSource | null> => {
     checkCancellation(signal)
     let info: FileInfo | null
     try {
@@ -145,7 +153,7 @@ export async function localContentSource(
       if (fs.openRead) {
         if (info.size > EAGER_READ_CAP && (await fs.boundedReadAvailable?.(path)) === false)
           return null
-        if (verify && proof !== 'snapshot') {
+        if (!how.snapshot) {
           const found = await (admitted === undefined
             ? freshFingerprintFile(fs, path, hash, signal)
             : sweepFingerprintFile(fs, path, admitted, hash, signal))
@@ -158,8 +166,8 @@ export async function localContentSource(
           await source.close()
           return null
         }
-        if (proof === 'snapshot') {
-          const bytes = await allBytes(source, signal)
+        if (how.snapshot) {
+          const bytes = await allBytes(source, signal, how.chunkBytes)
           const actual = await hash(bytes)
           if (admitted !== undefined) pass.checked.set(path, actual)
           if (actual !== sha) return null
@@ -174,6 +182,7 @@ export async function localContentSource(
       }
     } catch (error) {
       unreadableCopy(error, signal)
+      how.unreadable?.(error)
       // The server remains authoritative when this host cannot replay locally.
       return null
     }
@@ -189,7 +198,7 @@ export async function localContentSource(
   const known = local.get(sha)?.path ?? paths.get(sha)
   const missed = pass.missed.has(sha) && pass.missed.get(sha) === local.get(sha)
   if (known !== undefined && !missed) {
-    const source = await read(known, proof !== 'caller')
+    const source = await read(known)
     if (source !== null) return source
   }
   const positive = paths.get(sha)
@@ -224,7 +233,7 @@ export async function localContentSource(
         break
       pass.candidates++
       pass.bytes += file.size
-      const source = await read(file.path, true, file.size)
+      const source = await read(file.path, file.size)
       if (source !== null) return source
     }
     pass.missed.set(sha, local.get(sha))
@@ -260,17 +269,11 @@ export async function bytesFor(
 ): Promise<Uint8Array | null> {
   // Of a size somebody named, a copy is read once, into memory, and hashed there. Of a size
   // nobody named it is proved first: nothing else bounds what would be read into memory.
-  const source = await localContentSource(
-    fs,
-    sha,
-    local,
-    hash,
-    size,
-    signal,
-    size === undefined ? 'first' : 'snapshot'
-  )
+  const source = await localContentSource(fs, sha, local, hash, size, signal, {
+    snapshot: size !== undefined,
+  })
   if (source !== null) {
-    const ready = hashedSnapshots.get(source)
+    const ready = snapshotOf(source)
     if (ready !== undefined) return ready
     try {
       const bytes = await allBytes(source, signal)
@@ -283,11 +286,15 @@ export async function bytesFor(
 }
 
 /** Everything a source holds. Closes the source. */
-async function allBytes(source: ChunkSource, signal?: AbortSignal): Promise<Uint8Array> {
+async function allBytes(
+  source: ChunkSource,
+  signal?: AbortSignal,
+  chunkBytes = MAX_CHUNK_BYTES
+): Promise<Uint8Array> {
   let bytes: Uint8Array | undefined
   let at = 0
   // The generator owns the source, and closes it however the reading ends.
-  for await (const chunk of chunks(source, MAX_CHUNK_BYTES, signal)) {
+  for await (const chunk of chunks(source, chunkBytes, signal)) {
     bytes ??= new Uint8Array(source.size)
     bytes.set(chunk, at)
     at += chunk.length

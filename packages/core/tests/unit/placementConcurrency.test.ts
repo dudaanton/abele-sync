@@ -467,3 +467,41 @@ it.each(['read', 'assertUnchanged', 'abort'] as const)(
     expect(await state.byFileId(change.file_id)).toBeNull()
   }
 )
+
+it.each(['renamed offline', 'replaced under its name'] as const)(
+  'reads a small copy found elsewhere on the disk once (%s)',
+  async (how) => {
+    const fs = new MemoryStreamingFS(new SimScheduler(63)),
+      state = new MemoryStateStore()
+    const bytes = new Uint8Array([1, 2, 3]),
+      sha = await sha256(bytes)
+    await fs.writeAtomic('renamed.bin', bytes, 1)
+    if (how !== 'renamed offline') await fs.writeAtomic('source.bin', new Uint8Array(3), 1)
+    await state.put({
+      path: 'source.bin',
+      wirePath: 'source.bin',
+      fileId: 'source',
+      versionId: 'v1',
+      sha,
+      size: 3,
+      mtime: 1,
+    })
+    const open = fs.openRead.bind(fs)
+    const opened: string[] = []
+    fs.openRead = async (path) => {
+      opened.push(path)
+      return open(path)
+    }
+    const f = await fixture(1),
+      change = { ...f.changes[0]!, sha, size: 3 }
+    const remote = vi.fn(async () => {
+      throw new Error('local bytes need no transfer')
+    })
+    const client = { ...f.client, openVersion: remote, getBlob: remote }
+    expect((await applyStaged(client, fs, state, [change], f.options)).applied).toBe(1)
+    expect(await fs.read(change.path)).toEqual(bytes)
+    expect(remote).not.toHaveBeenCalled()
+    expect(opened.filter((path) => path === 'renamed.bin')).toHaveLength(1)
+    expect(opened.filter((path) => path === 'source.bin').length).toBeLessThanOrEqual(1)
+  }
+)

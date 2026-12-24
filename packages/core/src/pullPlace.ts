@@ -8,7 +8,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
-import { bytesFor, ctimeOfVerifiedIdentity, localContentSource, unreadableCopy } from './apply.js'
+import { bytesFor, ctimeOfVerifiedIdentity, localContentSource, snapshotOf } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
@@ -956,16 +956,19 @@ export class PullPlacer {
   ): Promise<Uint8Array | null> {
     size ??= local.get(sha)?.size
     if (size === undefined || this.bufferedLimit === 0 || size > this.bufferedLimit) return null
-    // smallBytes verifies the opened snapshot before publication.
-    const source = await this.localSource(sha, local, size, 'caller')
-    if (source === null) return null
-    try {
-      return await this.smallBytes(source, sha, size)
-    } catch (error) {
-      unreadableCopy(error, this.opts.signal)
-      this.opts.log?.(`pull: local source changed during verification: ${String(error)}`)
-      return null
-    }
+    // One read both proves a copy and gives its bytes. The search holds one at a time, so it
+    // takes one transfer's share of the memory.
+    const source = await this.budget.run(
+      () =>
+        localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal, {
+          snapshot: true,
+          chunkBytes: this.budget.maxChunkBytes,
+          unreadable: (error) =>
+            this.opts.log?.(`pull: local source changed during verification: ${String(error)}`),
+        }),
+      this.opts.signal
+    )
+    return (source && snapshotOf(source)) ?? null
   }
 
   private get bufferedLimit(): number {
@@ -1031,10 +1034,9 @@ export class PullPlacer {
   private async localSource(
     sha: string,
     local: Map<string, StateEntry>,
-    size?: number,
-    proof: 'first' | 'caller' = 'first'
+    size?: number
   ): Promise<ChunkSource | null> {
-    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal, proof)
+    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal)
   }
 
   private async recheckTarget(wire: string, target: string): Promise<void> {
