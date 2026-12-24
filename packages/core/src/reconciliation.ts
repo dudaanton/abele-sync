@@ -887,10 +887,17 @@ export async function reconciliationScan(
       }
     }
   }
-  // A name the wire refuses is passed over by every scan until somebody changes it: the file
-  // has nothing to reconcile, and what it was renamed from is held.
+  // Two kinds of name are passed over by every scan until somebody changes them, and neither
+  // leaves content unchecked: one the wire refuses, and a second spelling of a name already
+  // taken, which is reported as a collision. Whatever they were renamed from is held.
+  const twins = active
+    ? await work.set(await work.map(found.collisions, (one) => one.path))
+    : new Set<string>()
   const unread = active
-    ? await work.collect(found.skipped, (one) => refusedName(one.path) === null)
+    ? await work.collect(
+        found.skipped,
+        (one) => refusedName(one.path) === null && !twins.has(one.path)
+      )
     : []
   if (unread.length > 0)
     throw new Error(
