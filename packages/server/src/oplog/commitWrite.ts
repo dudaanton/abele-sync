@@ -54,7 +54,14 @@ export async function applyOp(
     // source), which can differ from the current head used by prevVersionId.
     securitySourceVersionIds: inputSourceVersionId === undefined ? [] : [inputSourceVersionId],
   })
-  await pointFile(ctx, head, fileId, versionId, path, decision.op === 'delete')
+  await pointFile(
+    ctx,
+    head,
+    fileId,
+    versionId,
+    path,
+    decision.op === 'delete' ? null : decision.size
+  )
   return {
     status: 'applied',
     file_id: fileId,
@@ -136,7 +143,7 @@ export async function mergeOp(ctx: Ctx, op: ContentOp, head: LoadedHead): Promis
     },
     securitySourceVersionIds: op.op === 'modify' ? [op.base_version_id] : [],
   })
-  await pointFile(ctx, head, head.fileId, versionId, head.path, false)
+  await pointFile(ctx, head, head.fileId, versionId, head.path, size)
 
   const ids = { file_id: head.fileId, version_id: versionId, seq, path: head.path }
   // The merge landed exactly on what the device sent: it already has the result.
@@ -232,7 +239,7 @@ async function conflictCopyOp(ctx: Ctx, op: ContentOp, head: LoadedHead): Promis
     prevVersionId: null,
     merge: null,
   })
-  await pointFile(ctx, null, fileId, versionId, path, false)
+  await pointFile(ctx, null, fileId, versionId, path, op.size)
   await recordDivergence(ctx, op, head, { fileId, versionId, path })
   return conflictResult(head, fileId, versionId, path)
 }
@@ -270,7 +277,7 @@ export async function keepLoser(
     },
     securitySourceVersionIds: op.op === 'modify' ? [op.base_version_id] : [],
   })
-  await pointFile(ctx, head, head.fileId, versionId, head.path, false)
+  await pointFile(ctx, head, head.fileId, versionId, head.path, head.size)
   return {
     status: 'merged',
     file_id: head.fileId,
@@ -408,21 +415,27 @@ async function writeVersion(
   return { versionId, seq }
 }
 
-/** Make the file row point at its new head, at its (possibly new) path, live or deleted. */
+/**
+ * Make the file row point at its new head, at its (possibly new) path: live with `size` bytes,
+ * or deleted for null. `head` is the head it replaces, as loaded before the op wrote anything.
+ */
 async function pointFile(
   ctx: Ctx,
   head: LoadedHead | null,
   fileId: string,
   versionId: string,
   path: string,
-  deleted: boolean
+  size: number | null
 ): Promise<void> {
+  if (ctx.live !== undefined) {
+    ctx.live += (size ?? 0) - (head === null || head.deleted ? 0 : head.size)
+  }
   const columns = {
     path,
     path_ci: caseKey(path),
     kind: fileKind(path, ctx.settings),
     head_version_id: versionId,
-    deleted_at: deleted ? ctx.at.toISOString() : null,
+    deleted_at: size === null ? ctx.at.toISOString() : null,
   }
   if (head === null) {
     await ctx.trx
@@ -432,7 +445,7 @@ async function pointFile(
     return
   }
   await ctx.trx.updateTable('files').set(columns).where('id', '=', fileId).execute()
-  if (deleted)
+  if (size === null)
     await ctx.trx
       .updateTable('conflict_divergences')
       .set({ disposition: 'deleted' })

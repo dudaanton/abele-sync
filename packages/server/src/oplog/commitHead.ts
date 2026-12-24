@@ -166,8 +166,12 @@ function incomingSize(op: CommitOp, head: LoadedHead | null): number | null {
   return null
 }
 
-/** The bytes the live files hold right now, as the transaction sees them. */
+/**
+ * The bytes the live files hold right now, as the transaction sees them. Summed over the vault
+ * once per batch; nobody else writes under the vault's lock, so from there `pointFile` keeps it.
+ */
 export async function liveBytes(ctx: Ctx): Promise<number> {
+  if (ctx.live !== undefined) return ctx.live
   const row = await ctx.trx
     .selectFrom('files')
     .innerJoin('versions', 'versions.id', 'files.head_version_id')
@@ -176,7 +180,8 @@ export async function liveBytes(ctx: Ctx): Promise<number> {
     .where('files.deleted_at', 'is', null)
     .executeTakeFirst()
   // Postgres sums into a bigint, which its driver hands over as a string.
-  return Number(row?.total ?? 0)
+  ctx.live = Number(row?.total ?? 0)
+  return ctx.live
 }
 
 /**

@@ -21,6 +21,12 @@ export interface Ctx {
   actor: Actor
   settings: VaultSettings
   at: Date
+  /**
+   * The bytes the live files hold, once something has asked (`liveBytes`): counted once under
+   * the vault's lock and moved along by every head written after it (`pointFile`). Undefined
+   * until then.
+   */
+  live?: number
   configurationDirectories?: readonly string[]
   /** Token output boundary, applied before versions can become visible. */
   authorizeOutput?: (version: NewVersion, versionId: string) => Promise<void>
