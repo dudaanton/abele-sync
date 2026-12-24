@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { MemoryFileSystem } from '../../src/fs.js'
+import { encodeText, sha256 } from '../../src/hash.js'
 import { MemoryStateStore, type StateEntry } from '../../src/state.js'
 import { scan, type ScanResult } from '../../src/scanner.js'
 import { sourcesFromScan } from '../../src/pushSources.js'
@@ -99,8 +100,10 @@ it('pairs 33k renamed files in linear work and budgets the scan tail', async () 
   for (let i = 0; i < N; i++) {
     const old = `old/${i}.bin`,
       path = `new/${i}.bin`,
-      sha = `sha${i}`
-    await fs.writeAtomic(path, new Uint8Array([1]), 1)
+      bytes = encodeText(String(i).padStart(5, '0')),
+      // The bytes' own digest: the scan reads a file before it sends a move decided by it.
+      sha = await sha256(bytes)
+    await fs.writeAtomic(path, bytes, 1)
     known.hashes.set(path, sha)
     known.infos.set(path, await fs.stat(path))
     await state.put({
@@ -108,7 +111,7 @@ it('pairs 33k renamed files in linear work and budgets the scan tail', async () 
       wirePath: old,
       fileId: `f${i}`,
       versionId: 'v',
-      size: 1,
+      size: 5,
       mtime: 1,
       sha,
     })

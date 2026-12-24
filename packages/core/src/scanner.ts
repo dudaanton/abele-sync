@@ -386,9 +386,10 @@ async function pairRenames(
     for (const entry of sources) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
-      const bucket = lost.get(entry.sha)
+      const sha = entry.sha
+      const bucket = lost.get(sha)
       if (bucket) bucket.push(entry)
-      else lost.set(entry.sha, [entry])
+      else lost.set(sha, [entry])
     }
     const found = new Map<string, string[]>()
     for (const path of targets) {
@@ -859,10 +860,17 @@ export async function scan(
     const names = await work.collect(misnamed, ({ info }) => decides(info))
     const paths = await work.collect(fresh, (path) => decides(infos.get(path)))
     if (names.length === 0 && paths.length === 0) break
-    for (const { info } of names)
+    for (const { info } of names) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
       // One that cannot be read now holds what it may be.
       await digests.of(info, true).catch(() => checkCancellation(opts.signal))
-    for (const path of paths) await prove(path)
+    }
+    for (const path of paths) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      await prove(path)
+    }
     moves = await pair()
   }
 
