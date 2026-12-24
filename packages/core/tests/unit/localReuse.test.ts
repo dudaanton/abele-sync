@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { bytesFor, localContentSource } from '../../src/apply.js'
 import { EngineError } from '../../src/errors.js'
-import type { FileSystem } from '../../src/fs.js'
+import { EAGER_READ_CAP, type FileSystem } from '../../src/fs.js'
 import { encodeText, MemoryFileSystem, sha256, type VaultClient } from '../legacy/index.js'
 
 it('downloads verified server bytes when the reuse candidate budget is exhausted', async () => {
@@ -286,4 +286,56 @@ it('reads a copy once to reuse it, and looks further when it is not what the led
   await fs.writeAtomic('a.md', encodeText('not those here'), 1)
   await fs.writeAtomic('moved.md', bytes, 1)
   expect(await take()).toEqual(bytes)
+})
+
+it('never opens a local copy without a limit where the host may read it whole', async () => {
+  const fs: FileSystem = new MemoryFileSystem()
+  const bytes = encodeText('wanted bytes'),
+    sha = await sha256(bytes)
+  await fs.writeAtomic('Known.md', bytes, 1)
+  let size = bytes.length
+  const stat = fs.stat.bind(fs)
+  fs.stat = async (path) => {
+    const info = await stat(path)
+    return info && { ...info, size }
+  }
+  fs.boundedReadAvailable = async () => false
+  const limits: Array<number | undefined> = []
+  fs.openRead = async (path, _expected, maxBytes) => {
+    limits.push(maxBytes)
+    const now = await fs.read(path)
+    return {
+      size: now.length,
+      read: async (at, length) => now.slice(at, at + length),
+      assertUnchanged: async () => {},
+      close: async () => {},
+    }
+  }
+  const getBlob = vi.fn(async () => bytes)
+  const take = (wanted?: number) => {
+    const entry = {
+      path: 'Known.md',
+      wirePath: 'Known.md',
+      fileId: 'f',
+      versionId: 'v',
+      sha,
+      size,
+      mtime: 1,
+    }
+    return bytesFor({ getBlob }, fs, sha, new Map([[sha, entry]]), sha256, wanted)
+  }
+  for (const wanted of [size, undefined]) {
+    limits.length = 0
+    expect(await take(wanted)).toEqual(bytes)
+    expect(limits.length).toBeGreaterThan(0)
+    expect(limits.every((limit) => limit === bytes.length)).toBe(true)
+  }
+  expect(getBlob).not.toHaveBeenCalled()
+
+  // More than such a host may hold at once: it is not opened at all.
+  size = EAGER_READ_CAP + 1
+  limits.length = 0
+  expect(await take(size)).toEqual(bytes)
+  expect(limits).toEqual([])
+  expect(getBlob).toHaveBeenCalledOnce()
 })

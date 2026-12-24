@@ -136,6 +136,8 @@ export async function localContentSource(
     let source: ChunkSource
     try {
       if (fs.openRead) {
+        if (info.size > EAGER_READ_CAP && (await fs.boundedReadAvailable?.(path)) === false)
+          return null
         if (verify) {
           const proof = await (admitted === undefined
             ? freshFingerprintFile(fs, path, hash, signal)
@@ -143,8 +145,9 @@ export async function localContentSource(
           if (admitted !== undefined) pass.checked.set(path, proof.sha)
           if (proof.sha !== sha) return null
         }
-        source = await fs.openRead(path, undefined, admitted)
-        if (admitted !== undefined && source.size !== admitted) {
+        // Opening may read the file whole, so it is told the size the file was let in at.
+        source = await fs.openRead(path, undefined, info.size)
+        if (source.size !== info.size) {
           await source.close()
           return null
         }
