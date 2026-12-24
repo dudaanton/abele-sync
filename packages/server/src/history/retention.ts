@@ -323,9 +323,10 @@ function kept(
       keep.add(version.id)
     }
   }
+  const lastContent = lastWithContent(versions)
   for (const file of files) {
     add(file.head_version_id)
-    if (file.deleted_at !== null) add(lastWithContent(versions, file.id))
+    if (file.deleted_at !== null) add(lastContent.get(file.id))
   }
 
   // The closure: a version kept for its own sake keeps what it is read through.
@@ -349,14 +350,20 @@ function kept(
   return keep
 }
 
-/** The newest version of a file that had bytes: what the trash shows and a restore brings back. */
-function lastWithContent(versions: VersionRow[], fileId: string): string | null {
-  let best: VersionRow | undefined
+/**
+ * File id → the newest version of it that had bytes: what the trash shows and a restore brings
+ * back. One pass for the whole vault: the trash is kept for good, so a pass per deleted file
+ * would multiply it by all of history, under the vault's lock.
+ */
+function lastWithContent(versions: VersionRow[]): Map<string, string> {
+  const best = new Map<string, VersionRow>()
   for (const version of versions) {
-    if (version.file_id !== fileId || version.blob_sha === null) continue
-    if (best === undefined || version.no > best.no) best = version
+    if (version.blob_sha === null) continue
+    const fileId = version.file_id
+    const known = best.get(fileId)
+    if (known === undefined || version.no > known.no) best.set(fileId, version)
   }
-  return best?.id ?? null
+  return new Map([...best].map(([fileId, version]) => [fileId, version.id]))
 }
 
 /** The version a merge was made against, from the provenance the merge wrote. */
