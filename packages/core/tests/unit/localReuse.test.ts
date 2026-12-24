@@ -249,3 +249,41 @@ it('does not retry a known local source after losing the claim', async () => {
   expect(fs.read).toHaveBeenCalledTimes(1)
   expect(getBlob).not.toHaveBeenCalled()
 })
+
+it('reads a copy once to reuse it, and looks further when it is not what the ledger says', async () => {
+  const fs: FileSystem = new MemoryFileSystem()
+  const bytes = encodeText('the same bytes'),
+    sha = await sha256(bytes)
+  const opened: string[] = []
+  fs.openRead = async (path) => {
+    opened.push(path)
+    const now = await fs.read(path)
+    return {
+      size: now.length,
+      read: async (at, length) => now.slice(at, at + length),
+      assertUnchanged: async () => {},
+      close: async () => {},
+    }
+  }
+  const entry = {
+    path: 'a.md',
+    wirePath: 'a.md',
+    fileId: 'a',
+    versionId: 'v',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+  }
+  const getBlob = async (): Promise<Uint8Array> => {
+    throw new Error('downloaded what is on the disk')
+  }
+  const take = () => bytesFor({ getBlob }, fs, sha, new Map([[sha, entry]]), sha256, bytes.length)
+  await fs.writeAtomic('a.md', bytes, 1)
+  expect(await take()).toEqual(bytes)
+  expect(opened).toEqual(['a.md'])
+
+  // Other bytes of the same size and time under the ledger's path; the right ones elsewhere.
+  await fs.writeAtomic('a.md', encodeText('not those here'), 1)
+  await fs.writeAtomic('moved.md', bytes, 1)
+  expect(await take()).toEqual(bytes)
+})
