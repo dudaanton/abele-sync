@@ -61,6 +61,36 @@ function uploadStartup(dialect: Dialect): void {
       .execute()
     return upload_id as string
   }
+  /** An upload with all of its parts sent, not completed yet. */
+  const sent = async (bytes: Buffer) => {
+    const id = await interrupted(bytes, [0, 1])
+    await server.db
+      .updateTable('uploads')
+      .set({ completing_at: null })
+      .where('id', '=', id)
+      .execute()
+    return id
+  }
+  const complete = (bytes: Buffer, id: string) =>
+    owner.request(`/uploads/${shaOf(bytes)}/${id}/complete`, 'POST', {})
+  /** Run `meanwhile` while what `run` started is storing its bytes; answers what `run` did. */
+  const whileStoring = async <T>(run: () => Promise<T>, meanwhile: () => Promise<void>) => {
+    let letGo = () => {}
+    const held = new Promise<void>((resolve) => (letGo = resolve))
+    const put = server.store.putChunks.bind(server.store)
+    const storing = vi.spyOn(server.store, 'putChunks').mockImplementation(async (sha, source) => {
+      await held
+      return put(sha, source)
+    })
+    const running = run()
+    try {
+      await vi.waitFor(() => expect(storing).toHaveBeenCalled(), { timeout: 5000 })
+      await meanwhile()
+    } finally {
+      letGo()
+    }
+    return running
+  }
   const uploads = () => server.db.selectFrom('uploads').select(['id', 'completing_at']).execute()
   /** Wait until no upload is claimed: every one was finished or handed back. */
   const recovered = () =>
@@ -341,6 +371,91 @@ function uploadStartup(dialect: Dialect): void {
     const done = await owner.request(`/uploads/${shaOf(bytes)}/${id}/complete`, 'POST', {})
     expect(done.status).toBe(201)
     expect(await uploads()).toEqual([])
+  })
+
+  it('takes back no claim this process did not make: another one may be working on it', async () => {
+    const bytes = Buffer.alloc(2 * PART, 22)
+    await interrupted(bytes, [0, 1])
+    const claimed = await uploads()
+    await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+    await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+    expect(await uploads()).toEqual(claimed)
+  })
+
+  it.each([null, LONG_AGO])(
+    'publishes nothing for a completion whose claim became %s meanwhile',
+    async (claim) => {
+      const bytes = Buffer.alloc(2 * PART, 23)
+      const id = await sent(bytes)
+      const done = await whileStoring(
+        () => complete(bytes, id),
+        async () => {
+          await server.db.updateTable('uploads').set({ completing_at: claim }).execute()
+        }
+      )
+      expect(done.status).toBe(404)
+      expect(await entitled()).toEqual([])
+      // Whoever holds it now still does: letting go is of the own claim only.
+      expect(await uploads()).toEqual([{ id, completing_at: claim }])
+    }
+  )
+
+  it('publishes nothing for a recovery whose claim another process took over', async () => {
+    const bytes = Buffer.alloc(2 * PART, 24)
+    const id = await interrupted(bytes, [0, 1])
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await whileRecovering(bytes, async () => {
+      await server.db.updateTable('uploads').set({ completing_at: LONG_AGO }).execute()
+    })
+    await vi.waitFor(() => expect(String(logged.mock.calls)).toContain(id))
+    expect(await entitled()).toEqual([])
+    expect(await uploads()).toEqual([{ id, completing_at: LONG_AGO }])
+  })
+
+  it('lets go of a claim that was made though its answer was lost', async () => {
+    const bytes = Buffer.alloc(2 * PART, 26)
+    const id = await sent(bytes)
+    let lost = false
+    const db = server.db.withPlugin({
+      transformQuery: ({ node }) => node,
+      transformResult: async ({ result }) => {
+        if (!lost && result.numAffectedRows === 1n) {
+          lost = true
+          throw new Error('connection lost')
+        }
+        return result
+      },
+    })
+    const manager = createUploadManager({
+      config: server.config,
+      db,
+      store: server.store,
+      dialect,
+    })
+    await expect(manager.complete(id)).rejects.toThrow('connection lost')
+    expect(await uploads()).toEqual([{ id, completing_at: null }])
+  })
+
+  it('tries again to let go of a claim it could not release, and asks to wait until then', async () => {
+    const bytes = Buffer.alloc(2 * PART, 25)
+    const id = await sent(bytes)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await refuseEntry()
+    await refuseRelease()
+    expect((await complete(bytes, id)).status).toBe(500)
+    await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+    const own = (await uploads())[0]!.completing_at
+    expect(own).not.toBeNull()
+    await allowEntry()
+    await allowRelease()
+    // Claimed by another since: not the claim that is remembered.
+    await server.db.updateTable('uploads').set({ completing_at: LONG_AGO }).execute()
+    await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+    expect(await uploads()).toEqual([{ id, completing_at: LONG_AGO }])
+    await server.db.updateTable('uploads').set({ completing_at: own }).execute()
+    expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0, 1] })
+    expect((await complete(bytes, id)).status).toBe(201)
+    expect(await entitled()).toEqual([{ sha: shaOf(bytes), size: bytes.length }])
   })
 
   // One connection serves all of SQLite here, so nothing can happen inside another's transaction.

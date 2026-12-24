@@ -1,7 +1,7 @@
 import { mkdir, opendir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError, type UploadBeginResponse } from '@abele/sync-protocol'
-import { sql, type Kysely, type Selectable, type Transaction } from 'kysely'
+import { sql, type Kysely, type Transaction } from 'kysely'
 import type { Config } from '../config.js'
 import type { Dialect } from '../db/connect.js'
 import { readJson, writeJson } from '../db/json.js'
@@ -12,12 +12,18 @@ import { getVaultSettings } from '../access/spaceSettings.js'
 import { hasRoom, waitOn, type UploadOwner } from './pending.js'
 import { SEAL_OVERHEAD, type BlobStore } from './store.js'
 
+/** A claim on an upload, known by the moment it was made: nobody touches one that is not theirs. */
+export interface Claim {
+  id: string
+  at: string
+}
+
 /**
- * Uploads this process is completing, or has yet to recover: each from before it is claimed until
- * its claim is gone, or could not be let go. A claim of any other upload is nobody's. Shared by
- * every manager of the process, as the vault locks are: one is made per request.
+ * Claims this process is through with but could not let go: when each was made, by upload. `begin`
+ * tries them again. Any other claim may be another process at work, and is never taken back.
+ * Shared by every manager of the process, as the vault locks are: one is made per request.
  */
-const completing = new Set<string>()
+const unreleased = new Map<string, string>()
 
 /** How long recovery, or letting a claim go, waits for a lock on Postgres before it gives up. */
 const LOCK_TIMEOUT = '5s'
@@ -166,21 +172,28 @@ export class UploadManager {
     }
   }
 
-  /**
-   * Let go of a claim nobody works on any more: the completion failed, and so did letting it go.
-   * Only the very claim that was read is let go. What was read may be old by now, and an upload
-   * handed back or claimed again since is left alone, for the device to ask about again.
-   */
+  /** Try again to let go of a claim this process could not release. Any other claim is not ours. */
   private async takeBack(
     trx: Transaction<Database>,
     upload: { id: string; completing_at: string | null }
   ): Promise<boolean> {
-    if (completing.has(upload.id)) return false
+    const at = unreleased.get(upload.id)
+    if (at === undefined || at !== upload.completing_at) return false
+    try {
+      return await this.release(trx, { id: upload.id, at })
+    } catch (error) {
+      console.error(`upload ${upload.id} could still not be released:`, error)
+      return false
+    }
+  }
+
+  /** Let go of this very claim. False when it is gone, or the upload is claimed by another now. */
+  private async release(trx: Transaction<Database>, claim: Claim): Promise<boolean> {
     const released = await trx
       .updateTable('uploads')
       .set({ completing_at: null })
-      .where('id', '=', upload.id)
-      .where('completing_at', '=', upload.completing_at)
+      .where('id', '=', claim.id)
+      .where('completing_at', '=', claim.at)
       .executeTakeFirst()
     return Number(released.numUpdatedRows) > 0
   }
@@ -244,37 +257,26 @@ export class UploadManager {
    */
   async complete(uploadId: string, owner?: UploadOwner): Promise<{ sha: string; size: number }> {
     const upload = await this.row(uploadId, owner)
-    if (completing.has(uploadId))
-      throw new AbeleError('conflict', 'this upload is already being completed')
-    completing.add(uploadId)
-    try {
-      return await this.completeClaimed(upload, owner)
-    } finally {
-      completing.delete(uploadId)
-    }
-  }
-
-  private async completeClaimed(
-    upload: Selectable<Database['uploads']>,
-    owner?: UploadOwner
-  ): Promise<{ sha: string; size: number }> {
-    const uploadId = upload.id
-    const claimed = await this.db
-      .updateTable('uploads')
-      .set({ completing_at: this.now().toISOString() })
-      .where('id', '=', uploadId)
-      .where('completing_at', 'is', null)
-      .executeTakeFirst()
+    const claim: Claim = { id: uploadId, at: this.now().toISOString() }
+    // An answer lost on the way may be of a claim that was made: that one is let go too.
+    const claimed = await this.orRelease(claim, () =>
+      this.db
+        .updateTable('uploads')
+        .set({ completing_at: claim.at })
+        .where('id', '=', uploadId)
+        .where('completing_at', 'is', null)
+        .executeTakeFirst()
+    )
     if (Number(claimed.numUpdatedRows ?? 0n) === 0) {
       throw new AbeleError('conflict', 'this upload is already being completed')
     }
-    return this.orRelease(uploadId, async () => {
+    return this.orRelease(claim, async () => {
       await this.db.transaction().execute((trx) => keepBlob(trx, upload.sha))
       const stored = await this.join(uploadId, upload.sha, Number(upload.size), upload.part_size)
       const vaultId = upload.vault_id ?? owner?.vaultId
       const deviceId = upload.device_id ?? owner?.deviceId
       if (vaultId === undefined || deviceId === undefined) {
-        await this.db.deleteFrom('uploads').where('id', '=', uploadId).execute()
+        await this.db.transaction().execute((trx) => this.close(trx, claim))
       } else {
         await withVaultLock(this.db, this.dialect, vaultId, async (trx) => {
           await this.authorizeOwner?.(trx, { vaultId, deviceId, sha: stored.sha })
@@ -285,8 +287,8 @@ export class UploadManager {
             size: stored.size,
             at: this.now(),
           })
-          // Dropped meanwhile, the claim kept gc off nothing: the bytes may be gone.
-          await this.close(trx, uploadId)
+          // Dropped or let go meanwhile, the claim kept gc off nothing: the bytes may be gone.
+          await this.close(trx, claim)
         })
       }
       await rm(this.dirFor(uploadId), { recursive: true, force: true })
@@ -295,22 +297,19 @@ export class UploadManager {
   }
 
   /** Run what a claimed completion still has to do; whatever fails of it lets the claim go. */
-  private async orRelease<T>(uploadId: string, run: () => Promise<T>): Promise<T> {
+  private async orRelease<T>(claim: Claim, run: () => Promise<T>): Promise<T> {
     try {
       return await run()
     } catch (error) {
       try {
         await this.db.transaction().execute(async (trx) => {
           await this.boundLocks(trx)
-          await trx
-            .updateTable('uploads')
-            .set({ completing_at: null })
-            .where('id', '=', uploadId)
-            .execute()
+          await this.release(trx, claim)
         })
-      } catch (unreleased) {
+      } catch (failure) {
         // The first failure is what went wrong; the claim waits for `begin`, or the next start.
-        console.error(`upload ${uploadId} could not be released:`, unreleased)
+        unreleased.set(claim.id, claim.at)
+        console.error(`upload ${claim.id} could not be released:`, failure)
       }
       throw error
     }
@@ -327,14 +326,13 @@ export class UploadManager {
    * completion of this process, which is nobody else's to finish. Until `recoverCompletions` is
    * through with one, its device is told to ask again.
    */
-  async interruptedCompletions(): Promise<string[]> {
+  async interruptedCompletions(): Promise<Claim[]> {
     const claimed = await this.db
       .selectFrom('uploads')
-      .select('id')
+      .select(['id', 'completing_at'])
       .where('completing_at', 'is not', null)
       .execute()
-    for (const { id } of claimed) completing.add(id)
-    return claimed.map(({ id }) => id)
+    return claimed.map(({ id, completing_at }) => ({ id, at: completing_at! }))
   }
 
   /**
@@ -348,35 +346,33 @@ export class UploadManager {
    * lock recovery asks for is given up on after a while.
    */
   async recoverCompletions(
-    interrupted?: readonly string[],
+    interrupted?: readonly Claim[],
     stopping: () => boolean = () => false
   ): Promise<void> {
-    const ids = interrupted ?? (await this.interruptedCompletions())
-    for (const id of ids) {
+    const claims = interrupted ?? (await this.interruptedCompletions())
+    for (const claim of claims) {
       try {
-        if (!stopping()) await this.orRelease(id, () => this.recoverCompletion(id))
+        if (!stopping()) await this.orRelease(claim, () => this.recoverCompletion(claim))
       } catch (error) {
         // Parts missing or wrong are the device's to send again, and nothing for the log.
         if (
           !(error instanceof AbeleError) ||
           (error.code !== 'invalid_request' && error.code !== 'hash_mismatch')
         )
-          console.error(`upload ${id} could not be recovered:`, error)
-      } finally {
-        completing.delete(id)
+          console.error(`upload ${claim.id} could not be recovered:`, error)
       }
     }
   }
 
-  private async recoverCompletion(id: string): Promise<void> {
+  private async recoverCompletion(claim: Claim): Promise<void> {
     // Active from here on: the server may have been down for longer than gc lets an upload lie.
     const upload = await this.db.transaction().execute(async (trx) => {
       await this.boundLocks(trx)
       return trx
         .updateTable('uploads')
         .set({ last_active_at: this.now().toISOString() })
-        .where('id', '=', id)
-        .where('completing_at', 'is not', null)
+        .where('id', '=', claim.id)
+        .where('completing_at', '=', claim.at)
         .returning(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
         .executeTakeFirst()
     })
@@ -399,7 +395,7 @@ export class UploadManager {
         async (trx) => {
           // Revoked meanwhile, its token is owed nothing; still good, it can complete this itself.
           await this.authorizeOwner?.(trx, { vaultId, deviceId, sha: upload.sha })
-          await this.close(trx, upload.id)
+          await this.close(trx, claim)
           await waitOn(trx, {
             vaultId,
             deviceId,
@@ -413,17 +409,24 @@ export class UploadManager {
     } else {
       await this.db.transaction().execute(async (trx) => {
         await this.boundLocks(trx)
-        await this.close(trx, upload.id)
+        await this.close(trx, claim)
       })
     }
     await rm(this.dirFor(upload.id), { recursive: true, force: true })
   }
 
-  /** Take a joined upload's row away. One that went meanwhile was dropped: it is owed nothing. */
-  private async close(trx: Transaction<Database>, uploadId: string): Promise<void> {
-    const gone = await trx.deleteFrom('uploads').where('id', '=', uploadId).executeTakeFirst()
+  /**
+   * Take a joined upload's row away, while it is still claimed by who joined it. One dropped or
+   * claimed by another meanwhile is owed nothing, and the device opens it again.
+   */
+  private async close(trx: Transaction<Database>, claim: Claim): Promise<void> {
+    const gone = await trx
+      .deleteFrom('uploads')
+      .where('id', '=', claim.id)
+      .where('completing_at', '=', claim.at)
+      .executeTakeFirst()
     if (Number(gone.numDeletedRows) === 0)
-      throw new AbeleError('not_found', `no upload ${uploadId}`)
+      throw new AbeleError('not_found', `no upload ${claim.id}`)
   }
 
   /** The parts opened in order and handed to the store, which hashes them as it seals them. */
