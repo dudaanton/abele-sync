@@ -111,8 +111,12 @@ for (const dialect of ['sqlite', 'pg'] as const) {
           )
           expect(historical.status).toBe(200)
           expect(historical.raw).toBe('original bytes')
-          // It is the original window, not indefinite protection or a fresh timestamp.
+          // It is the original class's window, counted from the overwrite: not indefinite
+          // protection, and not already over because the version was old when it was replaced.
           day(window + 1)
+          await gc()
+          expect(await ids(original)).toContain(original.version_id)
+          day(age + window + 1)
           await gc()
           expect(await ids(original)).not.toContain(original.version_id)
           expect(await t.store.has(shaOf('original bytes'))).toBe(false)
@@ -188,7 +192,12 @@ for (const dialect of ['sqlite', 'pg'] as const) {
             )
           ).toBe(true)
         }
+        // Replaced on day 30, so the 90 days run from there.
         day(91)
+        await gc()
+        expect(await ids(oldScript)).toContain(oldScript.version_id)
+        expect(await ids(newScript)).toContain(newScript.version_id)
+        day(121)
         await gc()
         expect(await ids(oldScript)).not.toContain(oldScript.version_id)
         expect(await ids(newScript)).not.toContain(newScript.version_id)
@@ -248,6 +257,8 @@ for (const dialect of ['sqlite', 'pg'] as const) {
         const patch = { retention: { notes_days: 0 } }
         expect((await settings(patch)).status).toBe(403)
         expect((await settings({ ...patch, account_password: TEST_PASSWORD })).status).toBe(200)
+        // No days at all is no time after the overwrite, which was this very moment.
+        clock = new Date(clock.getTime() + 1)
         await gc()
         expect(await ids(original)).not.toContain(original.version_id)
       })

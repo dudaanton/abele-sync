@@ -179,6 +179,158 @@ describe('retention', () => {
     expect(await versionIds(attachment.fileId)).toEqual([attachment.versions[2]])
   })
 
+  describe('counts a version from when it was replaced', () => {
+    /** Commit one modify at `when`, and answer its version id. */
+    const modifyAt = async (
+      when: Date,
+      fileId: string,
+      baseId: string,
+      text: string
+    ): Promise<string> => {
+      clock = when
+      await putBlob(text)
+      const answer = await commit([modify(fileId, baseId, text)])
+      expect(answer.results[0].status).toBe('applied')
+      return answer.results[0].version_id as string
+    }
+    const later = (when: Date, ms: number): Date => new Date(when.getTime() + ms)
+
+    it('keeps the bytes an old attachment was overwritten from, for the whole window', async () => {
+      const { fileId, versions } = await history('img.png', ['old scan'])
+      const second = await modifyAt(days(20), fileId, versions[0]!, 'a mistake')
+
+      expect((await gc(later(days(20), 6 * HOUR_MS))).versions_removed).toBe(0)
+      expect((await gc(later(days(34), -HOUR_MS))).versions_removed).toBe(0)
+      expect(await versionIds(fileId)).toEqual([versions[0], second])
+      expect(await t.store.has(shaOf('old scan'))).toBe(true)
+
+      const restored = await commit([{ op: 'restore', file_id: fileId, version_id: versions[0] }])
+      expect(restored.results[0]).toMatchObject({ status: 'applied', sha: shaOf('old scan') })
+    })
+
+    it('lets it go once the window since the overwrite has passed', async () => {
+      const { fileId, versions } = await history('img.png', ['old scan'])
+      const second = await modifyAt(days(20), fileId, versions[0]!, 'a mistake')
+
+      expect((await gc(later(days(34), HOUR_MS))).versions_removed).toBe(1)
+      expect(await versionIds(fileId)).toEqual([second])
+      expect(await t.store.has(shaOf('old scan'))).toBe(false)
+    })
+
+    it('does so for notes and settings by their own windows', async () => {
+      const note = await history('n.md', ['a note'])
+      const setting = await history('.obsidian/app.json', ['{"a":1}'])
+      await modifyAt(days(400), note.fileId, note.versions[0]!, 'a note, replaced')
+      await modifyAt(days(400), setting.fileId, setting.versions[0]!, '{"a":2}')
+
+      await gc(days(429))
+      expect(await versionIds(note.fileId)).toHaveLength(2)
+      expect(await versionIds(setting.fileId)).toHaveLength(2)
+      await gc(days(431))
+      expect(await versionIds(note.fileId)).toHaveLength(2)
+      expect(await versionIds(setting.fileId)).toHaveLength(1)
+      await gc(days(766))
+      expect(await versionIds(note.fileId)).toHaveLength(1)
+    })
+
+    it('keeps every step of a file replaced several times on one day', async () => {
+      const { fileId, versions } = await history('img.png', ['p1'])
+      const all = [versions[0]!]
+      for (const [at, text] of ['p2', 'p3', 'p4'].entries()) {
+        all.push(await modifyAt(later(days(20), at * HOUR_MS), fileId, all.at(-1)!, text))
+      }
+
+      expect((await gc(days(33))).versions_removed).toBe(0)
+      expect(await versionIds(fileId)).toEqual(all)
+      expect((await gc(days(35))).versions_removed).toBe(3)
+      expect(await versionIds(fileId)).toEqual([all[3]])
+    })
+
+    it('sorts history already on file by the same rule at the first sweep after an upgrade', async () => {
+      // Nothing was swept while this was written: what an older server left behind.
+      const { fileId, versions } = await history('img.png', ['p1'])
+      const second = await modifyAt(days(1), fileId, versions[0]!, 'p2')
+      const third = await modifyAt(days(50), fileId, second, 'p3')
+
+      // p1 was replaced 49 days before; p2 only yesterday, however old it is.
+      expect((await gc(days(51))).versions_removed).toBe(1)
+      expect(await versionIds(fileId)).toEqual([second, third])
+    })
+
+    it('keeps what a delete and a restore replaced', async () => {
+      const { fileId, versions } = await history('img.png', ['p1'])
+      const second = await modifyAt(days(20), fileId, versions[0]!, 'p2')
+      clock = days(40)
+      const deleted = await commit([{ op: 'delete', file_id: fileId, base_version_id: second }])
+      clock = days(60)
+      const restored = await commit([{ op: 'restore', file_id: fileId, version_id: second }])
+
+      // p2's own row was replaced by the delete at day 40; the restore carries its bytes on.
+      await gc(days(61))
+      expect(await versionIds(fileId)).toEqual([
+        deleted.results[0].version_id,
+        restored.results[0].version_id,
+      ])
+      expect(await t.store.has(shaOf('p2'))).toBe(true)
+
+      // A restore over a live head replaces that head like any other write.
+      const next = await modifyAt(days(100), fileId, restored.results[0].version_id, 'p3')
+      clock = days(130)
+      await commit([{ op: 'restore', file_id: fileId, version_id: restored.results[0].version_id }])
+      await gc(days(131))
+      expect(await versionIds(fileId)).toContain(next)
+      expect(await t.store.has(shaOf('p3'))).toBe(true)
+      await everyHeadHasItsBytes()
+    })
+
+    it('never shortens a window when the clock was set back', async () => {
+      clock = days(20)
+      const { fileId, versions } = await history('img.png', ['p1'])
+      await modifyAt(days(0), fileId, versions[0]!, 'p2')
+
+      expect((await gc(days(30))).versions_removed).toBe(0)
+      expect(await versionIds(fileId)).toHaveLength(2)
+    })
+
+    it('keeps the window when the version that replaced it goes and the next is dated earlier', async () => {
+      const { fileId, versions } = await history('n.md', ['a note'])
+      clock = days(100)
+      const moved = await commit([
+        { op: 'move', file_id: fileId, base_version_id: versions[0], to_path: 'n.bin' },
+      ])
+      const second = moved.results[0].version_id as string
+      // The clock is set back a day, and the attachment is overwritten.
+      const third = await modifyAt(days(99), fileId, second, 'an attachment')
+
+      // The move's own fourteen days are over, but it alone says when the note was replaced.
+      await gc(days(115))
+      await gc(days(464.5))
+      expect(await versionIds(fileId)).toContain(versions[0])
+      expect(await t.store.has(shaOf('a note'))).toBe(true)
+
+      await gc(days(465.5))
+      expect(await versionIds(fileId)).toEqual([third])
+      expect(await t.store.has(shaOf('a note'))).toBe(false)
+    })
+
+    it('merges an offline edit of a long untouched note over its real base', async () => {
+      const lines = (first: string, last: string): string => `${first}\n\nmiddle\n\n${last}\n`
+      const { fileId, versions } = await history('n.md', [lines('top', 'bottom')])
+      await modifyAt(days(400), fileId, versions[0]!, lines('top, edited here', 'bottom'))
+      const swept = later(days(400), 6 * HOUR_MS)
+      await gc(swept)
+
+      clock = swept
+      const offline = lines('top', 'bottom, edited offline')
+      await putBlob(offline)
+      const merged = await commit([modify(fileId, versions[0]!, offline, 9)])
+      expect(merged.results[0].status).toBe('merged')
+      expect((await t.store.get(merged.results[0].sha)).toString()).toBe(
+        lines('top, edited here', 'bottom, edited offline')
+      )
+    })
+  })
+
   it('keeps the last version a deleted file had bytes in, however old', async () => {
     const { fileId, versions } = await history('d.md', ['d1', 'd2'])
     const deleted = await commit([{ op: 'delete', file_id: fileId, base_version_id: versions[1] }])

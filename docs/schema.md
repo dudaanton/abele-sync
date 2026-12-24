@@ -75,6 +75,11 @@ Versions retain SHA, actual size, authored mtime, receipt time, merge provenance
 canonical paths and immutable retention class. Wide byte/time/sequence columns
 are bigint on PostgreSQL. Live file paths remain unique case-insensitively.
 
+A version's retention window runs from when a later version replaced it, not from
+when it was written, so a long-untouched file that is overwritten stays
+restorable for the whole window. If the clock was set back in between, a sweep
+keeps the version that dates the replacement until that window ends.
+
 Storage cleanup uses spaces/settings and live token receipts. Live heads,
 restore dependencies and merge bases remain retained. Partial content reads use
 both current membership and recorded version-time visibility. Authorized history

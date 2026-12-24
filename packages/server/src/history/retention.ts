@@ -16,6 +16,10 @@ import { withVaultLock } from '../oplog/lock.js'
  * The nightly sweep: history older than its vault's window goes, the blobs
  * nothing points at any more go with it, and abandoned uploads are cleared out.
  *
+ * A version's window runs from when it was replaced, not from when it was
+ * written: a file untouched for a year and overwritten by mistake today has its
+ * old bytes for the whole window from today.
+ *
  * A vault is swept under its own lock, so a commit and a sweep never touch the
  * same file at once: a commit writes its version and only then stats the blob
  * it names, and a deletion landing between those two steps would leave a
@@ -184,10 +188,78 @@ interface VersionRow {
   retention_class: RetentionClass | null
 }
 
+/** When `next` replaced `version`. A clock set back between the two must not shorten the window. */
+const replacedBy = (version: VersionRow, next: VersionRow): string =>
+  next.created_at > version.created_at ? next.created_at : version.created_at
+
+/** The versions of each file, in the order they were written. */
+function historiesOf(versions: VersionRow[]): VersionRow[][] {
+  const byFile = new Map<string, VersionRow[]>()
+  for (const version of versions) {
+    const own = byFile.get(version.file_id)
+    if (own === undefined) byFile.set(version.file_id, [version])
+    else own.push(version)
+  }
+  for (const own of byFile.values()) own.sort((a, b) => a.no - b.no)
+  return [...byFile.values()]
+}
+
+/**
+ * When each version stopped being its file's head. A version with none after it has not been
+ * replaced and is not in the map. Where versions between were swept, the next one left was
+ * written later still, or the sweep would have kept one of them (`datesToKeep`), so a gap only
+ * ever makes a window longer.
+ */
+function replacedAt(histories: VersionRow[][]): Map<string, string> {
+  const replaced = new Map<string, string>()
+  for (const own of histories) {
+    for (let at = 0; at + 1 < own.length; at += 1) {
+      const version = own[at]!
+      replaced.set(version.id, replacedBy(version, own[at + 1]!))
+    }
+  }
+  return replaced
+}
+
+/**
+ * The versions about to go that still say when one inside its window was replaced. With the
+ * version after it swept, a window runs from the next one left; when the clock was set back
+ * between the two, that one is dated earlier and the window would end early. So the version
+ * after it stays for as long as the window does.
+ */
+function datesToKeep(
+  histories: VersionRow[][],
+  keep: ReadonlySet<string>,
+  inWindow: ReadonlySet<string>
+): string[] {
+  const needed: string[] = []
+  for (const own of histories) {
+    /** The first version after `at` that stays. */
+    let left: VersionRow | undefined
+    for (let at = own.length - 1; at >= 0; at -= 1) {
+      const version = own[at]!
+      const next = own[at + 1]
+      if (!keep.has(version.id)) continue
+      if (
+        next !== undefined &&
+        left !== undefined &&
+        next !== left &&
+        inWindow.has(version.id) &&
+        replacedBy(version, left) < replacedBy(version, next)
+      ) {
+        needed.push(next.id)
+      }
+      left = version
+    }
+  }
+  return needed
+}
+
 /**
  * Which versions this sweep leaves behind: everything inside its window, every
  * file's head, the last version a deleted file had bytes in, and — following
- * that set until it stops growing — whatever a kept version needs to be read.
+ * that set until it stops growing — whatever a kept version needs to be read
+ * or to have its window counted right.
  */
 function kept(
   files: { id: string; head_version_id: string | null; deleted_at: string | null }[],
@@ -213,16 +285,25 @@ function kept(
     return cutoff
   }
 
+  const histories = historiesOf(versions)
+  const replaced = replacedAt(histories)
+  const inWindow = new Set<string>()
   const fileIds = new Set(files.map((file) => file.id))
   for (const version of versions) {
     // Path changes, restores and scripts_folder changes cannot shorten older versions' windows.
     // Only the current numeric setting for the version's immutable class controls its age.
     const category = version.retention_class
     if (
+      category !== null &&
+      (replaced.get(version.id) ?? version.created_at) >= cutoffFor(category)
+    ) {
+      inWindow.add(version.id)
+    }
+    if (
       pins.has(version.id) ||
       !fileIds.has(version.file_id) ||
       category === null ||
-      version.created_at >= cutoffFor(category)
+      inWindow.has(version.id)
     ) {
       keep.add(version.id)
     }
@@ -240,6 +321,12 @@ function kept(
     const needs = [mergeBase(version), version.op === 'restore' ? version.prev_version_id : null]
     for (const id of needs) {
       if (id === null || !byId.has(id) || keep.has(id)) continue
+      keep.add(id)
+      queue.push(id)
+    }
+    if (at < queue.length - 1) continue
+    // Everything read so far: what this leaves of a history may need a date kept, and so on.
+    for (const id of datesToKeep(histories, keep, inWindow)) {
       keep.add(id)
       queue.push(id)
     }
