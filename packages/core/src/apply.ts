@@ -19,7 +19,7 @@ import type { StateEntry, StateStore } from './state.js'
 import { chunks, MAX_CHUNK_BYTES, type ChunkSource } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
 import { EngineError } from './errors.js'
-import { retentionSnapshot } from './removalRetention.js'
+import { retainedCopies } from './removalRetention.js'
 
 /** The bytes of sources already in memory and hashed: nothing can change them since. */
 const hashedSnapshots = new WeakMap<ChunkSource, Uint8Array>()
@@ -230,8 +230,8 @@ export async function localContentSource(
   }
   // Recovery payloads intentionally stay out of the ordinary filesystem listing.
   // Their durable owner summary supplies candidates without exposing private files.
-  for (const row of await retentionSnapshot(fs, { signal })) {
-    if (row.expected.sha !== sha || (size !== undefined && row.expected.size !== size)) continue
+  for (const row of await retainedCopies(fs, sha, { signal })) {
+    if (size !== undefined && row.expected.size !== size) continue
     const source = await read(row.victim)
     if (source !== null) return source
   }

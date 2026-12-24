@@ -28,6 +28,7 @@ function recoveryHousekeeping(path: string): boolean {
       path
     ) ||
     path === '.abele-sync/retained-removals/summary.json' ||
+    path === '.abele-sync/retained-removals/recent.json' ||
     /^\.abele-sync\/tmp\/[a-f0-9]{24}$/.test(path) ||
     /^\.abele-sync\/(?:stages|conditional|installations|retained-removals)\/(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/(?:meta\.json|meta\.next|intent\.json|data|base|victim)$/.test(
       path

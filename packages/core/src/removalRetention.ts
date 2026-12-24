@@ -1,4 +1,4 @@
-import type { ConditionalFileOperation, FileSystem, FileVersion } from './fs.js'
+import type { ConditionalFileOperation, FileInfo, FileSystem, FileVersion } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { sha256 } from './hash.js'
@@ -12,6 +12,12 @@ import { pool } from './apply.js'
 import { isFileFailure } from './fileRetry.js'
 
 const SUMMARY = '.abele-sync/retained-removals/summary.json'
+/** Owners changed since the summary was written, for a pull that replaces many files: each one
+ * would otherwise rewrite the whole list. It names the summary it adds to by its hash, so
+ * writing a new summary retires it in the same step. Only a summary that ends in a newline can
+ * have one: a start after anything else reads the summary alone. */
+const RECENT = '.abele-sync/retained-removals/recent.json'
+const RECENT_OWNERS = 64
 const DAY = 86400000
 export interface RemovalRetentionPolicy extends ScanScheduling {
   maxBytes?: number
@@ -56,6 +62,8 @@ interface RetentionRuntime {
   volatile: Map<string, { base: StateEntry; committed: boolean }>
   /** Live cohorts are already durable, but their caller still owns settlement. */
   cohorts?: Map<string, number>
+  /** Counts the summaries written by this process, whichever adapter wrote them. */
+  summaries?: number
 }
 const runtimeKey = Symbol.for('abele.sync.removal-retention-runtime-v1')
 const shared = globalThis as unknown as Record<symbol, RetentionRuntime | undefined>
@@ -330,28 +338,118 @@ export async function retentionSnapshot(
   fs: FileSystem,
   options: ScanScheduling = {}
 ): Promise<RetainedRemoval[]> {
-  if ((await fs.stat(SUMMARY)) === null) return []
-  let text: string
-  if (fs.openRead) {
-    const source = await fs.openRead(SUMMARY),
-      decoder = new TextDecoder(),
-      pieces: string[] = []
-    try {
-      for (let offset = 0; offset < source.size;) {
-        const bytes = await source.read(offset, Math.min(MAX_CHUNK_BYTES, source.size - offset))
-        if (!bytes.length) throw new EngineError('io', 'truncated removal summary')
-        offset += bytes.length
-        pieces.push(decoder.decode(bytes, { stream: true }))
-      }
-      pieces.push(decoder.decode())
-      await source.assertUnchanged()
-      text = pieces.join('')
-    } finally {
-      await source.close()
+  const { base, recent } = await readOwners(fs, options)
+  return recent.size === 0 ? [...base.values()] : [...new Map([...base, ...recent]).values()]
+}
+
+type Owners = ReadonlyMap<string, RetainedRemoval>
+interface RetentionRecord {
+  /** The summary's hash; null when there is none yet. */
+  sha: string | null
+  /** Whether owners may be recorded beside it. */
+  open: boolean
+  base: Owners
+  recent: Owners
+}
+async function readText(fs: FileSystem, path: string): Promise<string> {
+  if (!fs.openRead) return new TextDecoder().decode(await fs.read(path))
+  const source = await fs.openRead(path),
+    decoder = new TextDecoder(),
+    pieces: string[] = []
+  try {
+    for (let offset = 0; offset < source.size;) {
+      const bytes = await source.read(offset, Math.min(MAX_CHUNK_BYTES, source.size - offset))
+      if (!bytes.length) throw new EngineError('io', 'truncated removal summary')
+      offset += bytes.length
+      pieces.push(decoder.decode(bytes, { stream: true }))
     }
-  } else text = new TextDecoder().decode(await fs.read(SUMMARY))
-  const raw: unknown = JSON.parse(text)
-  return runSteps(decodeSnapshotSteps(raw), new ScanWork(options))
+    pieces.push(decoder.decode())
+    await source.assertUnchanged()
+    return pieces.join('')
+  } finally {
+    await source.close()
+  }
+}
+const byId = (rows: readonly RetainedRemoval[]): Owners => new Map(rows.map((row) => [row.id, row]))
+async function readOwners(
+  fs: FileSystem,
+  options: ScanScheduling,
+  known?: Pick<RetentionRecord, 'sha' | 'open' | 'base'>
+): Promise<RetentionRecord> {
+  if (!known) {
+    if ((await fs.stat(SUMMARY)) === null)
+      return { sha: null, open: false, base: new Map(), recent: new Map() }
+    const text = await readText(fs, SUMMARY)
+    known = {
+      sha: await sha256(new TextEncoder().encode(text)),
+      open: text.endsWith('\n'),
+      base: byId(await runSteps(decodeSnapshotSteps(JSON.parse(text)), new ScanWork(options))),
+    }
+  }
+  const recent =
+    !known.open || (await fs.stat(RECENT)) === null
+      ? []
+      : decodeRecentOwners(JSON.parse(await readText(fs, RECENT)), known.sha!)
+  return { ...known, recent: byId(recent) }
+}
+/** The owners a `recent.json` adds to the summary of this hash; none when it is of another. */
+export function decodeRecentOwners(raw: unknown, summarySha: string): RetainedRemoval[] {
+  const file = raw as { summary?: unknown; owners?: unknown } | null
+  if (!file || typeof file !== 'object' || typeof file.summary !== 'string')
+    throw new EngineError('io', 'invalid removal retention summary')
+  return file.summary === summarySha ? decodeRetentionSnapshot(file.owners) : []
+}
+
+/** Summaries parsed already, per adapter. The rows are shared: replace them, never change them. */
+const parsed = new WeakMap<
+  FileSystem,
+  { summaries: number; info: FileInfo; sha: string; open: boolean; base: Owners }
+>()
+async function knownOwners(fs: FileSystem, options: ScanScheduling = {}): Promise<RetentionRecord> {
+  const info = await fs.stat(SUMMARY)
+  const summaries = runtime.summaries ?? 0
+  const had = parsed.get(fs)
+  if (
+    had &&
+    info &&
+    had.summaries === summaries &&
+    had.info.size === info.size &&
+    had.info.mtime === info.mtime &&
+    had.info.ctime === info.ctime
+  )
+    return readOwners(fs, options, had)
+  const record = await readOwners(fs, options)
+  if (info && record.sha !== null && summaries === (runtime.summaries ?? 0))
+    parsed.set(fs, { ...record, summaries, info, sha: record.sha })
+  return record
+}
+/** Victims that may still hold these bytes, without reading the whole list for each question. */
+export async function retainedCopies(
+  fs: FileSystem,
+  sha: string,
+  options: ScanScheduling = {}
+): Promise<Readonly<RetainedRemoval>[]> {
+  const { base, recent } = await knownOwners(fs, options)
+  const found: RetainedRemoval[] = []
+  for (const row of base.values())
+    if (row.expected.sha === sha && !recent.has(row.id)) found.push(row)
+  for (const row of recent.values()) if (row.expected.sha === sha) found.push(row)
+  return found
+}
+/** Record a few changed owners beside the summary, or in it once there are many. */
+async function saveChanged(
+  fs: FileSystem,
+  record: RetentionRecord,
+  changed: readonly RetainedRemoval[]
+): Promise<void> {
+  const recent = new Map([...record.recent, ...byId(changed)])
+  if (!record.open || recent.size > RECENT_OWNERS) {
+    // Left by a summary this one could come to equal; nothing reads it now.
+    if (!record.open && (await fs.stat(RECENT)) !== null) await fs.remove(RECENT)
+    return save(fs, [...new Map([...record.base, ...recent]).values()], '\n')
+  }
+  const file = { summary: record.sha, owners: [...recent.values()] }
+  await fs.writeAtomic(RECENT, new TextEncoder().encode(JSON.stringify(file)), Date.now())
 }
 export function decodeRetentionSnapshot(raw: unknown): RetainedRemoval[] {
   return runSteps(decodeSnapshotSteps(raw))
@@ -398,8 +496,15 @@ function* decodeSnapshotSteps(raw: unknown): Generator<void, RetainedRemoval[]> 
   }
   return raw as RetainedRemoval[]
 }
-async function save(fs: FileSystem, rows: RetainedRemoval[]) {
-  await fs.writeAtomic(SUMMARY, new TextEncoder().encode(JSON.stringify(rows)), Date.now())
+async function save(fs: FileSystem, rows: RetainedRemoval[], end = '') {
+  const written = () => (runtime.summaries = (runtime.summaries ?? 0) + 1)
+  // Counted on both sides: a list read while this is written belongs to neither count.
+  written()
+  try {
+    await fs.writeAtomic(SUMMARY, new TextEncoder().encode(JSON.stringify(rows) + end), Date.now())
+  } finally {
+    written()
+  }
 }
 function timestamp(value: number): number {
   if (!Number.isSafeInteger(value) || value < 0)
@@ -758,8 +863,7 @@ export async function retainPublishedVictim(
   publication?: RemovalPublication
 ): Promise<void> {
   await exclusive(async () => {
-    const rows = await retentionSnapshot(fs),
-      id = crypto.randomUUID()
+    const id = crypto.randomUUID()
     const row: RetainedRemoval = {
       id,
       path,
@@ -770,8 +874,7 @@ export async function retainPublishedVictim(
       replacement: true,
       ...(publication ? { publication } : {}),
     }
-    rows.push(row)
-    await save(fs, rows)
+    await saveChanged(fs, await knownOwners(fs), [{ ...row }])
     if (
       !(await fs.conditionalFile?.({
         path: source,
@@ -785,7 +888,7 @@ export async function retainPublishedVictim(
     if (row.expected.identity === undefined && capturedIdentity)
       row.expected = { ...row.expected, identity: capturedIdentity }
     row.capturedAt = Date.now()
-    await save(fs, rows)
+    await saveChanged(fs, await knownOwners(fs), [row])
   })
 }
 
@@ -796,16 +899,19 @@ export async function acknowledgePublication(
   publication: RemovalPublication
 ): Promise<void> {
   await exclusive(async () => {
-    const rows = await retentionSnapshot(fs)
-    let changed = false
-    for (const row of rows)
-      if (row.publication?.kind === publication.kind && row.publication.id === publication.id) {
-        if (row.phase === 'prepared') row.capturedAt = Date.now()
-        row.phase = 'committed'
-        delete row.publication
-        changed = true
-      }
-    if (changed) await save(fs, rows)
+    const record = await knownOwners(fs)
+    const changed: RetainedRemoval[] = []
+    const settle = ({ publication: owner, ...row }: RetainedRemoval) => {
+      if (owner?.kind !== publication.kind || owner.id !== publication.id) return
+      changed.push({
+        ...row,
+        ...(row.phase === 'prepared' ? { capturedAt: Date.now() } : {}),
+        phase: 'committed',
+      })
+    }
+    for (const row of record.base.values()) if (!record.recent.has(row.id)) settle(row)
+    for (const row of record.recent.values()) settle(row)
+    if (changed.length) await saveChanged(fs, record, changed)
   })
 }
 

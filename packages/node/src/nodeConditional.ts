@@ -15,7 +15,7 @@ import {
 } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { ConditionalFileOperation, FileVersion, RemovalPublication } from '@abele/sync-core'
-import { decodeRetentionSnapshot, EngineError } from '@abele/sync-core'
+import { decodeRecentOwners, decodeRetentionSnapshot, EngineError } from '@abele/sync-core'
 import { containedIn, isMissing } from './nodeFsGuard.js'
 import { syncParents, syncPath } from './nodeFsDurability.js'
 
@@ -461,16 +461,31 @@ async function publishMigrationMetadata(
 export async function recoverLegacyRetention(root: string, check: () => void): Promise<void> {
   const directory = await containedIn(root, '.abele-sync/retained-removals')
   let owned = new Set<string>(),
-    validSummary = false
+    rows: ReturnType<typeof decodeRetentionSnapshot> = [],
+    validSummary = false,
+    unreadableRecent = false
   try {
     const info = await lstat(`${directory}/summary.json`)
     if (!info.isFile() || info.isSymbolicLink()) throw new Error('invalid retention summary file')
-    owned = new Set(
-      decodeRetentionSnapshot(JSON.parse(await readFile(`${directory}/summary.json`, 'utf8'))).map(
-        (row) => row.id
-      )
-    )
+    const text = await readFile(`${directory}/summary.json`)
+    rows = decodeRetentionSnapshot(JSON.parse(text.toString('utf8')))
+    owned = new Set(rows.map((row) => row.id))
     validSummary = true
+    try {
+      const added = decodeRecentOwners(
+        JSON.parse(await readFile(`${directory}/recent.json`, 'utf8')),
+        createHash('sha256').update(text).digest('hex')
+      )
+      for (const row of added) owned.add(row.id)
+    } catch (error) {
+      if (!isMissing(error)) {
+        unreadableRecent = true
+        // Whether these were settled is lost with the file, and nothing would settle them again.
+        rows = rows.filter((row) => row.publication === undefined)
+        owned = new Set(rows.map((row) => row.id))
+        console.warn('Dropping unreadable recent retention owners; preserving captured bytes')
+      }
+    }
   } catch (error) {
     if (!isMissing(error))
       console.warn('Rebuilding unreadable removal retention summary; preserving all captured bytes')
@@ -481,11 +496,12 @@ export async function recoverLegacyRetention(root: string, check: () => void): P
       throw new Error('invalid legacy migration marker')
     if (
       validSummary &&
+      !unreadableRecent &&
       marker.size === 1 &&
       (await readFile(`${directory}/legacy-migrated`, 'utf8')) === '1'
     )
       return
-    if (!validSummary) {
+    if (!validSummary || unreadableRecent) {
       // Rebuilding the summary invalidates an older completion marker. Retire
       // it durably first, so a crash after summary publication must still visit
       // unfinished migration/temp files on the next startup.
@@ -508,7 +524,8 @@ export async function recoverLegacyRetention(root: string, check: () => void): P
   let incomplete = false
   for (const id of ids) {
     if (migrationTemporary.test(id)) continue
-    if (id === 'summary.json' || id === 'legacy-migrated' || owned.has(id)) continue
+    if (id === 'summary.json' || id === 'recent.json' || id === 'legacy-migrated') continue
+    if (owned.has(id)) continue
     const walk = async (relative: string): Promise<void> => {
       const folder = await containedIn(
         root,
@@ -526,7 +543,9 @@ export async function recoverLegacyRetention(root: string, check: () => void): P
         else if (stat.isFile() && !stat.isSymbolicLink())
           await recoverVictim(
             root,
-            !validSummary && path === 'victim' ? `Recovered.sync-conflict-${id}` : path,
+            (!validSummary || unreadableRecent) && path === 'victim'
+              ? `Recovered.sync-conflict-${id}`
+              : path,
             victim,
             id
           )
@@ -544,6 +563,16 @@ export async function recoverLegacyRetention(root: string, check: () => void): P
     }
   }
   if (!validSummary) await publishMigrationMetadata(root, directory, 'summary.json', '[]', check)
+  if (unreadableRecent) {
+    // Without its closing newline the summary has no recent owners, so the sync goes on. The
+    // file itself goes once every capture it could have owned is restored.
+    await publishMigrationMetadata(root, directory, 'summary.json', JSON.stringify(rows), check)
+    if (!incomplete) {
+      check()
+      await unlink(`${directory}/recent.json`)
+      await syncParents(`${directory}/recent.json`, root)
+    }
+  }
   for (const name of ids)
     if (migrationTemporary.test(name)) {
       check()

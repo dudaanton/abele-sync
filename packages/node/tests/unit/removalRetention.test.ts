@@ -1,7 +1,8 @@
 import { mkdtemp, rm, open, mkdir, writeFile, readFile, symlink, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { expect, it } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import { expect, it, vi } from 'vitest'
 import { sha256, retentionSnapshot, recoverRemovals } from '@abele/sync-core'
 import { NodeFileSystem } from '../../src/nodeFs.js'
 import { retentionHandedOver } from '../../src/removalSafety.js'
@@ -208,6 +209,70 @@ it('adopts legacy unowned retained bytes by restoring or exposing a conflict cop
     expect(await retentionSnapshot(fs)).toEqual([])
     expect(retentionHandedOver(join(root, '.abele-sync/retained-removals'))).toBe(true)
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+/** Files replaced through the host, so their old bytes are captured and handed over. */
+async function replaced(root: string, count: number) {
+  const fs = new NodeFileSystem(root)
+  for (let n = 0; n < count; n++) {
+    const path = `Notes/${n}.md`
+    await fs.writeAtomic(path, new TextEncoder().encode(`old ${n}`), 1000)
+    const receipt = randomUUID()
+    const applied = await fs.conditionalFile({
+      path,
+      expected: {
+        ...(await fs.stat(path))!,
+        sha: await sha256(new TextEncoder().encode(`old ${n}`)),
+      },
+      effect: { kind: 'write', bytes: new TextEncoder().encode(`new ${n}`), mtime: 2000, receipt },
+    })
+    expect(applied).toBe(true)
+    await fs.discardInstallation(receipt)
+  }
+  return fs
+}
+
+it('hands over the old bytes of replaced files recorded beside the summary', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'removal-recent-'))
+  try {
+    const folder = join(root, '.abele-sync/retained-removals')
+    const fs = await replaced(root, 4)
+    expect(JSON.parse(await readFile(join(folder, 'recent.json'), 'utf8')).owners).toHaveLength(4)
+    expect((await retentionSnapshot(fs)).map((row) => row.phase)).toEqual(
+      new Array(4).fill('committed')
+    )
+    expect(retentionHandedOver(folder)).toBe(true)
+    // A start adopts nothing: every capture has its owner, in one file or the other.
+    await new NodeFileSystem(root).recoverConditionalFiles()
+    expect((await readdir(root)).filter((name) => name.startsWith('Recovered'))).toEqual([])
+    expect(await retentionSnapshot(new NodeFileSystem(root))).toHaveLength(4)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('keeps the captured bytes and goes on when the recent owners cannot be read', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'removal-recent-torn-'))
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    const folder = join(root, '.abele-sync/retained-removals')
+    await replaced(root, 3)
+    await writeFile(join(folder, 'recent.json'), '{"summary":')
+    const fs = new NodeFileSystem(root)
+    await fs.recoverConditionalFiles()
+    const recovered = (await readdir(root)).filter((name) => name.startsWith('Recovered'))
+    const texts = await Promise.all(recovered.map((name) => readFile(join(root, name), 'utf8')))
+    expect(texts.sort()).toEqual(['old 0', 'old 1', 'old 2'])
+    expect(await retentionSnapshot(fs)).toEqual([])
+    expect(await readdir(folder)).not.toContain('recent.json')
+    for (let n = 0; n < 3; n++)
+      expect(await readFile(join(root, `Notes/${n}.md`), 'utf8')).toBe(`new ${n}`)
+    await new NodeFileSystem(root).recoverConditionalFiles()
+    expect(retentionHandedOver(folder)).toBe(true)
+  } finally {
+    warn.mockRestore()
     await rm(root, { recursive: true, force: true })
   }
 })

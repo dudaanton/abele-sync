@@ -10,7 +10,8 @@ export function canonicalCrashMetadata(
     (_match, identity: string) =>
       `"identity":${JSON.stringify(identities.has(identity) ? [...identities.get(identity)!].sort() : 'retired')}`
   )
-  if (!/(^|\/)\.abele-sync\/retained-removals\/summary\.json$/.test(path)) return identityData
+  if (!/(^|\/)\.abele-sync\/retained-removals\/(?:summary|recent)\.json$/.test(path))
+    return identityData
   // Every passing crash-model test finishes within 120 seconds. Captures that
   // cannot reach the 24-hour reclamation boundary in that time have identical
   // age eligibility. Preserve exact values for older/future timestamps, including

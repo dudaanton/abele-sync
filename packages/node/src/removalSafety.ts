@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { decodeRetentionSnapshot } from '@abele/sync-core'
+import { decodeRecentOwners, decodeRetentionSnapshot } from '@abele/sync-core'
 
 /** Retirement accepts only the explicit local owner handover. Unknown artifacts
  * still block; this is not an exemption for everything under the directory. */
@@ -9,7 +10,20 @@ export function retentionHandedOver(directory: string): boolean {
     const summary = join(directory, 'summary.json')
     if (!existsSync(summary) || !lstatSync(summary).isFile() || lstatSync(summary).isSymbolicLink())
       return false
-    const rows = decodeRetentionSnapshot(JSON.parse(readFileSync(summary, 'utf8')))
+    const text = readFileSync(summary)
+    const owners = new Map(
+      decodeRetentionSnapshot(JSON.parse(text.toString('utf8'))).map((row) => [row.id, row])
+    )
+    const recent = join(directory, 'recent.json')
+    if (existsSync(recent)) {
+      if (!lstatSync(recent).isFile()) return false
+      const added = decodeRecentOwners(
+        JSON.parse(readFileSync(recent, 'utf8')),
+        createHash('sha256').update(text).digest('hex')
+      )
+      for (const row of added) owners.set(row.id, row)
+    }
+    const rows = [...owners.values()]
     if (
       rows.some(
         (row) =>
@@ -19,7 +33,7 @@ export function retentionHandedOver(directory: string): boolean {
       return false
     const ids = new Set(rows.map((row) => row.id))
     return readdirSync(directory).every((name) => {
-      if (name === 'summary.json') return true
+      if (name === 'summary.json' || name === 'recent.json') return true
       if (name === 'legacy-migrated') {
         const marker = join(directory, name),
           info = lstatSync(marker)
