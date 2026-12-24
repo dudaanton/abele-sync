@@ -300,7 +300,11 @@ export class NodeFileSystem implements FileSystem {
         const path = prefix ? `${prefix}/${entry.name}` : entry.name
         if (self.isIgnored(path) || (self.skipHidden && isHiddenFolder(entry.name, prefix)))
           continue
-        const absolute = await self.contained(path)
+        // A backslash is a way out of the vault on Windows, where no name read here can have
+        // one. Elsewhere it is a letter of a name: list it, so the engine can say what is wrong.
+        const absolute = path.includes('\\')
+          ? join(directory, entry.name)
+          : await self.contained(path)
         const stat = await lstat(absolute)
         if (!stat.isDirectory() || stat.isSymbolicLink()) continue
         yield {

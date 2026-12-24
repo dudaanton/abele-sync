@@ -3,6 +3,7 @@ import {
   normalisePath,
   validatePath,
   caseKey,
+  neutralPath,
   splitPath,
   nextFreeName,
   kindOf,
@@ -216,5 +217,21 @@ describe('kindOf scripts folder', () => {
   })
   it('treats an empty scripts folder as no scripts folder', () => {
     expect(kindOf('x.js', '')).toBe('attachment')
+  })
+})
+
+describe('neutralPath', () => {
+  it.each([
+    [' Note.md', 'note.md'],
+    ['Folder/ Note.md', 'folder/note.md'],
+    [' Folder/No\\te.md', 'folder/note.md'],
+    ['No\u0007te.md', 'note.md'],
+  ])('drops from %j what the wire refuses', (path, neutral) => {
+    expect(neutralPath(path)).toBe(neutral)
+  })
+
+  it('leaves a valid path as the server keys it', () => {
+    for (const path of ['Note?.md', 'Note.md.', 'A b/Con.md', 'Й.md'])
+      expect(neutralPath(path)).toBe(caseKey(path))
   })
 })

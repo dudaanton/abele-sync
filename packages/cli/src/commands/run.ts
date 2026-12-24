@@ -9,7 +9,7 @@ import { EXIT_REVOKED, EXIT_LOCKED, EXIT_OK, UsageError, type CommandContext } f
 import { personalRevocationBinding, recordRevoked, wasRevoked } from '../revoked.js'
 import { forgetJoinOnceDone } from '../join.js'
 import { codeHeldLine } from '../pluginCode.js'
-import { collisionLine } from './status.js'
+import { collisionLine, misnamedLine } from './status.js'
 import { openLog, type Log } from '../log.js'
 import { PROGRESS_FILE_MS, PROGRESS_LINE_MS, PushProgress, writeLive } from '../progress.js'
 import {
@@ -223,6 +223,7 @@ async function syncOnce(
   // The hook has logged the line and filed it; whoever ran this wants to see it too.
   ctx.io.out(summarise(report))
   for (const collision of report.collisions) ctx.io.out(collisionLine(collision))
+  for (const name of report.unsyncable ?? []) ctx.io.out(misnamedLine(name))
   if (report.deferred > 0) ctx.io.out(codeHeldLine(report.deferred))
   // Held deletes are a question for a person, not a failure: the run still did its job, and a
   // cron line that treats non-zero as broken would only nag (GUESS-16: exit 0).

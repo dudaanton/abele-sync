@@ -103,3 +103,14 @@ code points. `status --json` returns collision records and reasons. Linux CI req
 successful real-twin capability probe through `ABELE_REQUIRE_NORMALIZATION_SENSITIVE=1`.
 macOS tests probe the filesystem and skip real-twin cases when aliases cannot coexist;
 normalization-sensitive memory tests still run.
+
+## Names the wire refuses
+
+A name with a space before it, a backslash or control character in it, or more bytes than
+allowed is never sent. When a synced file or folder is renamed to one, the server keeps it under
+its old name: a missing file is held while a file under such a name has the same bytes, or the
+same path but for what is refused. Each scan decides again and stores no decision. A file edited
+and renamed to an otherwise different name is a delete, which history can undo.
+
+The names are in `SyncReport.unsyncable` and, as `scan` rows, in `EngineStatus.waitingFiles`; the
+CLI prints them as `misnamed`. Hidden names are left out of the vault as before.

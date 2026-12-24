@@ -27,6 +27,7 @@ import { isExcluded } from './selective.js'
 import { Staging } from './staging.js'
 import type { StateEntry } from './state.js'
 import type { WatchReports } from './watchReports.js'
+import { unsyncableReason, type UnsyncableName } from './unsyncable.js'
 import { refreshLocalPaths } from './localPaths.js'
 import { stoppableListings } from './guard.js'
 import { resumesScopeRecheck } from './pullRun.js'
@@ -116,6 +117,10 @@ export class SyncCycle {
   unsettled = new Set<string>()
   /** The wire paths the last scan held back as case collisions, so each is logged once. */
   private collided = new Set<string>()
+  /** The names the last scan found that the wire refuses; nothing before one has run. */
+  unsyncable: UnsyncableName[] = []
+  /** What was logged of them, so each is logged once. */
+  private misnamed = new Set<string>()
   /** Until a scan has run in this process, the disk may hold edits nobody reported. */
   unscanned = true
   /** Set by `rescan`: the next run winds the cursor back to 0 before it pulls. */
@@ -594,6 +599,7 @@ export class SyncCycle {
     const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), confirmed)
     this.ctx.set({ pending: judged.length })
     await this.noteCollisions(found.collisions, work)
+    this.noteUnsyncable(found.unsyncable ?? [])
 
     let before = first
     if (first.held.length > 0) {
@@ -756,6 +762,7 @@ export class SyncCycle {
       push: pushed,
       secondPull,
       collisions: found.collisions,
+      unsyncable: found.unsyncable ?? [],
       deferred: await this.countStaged(),
       joined: joining,
     }
@@ -844,6 +851,18 @@ export class SyncCycle {
       )
     }
     this.collided = now
+  }
+
+  /** A line for each name the wire refuses when it is met, and again when what it keeps changes. */
+  private noteUnsyncable(names: UnsyncableName[]): void {
+    this.unsyncable = names
+    const now = new Set<string>()
+    for (const name of names) {
+      const line = `scan: ${JSON.stringify(name.path)}: ${unsyncableReason(name)}`
+      now.add(line)
+      if (!this.misnamed.has(line)) this.ctx.log(line)
+    }
+    this.misnamed = now
   }
 
   /**

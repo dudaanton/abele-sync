@@ -223,6 +223,11 @@ export class LocalPaths {
     for (const [path, candidates] of this.entries)
       if (candidates.some((entry) => entry.kind === 'file')) yield path
   }
+  /** Every directory as the disk spells it, those the wire refuses included. */
+  *directoryPaths(): Iterable<string> {
+    for (const candidates of this.entries.values())
+      for (const entry of candidates) if (entry.kind === 'directory') yield entry.path
+  }
   /** An exact physical file in this inventory needs no spelling resolution. */
   hasPhysicalFile(wirePath: string, physicalPath: string): boolean {
     return (

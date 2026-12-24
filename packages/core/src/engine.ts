@@ -24,6 +24,7 @@ import { TransferBudget } from './streaming.js'
 import { requestReconciliation } from './reconciliation.js'
 import { SyncCancelled } from './cancellation.js'
 import { fileErrors } from './fileRetry.js'
+import { unsyncableWaiting } from './unsyncable.js'
 import { waitingSnapshot } from './incomingWaiting.js'
 export type { WaitingFile } from './fileRetry.js'
 
@@ -292,10 +293,18 @@ export class SyncEngine implements ExclusiveOperationPort {
     })
   }
 
+  /** Retries, names to change and refused incoming changes, as one list. */
+  private waiting(): Promise<import('./fileRetry.js').WaitingFile[]> {
+    return waitingSnapshot(this.opts.state, [
+      ...this.cycle.retries.list(),
+      ...unsyncableWaiting(this.cycle.unsyncable),
+    ])
+  }
+
   async waitingFiles(): Promise<import('./fileRetry.js').WaitingFile[]> {
     return this.exclusive(async () => {
       await this.cycle.retries.load()
-      return waitingSnapshot(this.opts.state, this.cycle.retries.list())
+      return this.waiting()
     })
   }
 
@@ -521,7 +530,7 @@ export class SyncEngine implements ExclusiveOperationPort {
       throw error
     } finally {
       this.activeCycle = false
-      const waitingFiles = await waitingSnapshot(this.opts.state, this.cycle.retries.list())
+      const waitingFiles = await this.waiting()
       this.set({ waiting: waitingFiles.length, waitingFiles })
       if (waitingFiles.length) this.log(`sync: ${waitingFiles.length} waiting`)
       // File timers must not bypass network/auth/server failure handling.

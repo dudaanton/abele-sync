@@ -8,6 +8,7 @@ import type { BusyPaths, PathMatcher } from './ignore.js'
 import type { PullReport } from './puller.js'
 import type { PushReport } from './pusher.js'
 import type { CaseCollision } from './scanner.js'
+import type { UnsyncableName } from './unsyncable.js'
 import type { SelectiveSettings } from './selective.js'
 import type { StateStore } from './state.js'
 import type { RecoveryReadiness } from './external/recovery.js'
@@ -185,6 +186,12 @@ export interface SyncReport {
   secondPull: PullReport | null
   /** Fresh files the scan held back, a synced file having their name but for case. */
   collisions: CaseCollision[]
+  /**
+   * Files and folders whose names the wire refuses, with the synced files the server keeps for
+   * them (`ScanResult.unsyncable`). The host asks the person to rename them; each is a row of
+   * `EngineStatus.waitingFiles` too. Always set by the engine; optional so a literal types.
+   */
+  unsyncable?: UnsyncableName[]
   /**
    * Changes staged and waiting for the host once this sync was done (`EngineOptions.defer`).
    * How many of them were news in this sync is `pull.deferred`, plus `push.deferred` (the

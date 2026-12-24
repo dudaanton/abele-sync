@@ -5,8 +5,10 @@ import {
   readReconciliation,
   readStaged,
   scan,
+  unsyncableReason,
   type CaseCollision,
   type ScanFilter,
+  type UnsyncableName,
 } from '@abele/sync-core'
 import { codeGroups, codeHeldLine, codeText } from '../pluginCode.js'
 import { stateFolder } from '../config.js'
@@ -101,6 +103,11 @@ export async function runStatus(opts: StatusOptions, ctx: CommandContext): Promi
             ...collision,
             reason: collisionLine(collision),
           })),
+          misnamed: (found.unsyncable ?? []).map((name) => ({
+            path: name.path,
+            keeps: name.keeps,
+            reason: unsyncableReason(name),
+          })),
         })
       )
       return EXIT_OK
@@ -127,6 +134,7 @@ export async function runStatus(opts: StatusOptions, ctx: CommandContext): Promi
     say('last error', tail.lastError ?? 'none')
     for (const line of tail.refused) say('refused', line)
     for (const collision of found.collisions) say('held', collisionLine(collision))
+    for (const name of found.unsyncable ?? []) say('misnamed', misnamedLine(name))
     const connection = await vault.client.connection()
     say('scope', `${connection.scope.kind} ${connection.scope.path}`)
     say('limit', humanBytes(connection.limits.max_file_bytes))
@@ -146,6 +154,10 @@ export const collisionLine = ({ path, with: synced }: CaseCollision): string => 
     ? `normalization collision: ${path} (${points(path)}): ${synced} (${points(synced)}); rename one of them`
     : `${path}: ${synced} is synced under the same name but for case; rename one of them`
 }
+
+/** A file or folder whose name the server refuses, and what to do about it, in one line. */
+export const misnamedLine = (name: UnsyncableName): string =>
+  `${JSON.stringify(name.path)}: ${unsyncableReason(name)}`
 
 interface LogTail {
   lastSyncAt: string | null

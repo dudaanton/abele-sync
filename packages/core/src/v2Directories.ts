@@ -6,6 +6,7 @@ import { checkCancellation } from './cancellation.js'
 import {
   AbeleError,
   caseKey,
+  neutralPath,
   V2CommitOpSchema,
   V2ManifestItemSchema,
   PathSchema,
@@ -21,6 +22,7 @@ import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, wirePath } from './localPaths.js'
 import { freshFingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
+import { holdRenamed, isMisnamed, misnamedFiles, refusedName } from './unsyncable.js'
 
 const KEY = 'v2-directories'
 const DocumentSchema = z
@@ -743,9 +745,15 @@ export class V2Directories {
     )
       return
     const local: Array<{ path: string; identity: string; mtime: number }> = []
+    // Folders under a name the wire refuses: never published, and maybe a known one renamed.
+    const misnamed: Array<{ path: string; identity: string }> = []
     const inventory = beforeReplay
     for await (const dir of this.fs.listDirectories()) {
       await work.step()
+      if (refusedName(dir.path) !== null) {
+        if (isMisnamed(dir.path)) misnamed.push(dir)
+        continue
+      }
       const path = wirePath(dir.path)
       if (this.includes(path) && !inventory.blocked(path)) {
         inventory.resolve(path, 'directory')
@@ -859,6 +867,7 @@ export class V2Directories {
     const evidenceRows = new Map(
       previousEvidence.map((row) => [JSON.stringify([row.source, row.path]), row])
     )
+    const renamed = await this.heldForNames(roots, childrenByParent, inventory, misnamed, work)
     const plans: Array<{ old: LocalDirectory; moved?: (typeof local)[number]; empty: boolean }> = []
     for (const old of roots.sort((a, b) => a.path.length - b.path.length)) {
       this.signal?.throwIfAborted()
@@ -913,6 +922,9 @@ export class V2Directories {
         }
         continue
       }
+      // Still here under a name the wire refuses, or a file of it is: no delete, for as long
+      // as it is so. The scan tells the person which name to change.
+      if (!moved && renamed.has(old)) continue
       plans.push({ old, moved, empty })
     }
     doc.refused = [...(doc.refused ?? []).filter((row) => !row.evidence), ...evidenceRows.values()]
@@ -1002,6 +1014,47 @@ export class V2Directories {
   }
 
   /** A recreated directory revokes the old recursive-delete intent, never current bytes. */
+  /**
+   * The missing folders that are still here, whole or in part, under a name the wire refuses:
+   * the folder itself, by its identity or its name, or any file the scan would hold a delete
+   * for. Deleting the folder on the server would take those files with it.
+   */
+  private async heldForNames(
+    roots: readonly LocalDirectory[],
+    childrenByParent: ReadonlyMap<string, StateEntry[]>,
+    inventory: LocalPaths,
+    misnamed: ReadonlyArray<{ path: string; identity: string }>,
+    work: ScanWork
+  ): Promise<Set<LocalDirectory>> {
+    const kept = new Set<LocalDirectory>()
+    if (roots.length === 0) return kept
+    const identities = new Set(misnamed.map((dir) => dir.identity))
+    const names = new Set(misnamed.map((dir) => neutralPath(dir.path)))
+    const lost: StateEntry[] = []
+    for (const old of roots) {
+      if (identities.has(old.identity) || names.has(neutralPath(old.path))) {
+        kept.add(old)
+        continue
+      }
+      for (const child of childrenByParent.get(old.path) ?? []) {
+        await work.step()
+        if (!inventory.hasPhysicalFile(child.wirePath, child.path)) lost.push(child)
+      }
+    }
+    if (lost.length === 0) return kept
+    const files = await misnamedFiles(this.fs, work)
+    const { held } = await holdRenamed(
+      files,
+      [],
+      lost,
+      async (info) => (await freshFingerprintFile(this.fs, info.path, sha256, this.signal)).sha,
+      work,
+      this.signal
+    )
+    for (const old of roots)
+      if ((childrenByParent.get(old.path) ?? []).some((child) => held.has(child))) kept.add(old)
+    return kept
+  }
   async retireRecreatedDelete(snapshot?: Document): Promise<boolean> {
     const doc = snapshot ?? (await this.read()),
       pending = doc.pending

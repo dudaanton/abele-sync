@@ -13,6 +13,14 @@ import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
+import {
+  holdRenamed,
+  isFolderIcon,
+  isMisnamed,
+  refusedName,
+  type Misnamed,
+  type UnsyncableName,
+} from './unsyncable.js'
 
 /**
  * The scanner: what is on disk against what was last synced, as the ops a push commits.
@@ -77,6 +85,12 @@ export interface ScanResult {
   skipped: SkippedPath[]
   /** Fresh files held back because a synced file already has their name; see `CaseCollision`. */
   collisions: CaseCollision[]
+  /**
+   * Files and folders whose names the wire refuses, with the synced files held for them: those
+   * are missing from the disk and yet are no delete. Hidden paths, and ignored ones that were
+   * never synced, are left out. Always set by `scan`; optional so a literal still types.
+   */
+  unsyncable?: UnsyncableName[]
 }
 
 export interface ScanOptions extends ScanScheduling {
@@ -211,6 +225,7 @@ async function walkTree(
   collisions: CaseCollision[],
   remembered: Map<string, { winner: string; losers: string[] }>,
   inventory: LocalPaths,
+  misnamed: Misnamed[],
   work: ScanWork
 ): Promise<Map<string, FileInfo>> {
   const candidates = new Map<string, FileInfo[]>()
@@ -228,6 +243,11 @@ async function walkTree(
       if (isEngineOwn(wirePath)) continue
     } catch (error) {
       skip(info.path, reasonOf(error))
+      if (isMisnamed(info.path)) {
+        const told =
+          !isFolderIcon(info.path) && !filter.excluded(info.path.normalize('NFC'), info.size)
+        misnamed.push({ info, told })
+      }
       continue
     }
     present.add(wirePath)
@@ -333,11 +353,15 @@ async function readState(state: StateStore, work: ScanWork): Promise<Map<string,
  * the deleted note's history, walk past the delete guard as a move, and have another device's
  * edits to the deleted note merged into it. Anything not paired here is a delete, which the
  * guard judges, and a create.
+ *
+ * `hold` is asked in between, about what no bytes have paired: which of those files are still
+ * here under a name the wire refuses. They are neither compared with another note nor deleted.
  */
 async function pairRenames(
   missing: StateEntry[],
   fresh: string[],
   hashes: Map<string, string>,
+  hold: (lost: StateEntry[]) => Promise<ReadonlySet<StateEntry>>,
   sameFile: (lost: StateEntry, found: string) => Promise<boolean>,
   work: ScanWork
 ): Promise<Map<string, string>> {
@@ -374,7 +398,9 @@ async function pairRenames(
     moved.add(target)
   }
 
-  const leftMissing = await work.collect(missing, (entry) => !moves.has(entry.wirePath))
+  const unpaired = await work.collect(missing, (entry) => !moves.has(entry.wirePath))
+  const held = await hold(unpaired)
+  const leftMissing = await work.collect(unpaired, (entry) => !held.has(entry))
   const leftFresh = await work.collect(fresh, (path) => !moved.has(path))
   const lostOne = leftMissing[0]
   const freshOne = leftFresh[0]
@@ -466,6 +492,7 @@ export async function scan(
   if (!opts.readOnly) await inventory.rememberDirectories(state, opts)
   const collisions: CaseCollision[] = await inventory.directoryCollisions(opts)
   const remembered = await rememberedCollisions(state)
+  const misnamed: Misnamed[] = []
   const files = await walkTree(
     fs,
     filter,
@@ -475,6 +502,7 @@ export async function scan(
     collisions,
     remembered,
     inventory,
+    misnamed,
     work
   )
   for (const path of remembered.keys()) {
@@ -682,6 +710,42 @@ export async function scan(
   await work.sort(fresh, byPath)
   await work.sort(missing, (a, b) => byPath(a.wirePath, b.wirePath))
   const classifiedTargets = await work.set(classified.values())
+  const misnamedFolders = await work.collect(
+    inventory.directoryPaths(),
+    // Asked as a folder is left out: by what would be under it.
+    (path) =>
+      refusedName(path) !== null &&
+      isMisnamed(path) &&
+      !filter.excluded(`${path.normalize('NFC')}/name`, 0)
+  )
+  let held: ReadonlySet<StateEntry> = new Set()
+  let unsyncable: UnsyncableName[] = []
+  // A file renamed to a name the wire refuses is still here, and is no delete.
+  const hold = async (lost: StateEntry[]): Promise<ReadonlySet<StateEntry>> => {
+    const answer = await holdRenamed(
+      misnamed,
+      misnamedFolders,
+      lost,
+      async (info) => {
+        const hint = opts.persistHints ? await readScanHint(state, info, hintEpoch) : null
+        if (hint !== null) return hint
+        const { sha, size } = await fingerprintFile(fs, info.path, hash, opts.signal)
+        const after = await fs.stat(info.path)
+        if (size !== info.size || after?.size !== info.size || after.mtime !== info.mtime)
+          throw new Error('file changed during scan')
+        if (opts.persistHints && !opts.readOnly && after.ctime === info.ctime)
+          await writeScanHint(state, info, hintEpoch, sha)
+        return sha
+      },
+      work,
+      opts.signal
+    )
+    held = answer.held
+    unsyncable = answer.unsyncable
+    return held
+  }
+  if (opts.pairMoves === false)
+    await hold(await work.collect(missing, (entry) => !classified.has(entry.wirePath)))
   const moves =
     opts.pairMoves === false
       ? new Map<string, string>()
@@ -692,6 +756,7 @@ export async function scan(
             (path) => !classified.has(path) && !classifiedTargets.has(path)
           ),
           hashes,
+          hold,
           async (lost, found) => {
             const path = diskPaths.get(found)
             if (
@@ -734,7 +799,7 @@ export async function scan(
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
     if (moves.has(entry.wirePath)) continue
-    if (unreadCandidate) {
+    if (unreadCandidate || held.has(entry)) {
       dirty.add(entry.wirePath)
       continue
     }
@@ -791,5 +856,5 @@ export async function scan(
   }
 
   await work.sort(collisions, (a, b) => byPath(a.wirePath, b.wirePath))
-  return { ops, hashes, diskPaths, infos, verified, dirty, skipped, collisions }
+  return { ops, hashes, diskPaths, infos, verified, dirty, skipped, collisions, unsyncable }
 }

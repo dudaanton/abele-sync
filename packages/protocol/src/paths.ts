@@ -93,6 +93,19 @@ export function validatePath(path: string): void {
   }
 }
 
+/**
+ * A path without what `validatePath` refuses inside its names: forbidden characters and the
+ * space before a name. Case is folded, as the server folds it. So ` a.md` and `a\.md` have the
+ * neutral form of `a.md`, while two valid paths share one only when they are one path to the
+ * server. A name that is too long has no shorter form.
+ */
+export function neutralPath(path: string): string {
+  return path
+    .split('/')
+    .map((seg) => caseKey(seg).split(FORBIDDEN).join('').trimStart())
+    .join('/')
+}
+
 /** The case-insensitive key a path is stored under: the path_ci column. */
 export function caseKey(path: string): string {
   for (let i = 0; i < path.length; i++)

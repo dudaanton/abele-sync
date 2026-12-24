@@ -10,6 +10,7 @@ import { encodeText, sha256 } from './hash.js'
 import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 import { AbeleError, fitGeneratedName, type ChangeItem } from '@abele/sync-protocol'
 import { isEngineOwn } from './selective.js'
+import { refusedName } from './unsyncable.js'
 import { StagedChanges } from './defer.js'
 import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
@@ -871,9 +872,14 @@ export async function reconciliationScan(
       }
     }
   }
-  if (active && found.skipped.length > 0)
+  // A name the wire refuses is passed over by every scan until somebody changes it: the file
+  // has nothing to reconcile, and what it was renamed from is held.
+  const unread = active
+    ? await work.collect(found.skipped, (one) => refusedName(one.path) === null)
+    : []
+  if (unread.length > 0)
     throw new Error(
-      `content reconciliation incomplete: ${found.skipped.length} paths could not be inspected`
+      `content reconciliation incomplete: ${unread.length} paths could not be inspected`
     )
   return { found, reconciliation, basis }
 }
