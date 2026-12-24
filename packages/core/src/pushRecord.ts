@@ -72,8 +72,8 @@ export class VerdictRecorder {
     result: CommitOpResult | undefined,
     at: number,
     verdicts: Verdicts,
-    /** What may cut short the reading of a file the server took as it was sent. */
-    signal: AbortSignal | null | undefined = this.opts.signal
+    /** Record what the server took even when a stop cuts short the reading of the file. */
+    evenStopped = false
   ): Promise<void> {
     if (result === undefined) throw new EngineError('protocol', 'an op came back without a result')
     const problem = verdicts.bad.get(at)
@@ -191,7 +191,25 @@ export class VerdictRecorder {
       if (sent === null) {
         throw new EngineError('protocol', `nothing on this disk to record for ${result.path}`)
       }
-      const observed = await this.acceptedObservation(target, sent, signal ?? undefined)
+      let observed: FileInfo | null
+      try {
+        observed = await this.acceptedObservation(target, sent)
+      } catch (error) {
+        if (!evenStopped || !this.opts.signal?.aborted) throw error
+        if (error instanceof EngineError && error.code === 'lost') throw error
+        // What the server holds is known; what the disk holds now is for the next scan to read.
+        await this.state.put({
+          path: target,
+          wirePath: result.path,
+          fileId: result.file_id,
+          versionId: result.version_id,
+          sha: sent.sha,
+          size: sent.size,
+          mtime: await this.unprovedMtime(target, sent),
+        })
+        this.count(result)
+        return
+      }
       if (observed === null) await this.keepBase(op, result, previous, target)
       else
         await this.remember(
@@ -261,18 +279,14 @@ export class VerdictRecorder {
   /** Acceptance is later than the scan/upload; only a proof obtained now can
    * authorize recording its current metadata. Keep this observation through ctime
    * certification instead of reading the file a second time. */
-  private async acceptedObservation(
-    target: string,
-    expected: Content,
-    signal: AbortSignal | undefined
-  ): Promise<FileInfo | null> {
+  private async acceptedObservation(target: string, expected: Content): Promise<FileInfo | null> {
     const before = await this.fs.stat(target)
     if (before === null) return null
-    let proof = await this.fs.fingerprintAfterAcceptance?.(target, expected, signal)
+    let proof = await this.fs.fingerprintAfterAcceptance?.(target, expected, this.opts.signal)
     if (proof == null) {
       const content = (await this.fs.verifiedInstallation?.(target, expected))
         ? { sha: expected.sha, size: expected.size }
-        : await freshFingerprintFile(this.fs, target, this.hash, signal)
+        : await freshFingerprintFile(this.fs, target, this.hash, this.opts.signal)
       proof = { ...before, ...content, path: target }
     }
     if (
@@ -399,16 +413,6 @@ export class VerdictRecorder {
     const base =
       op.op === 'create' ? { sha: result.sha!, size: result.size, mtime: result.mtime } : sent
     const version = 'base_version_id' in op ? op.base_version_id : result.version_id
-    const have = await this.fs.stat(target)
-    // A content hold can occur with unchanged/rounded metadata. Persist a
-    // mismatching scan hint so restart cannot mistake the known unsent edit for
-    // unchanged bytes. This is not timestamp/authorship or replacement proof.
-    const mtime =
-      have !== null && have.size === base.size && have.mtime === base.mtime
-        ? base.mtime === 0
-          ? 1
-          : base.mtime - 1
-        : base.mtime
     await this.state.put({
       path: target,
       wirePath: result.path,
@@ -416,8 +420,22 @@ export class VerdictRecorder {
       versionId: version,
       sha: base.sha,
       size: base.size,
-      mtime,
+      mtime: await this.unprovedMtime(target, base),
     })
+  }
+
+  /**
+   * A content hold can occur with unchanged/rounded metadata. Persist a
+   * mismatching scan hint so restart cannot mistake the known unsent edit for
+   * unchanged bytes. This is not timestamp/authorship or replacement proof.
+   */
+  private async unprovedMtime(
+    target: string,
+    base: { size: number; mtime: number }
+  ): Promise<number> {
+    const have = await this.fs.stat(target)
+    if (have === null || have.size !== base.size || have.mtime !== base.mtime) return base.mtime
+    return base.mtime === 0 ? 1 : base.mtime - 1
   }
 
   /**

@@ -5,12 +5,14 @@ import { push, resumeJournal } from '../../src/pusher.js'
 import { scan } from '../../src/scanner.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { sha256, encodeText } from '../../src/hash.js'
+import { EngineError } from '../../src/errors.js'
 import type { EngineClient } from '../../src/engineClient.js'
 
 type ProofFileSystem = FileSystem & {
   fingerprintAfterAcceptance?: (
     path: string,
-    expected: { sha: string; size: number }
+    expected: { sha: string; size: number },
+    signal?: AbortSignal
   ) => Promise<(FileInfo & { sha: string }) | null>
 }
 
@@ -176,4 +178,99 @@ it('commits settled receipts when cancellation interrupts the next post-acceptan
   expect(await f.state.get('0.md')).toEqual(settled)
   expect(await f.state.get('1.md')).toMatchObject({ fileId: 'f1', versionId: 'v1' })
   expect(await f.state.getJournal()).toBeNull()
+})
+
+/** A push of `count` new files that a stop meets at the point named, over a disk whose reads
+ * end only when they are told to. */
+async function stoppedPush(count: number, when: 'answer' | 'proof', changed = false) {
+  const f = await fixture(count),
+    controller = new AbortController()
+  let reads = 0
+  f.fs.fingerprintAfterAcceptance = (_path, _expected, signal?: AbortSignal) => {
+    reads++
+    return new Promise((_resolve, reject) => {
+      const end = () => reject(signal!.reason as Error)
+      if (signal?.aborted) end()
+      signal?.addEventListener('abort', end, { once: true })
+      if (when === 'proof') controller.abort()
+    })
+  }
+  const commit = f.client.commitRaw.bind(f.client)
+  f.client.commitRaw = async (...args) => {
+    const answer = await commit(...args)
+    if (changed) await f.fs.writeAtomic('0.md', encodeText('new'), 10)
+    if (when === 'answer') controller.abort()
+    return answer
+  }
+  const running = push(f.client, f.fs, f.state, f.found, {
+    expected: new ExpectedWrites(),
+    signal: controller.signal,
+  }).then(
+    () => 'settled',
+    (error: Error) => error.message
+  )
+  const ended = await Promise.race([
+    running,
+    new Promise<string>((resolve) => setTimeout(resolve, 2000, 'still reading')),
+  ])
+  return { ...f, ended, reads: () => reads }
+}
+
+it.each([
+  [1, 'answer'],
+  [1, 'proof'],
+  [3, 'proof'],
+] as const)(
+  'a stop records the first of %i accepted files without waiting for its reading (at the %s)',
+  async (count, when) => {
+    const f = await stoppedPush(count, when)
+    expect(f.ended).toBe(count === 1 ? 'settled' : 'sync stopped')
+    expect(f.reads()).toBeLessThanOrEqual(1)
+    const sha = await sha256(encodeText('old'))
+    expect(await f.state.get('0.md')).toMatchObject({ fileId: 'f0', versionId: 'v1', sha })
+    for (let n = 1; n < count; n++) expect(await f.state.get(`${n}.md`)).toBeNull()
+    expect((await f.state.getJournal()) === null).toBe(count === 1)
+
+    f.fs.fingerprintAfterAcceptance = undefined
+    f.client.versions = async () => []
+    if (count > 1) await resumeJournal(f.client, f.fs, f.state, { expected: new ExpectedWrites() })
+    expect(await f.state.getJournal()).toBeNull()
+    for (let n = 0; n < count; n++)
+      expect(await f.state.get(`${n}.md`)).toMatchObject({ fileId: `f${n}`, versionId: 'v1', sha })
+    expect((await scan(f.fs, f.state, { excluded: () => false })).ops).toEqual([])
+  }
+)
+
+it('a stop does not take the first accepted file for proved: an edit under it is still sent', async () => {
+  const f = await stoppedPush(1, 'answer', true)
+  expect(f.ended).toBe('settled')
+  expect(await f.state.get('0.md')).toMatchObject({
+    versionId: 'v1',
+    sha: await sha256(encodeText('old')),
+  })
+  // The edit has the size and the times of the file that was sent.
+  expect((await scan(f.fs, f.state, { excluded: () => false })).ops).toEqual([
+    expect.objectContaining({
+      op: 'modify',
+      base_version_id: 'v1',
+      sha: await sha256(encodeText('new')),
+    }),
+  ])
+})
+
+it('a claim lost with the stop still ends the run without a record', async () => {
+  const f = await fixture(),
+    controller = new AbortController()
+  f.fs.fingerprintAfterAcceptance = async () => {
+    controller.abort()
+    throw new EngineError('lost', 'claim revoked')
+  }
+  await expect(
+    push(f.client, f.fs, f.state, f.found, {
+      expected: new ExpectedWrites(),
+      signal: controller.signal,
+    })
+  ).rejects.toThrow()
+  expect(await f.state.get('0.md')).toBeNull()
+  expect(await f.state.getJournal()).not.toBeNull()
 })

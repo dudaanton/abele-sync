@@ -964,9 +964,9 @@ class Pusher {
                     results[at],
                     at,
                     verdicts,
-                    // A stop waits for what the server has taken to be recorded: the first
-                    // answer is settled whatever comes, and the rest are left to a replay.
-                    recorded === 0 ? null : this.opts.signal
+                    // The first answer is recorded even when a stop comes first, without
+                    // waiting for the file to be read; the rest are left to a replay.
+                    recorded === 0
                   )
                 )
               } catch (error) {
