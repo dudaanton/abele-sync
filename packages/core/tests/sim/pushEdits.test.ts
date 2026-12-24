@@ -75,6 +75,7 @@ for (const mode of ['publication', 'move', 'remove'] as const) {
               stages: new Map(),
               fetched: new Map([[incoming, remote]]),
               runs: [[0]],
+              stopped: false,
               wanted: new Set([incoming]),
               local: new Map(),
               stale: new Set(),
