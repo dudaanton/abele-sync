@@ -87,6 +87,28 @@ const progressPage = (progress: ManifestProgress, page: ManifestResponse) =>
     recheck: progress.recheck,
   })
 
+/**
+ * How far this ledger has followed the server. The cursor says it, except while a walk of the
+ * manifest is unfinished: that puts the cursor at 0, which says nothing about how old the ledger
+ * is. A walk started over keeps the cursor it left; a first one keeps the head it began at.
+ */
+export async function followedTo(state: StateStore): Promise<number> {
+  const cursor = await state.getCursor()
+  if (cursor > 0) return cursor
+  const generation = (await state.getMeta?.(GENERATION_KEY)) ?? null
+  const read = async (key: string) =>
+    JSON.parse((await state.getMeta?.(key)) ?? 'null') as {
+      generation?: string | null
+      since?: number
+      head?: number
+    } | null
+  const rewind = await read('pull-rewind-frontier')
+  const saved = rewind ?? (await read(MANIFEST_PROGRESS))
+  if (saved === null || (saved.generation ?? null) !== generation) return cursor
+  const reached = rewind === null ? saved.head : saved.since
+  return Number.isSafeInteger(reached) && reached! > 0 ? reached! : cursor
+}
+
 /** Repeated scope marks describe the walk already in progress, not a new rewind. */
 export async function resumesScopeRecheck(
   state: StateStore,
@@ -205,6 +227,14 @@ export class Puller {
   private get heldFiles() {
     return this.holds.files
   }
+  /**
+   * Files the manifest walk has to find on the server, or take away here. Every tracked file
+   * when the walk starts from nothing, and always the ones back in scope (`opts.recheck`).
+   * Only those last ones may also be downloaded again when their file is missing from the
+   * disk: a file that never left the scope is missing because somebody here moved or deleted
+   * it, and the scan has that to send.
+   */
+  private readonly confirm: Set<string>
   private bootstrapContext: ManifestProgress | null = null
   /** Set while the manifest is walked. */
   private walking = false
@@ -228,6 +258,7 @@ export class Puller {
     private readonly opts: PullOptions,
     private readonly report: PullReport
   ) {
+    this.confirm = new Set(opts.recheck)
     placementLimit(opts.placementConcurrency)
     if ((opts.placementConcurrency ?? 1) > 1) this.state = state = placementState(state)
     this.holds = new PullHolds(state)
@@ -290,7 +321,7 @@ export class Puller {
       const work = new ScanWork(scanScheduling(this.state))
       for await (const entry of this.state.all()) {
         await work.step()
-        ;(this.opts.recheck ??= new Set()).add(entry.fileId)
+        this.confirm.add(entry.fileId)
       }
     }
     if (checkpoint || this.report.cursor === 0) await this.bootstrap()
@@ -305,7 +336,7 @@ export class Puller {
       await this.follow()
       if (await this.retryObligations()) await this.save()
     }
-    if (this.report.bootstrapped && this.opts.recheck?.size) {
+    if (this.report.bootstrapped && this.confirm.size) {
       await this.recheck()
       // Recheck can add obligations after follow() has saved the frontier.
       await this.save()
@@ -360,7 +391,7 @@ export class Puller {
    * walk ran is in the feed, and only a file that is truly gone is in neither.
    */
   private async recheck(): Promise<void> {
-    for (const fileId of this.opts.recheck ?? []) {
+    for (const fileId of this.confirm) {
       checkCancellation(this.opts.signal)
       if (this.seen.has(fileId)) continue
       const entry = await this.state.byFileId(fileId)
@@ -448,7 +479,7 @@ export class Puller {
         rewindSince = rewind.since
       }
       const scope = (await this.state.getMeta?.('marked-scope')) ?? null
-      const recheck = [...(this.opts.recheck ?? [])]
+      const recheck = [...this.confirm]
       let progress: ManifestProgress | null = JSON.parse(
         (await this.state.getMeta?.(MANIFEST_PROGRESS)) ?? 'null'
       ) as ManifestProgress | null
@@ -580,7 +611,7 @@ export class Puller {
         )
         for (const item of page.items) handled.add(identity(item))
         checkpoint.heldChanges = []
-        checkpoint.seen = [...this.seen].filter((id) => this.opts.recheck?.has(id))
+        checkpoint.seen = [...this.seen].filter((id) => this.confirm.has(id))
         await this.commit(async (tx) => {
           await tx.setMeta?.(MANIFEST_PAGE_DATA, progressPage(checkpoint, page))
           await saveProgress(tx)

@@ -325,3 +325,88 @@ describe('a scope changed with no sync in between', () => {
     expect(await v.paths()).toEqual(['Burst/x.md', 'Burst/y.md', 'note.md'])
   })
 })
+
+describe('a file renamed or deleted in scope while the app was closed', () => {
+  /** A device stopped with every file of `burst` tracked and no cursor saved, or before a rescan. */
+  async function closed(name: string, kind: 'rescan' | 'interrupted rescan' | 'first pull') {
+    const { v, a, b } = await burst(name)
+    if (kind === 'rescan') return { v, a, b, resume: (next: Device) => next.rescan() }
+    const stopped = kind === 'first pull' ? await v.device('fresh') : a
+    // Everything is on the disk and in the ledger, and the connection goes before the end.
+    const manifest = stopped.client.manifest.bind(stopped.client)
+    const changes = stopped.client.changes.bind(stopped.client)
+    let calls = 0
+    stopped.client.changes = async (...args) => {
+      if (++calls > (kind === 'first pull' ? 1 : 0)) throw new Error('the connection went')
+      return changes(...args)
+    }
+    if (kind === 'first pull')
+      stopped.client.manifest = async (cursor, ...rest) => {
+        if (cursor !== null) throw new Error('the connection went')
+        const page = await manifest(cursor, ...rest)
+        return { ...page, next: 'last' }
+      }
+    await expect(kind === 'first pull' ? stopped.sync() : stopped.rescan()).rejects.toThrow()
+    expect(await stopped.cursor()).toBe(0)
+    expect(await stopped.text('Burst/x.md')).toBe('x\n')
+    await stopped.engine.stop()
+    if (kind === 'first pull') {
+      // The next page was only claimed; the real walk ended with the one it has.
+      const page = JSON.parse((await stopped.state.getMeta('pull-manifest-page'))!)
+      await stopped.state.setMeta('pull-manifest-page', JSON.stringify({ ...page, next: null }))
+    }
+    return { v, a: stopped, b, resume: (next: Device) => next.sync() }
+  }
+  const kinds = ['rescan', 'interrupted rescan', 'first pull'] as const
+
+  it.each(kinds)('stays renamed after a %s', async (kind) => {
+    const { v, a, b, resume } = await closed(`scope-closed-rename-${kind}`, kind)
+    await a.mv('Burst/x.md', 'Burst/z.md')
+    const next = v.rebuild(a, selectiveDefaults())
+    const report = await resume(next)
+
+    expect(report.push.committed?.results).toHaveLength(1)
+    expect(await v.paths()).toEqual(['Burst/y.md', 'Burst/z.md', 'note.md'])
+    expect(next.paths()).toEqual(['Burst/y.md', 'Burst/z.md', 'note.md'])
+    const moved = (await v.observer.manifest(null)).items.find((i) => i.path === 'Burst/z.md')!
+    // The same file with its history, not a new one beside a restored old one.
+    expect(moved.file_id).toBe((await b.state.get('Burst/x.md'))!.fileId)
+    await converge(next, b)
+  })
+
+  it.each(kinds)('stays deleted after a %s', async (kind) => {
+    const { v, a, b, resume } = await closed(`scope-closed-delete-${kind}`, kind)
+    await a.rm('Burst/x.md')
+    const next = v.rebuild(a, selectiveDefaults())
+    await resume(next)
+
+    expect(await v.paths()).toEqual(['Burst/y.md', 'note.md'])
+    expect(next.has('Burst/x.md')).toBe(false)
+    await converge(next, b)
+    expect(b.has('Burst/x.md')).toBe(false)
+  })
+
+  it('keeps the edit another device made to a file deleted here meanwhile', async () => {
+    const { v, a, b } = await burst('scope-closed-delete-edited')
+    await a.rm('Burst/x.md')
+    await b.write('Burst/x.md', 'x, edited elsewhere\n')
+    await b.sync()
+    const next = v.rebuild(a, selectiveDefaults())
+    await next.rescan()
+    await converge(next, b)
+    expect(await v.paths()).toEqual(['Burst/x.md', 'Burst/y.md', 'note.md'])
+    expect(await next.text('Burst/x.md')).toBe('x, edited elsewhere\n')
+  })
+
+  it('restores only the file deleted out of scope when another was deleted in it', async () => {
+    const { v, a } = await burst('scope-closed-mixed')
+    a.selective.excludedFolders = ['Burst']
+    await a.rescan()
+    await a.rm('Burst/x.md')
+    await a.rm('note.md')
+    const next = v.rebuild(a, selectiveDefaults())
+    await next.rescan()
+    expect(await next.text('Burst/x.md')).toBe('x\n')
+    expect(next.has('note.md')).toBe(false)
+  })
+})

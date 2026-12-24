@@ -30,7 +30,7 @@ import type { WatchReports } from './watchReports.js'
 import { unsyncableReason, type UnsyncableName } from './unsyncable.js'
 import { refreshLocalPaths } from './localPaths.js'
 import { stoppableListings } from './guard.js'
-import { resumesScopeRecheck } from './pullRun.js'
+import { followedTo, resumesScopeRecheck } from './pullRun.js'
 import { importLegacyPullHolds } from './pullHolds.js'
 import { scanSnapshot } from './scanSnapshot.js'
 import { readReconciliation } from './reconciliation.js'
@@ -415,7 +415,7 @@ export class SyncCycle {
     this.learnLimits(vault.settings.max_file_bytes, vault.settings.quota_bytes)
     common.maxFileBytes = vault.settings.max_file_bytes
     await this.retries.refreshServerPolicy(this.refusedUnder!, vault.head_seq)
-    const comparisonCursor = await state.getCursor()
+    const comparisonCursor = await followedTo(state)
     let earlyPull: PullReport | null = null
     const priorReconciliation = await readReconciliation(state)
     if (
