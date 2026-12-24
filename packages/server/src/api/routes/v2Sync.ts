@@ -1,4 +1,4 @@
-import { ownsBlob } from '../../access/blobAuthority.js'
+import { authorizeUploads, ownsBlob } from '../../access/blobAuthority.js'
 import { deleteScope } from '../../access/deleteScope.js'
 import { createHash } from 'node:crypto'
 import {
@@ -14,8 +14,7 @@ import { z } from 'zod'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { AppDeps } from '../app.js'
 import { bearerKey, accessDeps } from './v2Tokens.js'
-import { authenticateTokenId, requireWrite } from '../../access/tokens.js'
-import { activeScope } from '../../access/visibility.js'
+import { requireWrite } from '../../access/tokens.js'
 import { commitWithToken } from '../../access/commit.js'
 import {
   withToken,
@@ -51,13 +50,7 @@ export function registerV2SyncRoutes(app: FastifyInstance, deps: AppDeps) {
   const uploads = (request: FastifyRequest) =>
     createUploadManager({
       ...deps,
-      authorizeOwner: async (db, owner) => {
-        const p = await authenticateTokenId({ ...accessDeps(deps, request), db }, owner.deviceId)
-        requireWrite(p)
-        if (p.space.id !== owner.vaultId)
-          throw new AbeleError('not_found', 'no upload in this space')
-        await activeScope({ ...accessDeps(deps, request), db }, p)
-      },
+      authorizeOwner: authorizeUploads(accessDeps(deps, request)),
     })
   const owner = async (request: FastifyRequest) =>
     withToken(accessDeps(deps, request), bearerKey(request), async (_deps, p) => ({

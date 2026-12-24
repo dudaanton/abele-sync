@@ -11,7 +11,8 @@ import type { Dialect } from '../db/connect.js'
 import type { Database } from '../db/schema.js'
 import type { EventHub } from '../events/hub.js'
 import { errorHandler, notFoundHandler } from './errors.js'
-import { registerV2TokenRoutes } from './routes/v2Tokens.js'
+import { authorizeUploads } from '../access/blobAuthority.js'
+import { accessDeps, registerV2TokenRoutes } from './routes/v2Tokens.js'
 import { registerV2SyncRoutes } from './routes/v2Sync.js'
 import { registerV2EventRoutes } from './routes/v2Events.js'
 import { registerV2ExternalFilesRoutes } from './routes/v2ExternalFiles.js'
@@ -32,7 +33,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // A completion the last process died in would hold its quota, and keep its device from resuming
   // it, until gc gave the upload up. Which ones is asked before the first request; the work, which
   // may be long or stuck, waits until the server listens.
-  const uploads = createUploadManager(deps)
+  const uploads = createUploadManager({
+    ...deps,
+    authorizeOwner: authorizeUploads(accessDeps(deps)),
+  })
   const interrupted = await uploads.interruptedCompletions()
   const app = Fastify({
     logger: false,

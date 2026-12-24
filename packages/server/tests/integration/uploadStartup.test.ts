@@ -38,16 +38,16 @@ function uploadStartup(dialect: Dialect): void {
     await server.close()
   })
 
-  const begin = (bytes: Buffer) =>
-    owner.json(`/uploads/${shaOf(bytes)}/begin`, 'POST', {
+  const begin = (bytes: Buffer, client = owner) =>
+    client.json(`/uploads/${shaOf(bytes)}/begin`, 'POST', {
       size: bytes.length,
       max_part_bytes: PART,
     })
   /** An upload that was claimed for completion with only these parts on disk. */
-  const interrupted = async (bytes: Buffer, parts: number[]) => {
-    const { upload_id } = await begin(bytes)
+  const interrupted = async (bytes: Buffer, parts: number[], client = owner) => {
+    const { upload_id } = await begin(bytes, client)
     for (const part of parts) {
-      const response = await owner.request(
+      const response = await client.request(
         `/uploads/${shaOf(bytes)}/${upload_id}/${part}`,
         'PUT',
         bytes.subarray(part * PART, (part + 1) * PART)
@@ -194,6 +194,24 @@ function uploadStartup(dialect: Dialect): void {
     })
     await vi.waitFor(() => expect(String(logged.mock.calls)).toContain(id))
     expect(await entitled()).toEqual([])
+  })
+
+  it('grants nothing to a token revoked while its upload was being recovered', async () => {
+    const { scope } = await owner.json('/connection')
+    const issued = await owner.json('/tokens', 'POST', {
+      scope: { kind: scope.kind, id: scope.id },
+      label: 'Lost device',
+    })
+    const bytes = Buffer.alloc(2 * PART, 21)
+    const id = await interrupted(bytes, [0, 1], new V2SyncClient(issued.token))
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await whileRecovering(bytes, async () => {
+      expect(await owner.json(`/tokens/${issued.info.id}`, 'DELETE')).toEqual({ revoked: true })
+    })
+    await recovered()
+    expect(await entitled()).toEqual([])
+    expect(await uploads()).toEqual([{ id, completing_at: null }])
+    expect(String(logged.mock.calls)).toContain('revoked')
   })
 
   it('looks no further than the first missing part, however many the upload declares', async () => {

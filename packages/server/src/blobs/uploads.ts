@@ -397,6 +397,8 @@ export class UploadManager {
         this.dialect,
         vaultId,
         async (trx) => {
+          // Revoked meanwhile, its token is owed nothing; still good, it can complete this itself.
+          await this.authorizeOwner?.(trx, { vaultId, deviceId, sha: upload.sha })
           await this.close(trx, upload.id)
           await waitOn(trx, {
             vaultId,
