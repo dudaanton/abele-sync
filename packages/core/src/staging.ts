@@ -268,6 +268,15 @@ export class Staging {
     return (await work.collect(release, (one) => !held.has(one.change.file_id))).length > 0
   }
 
+  /** Files whose delete a push has settled and the person has still to decide about. */
+  async settledDeletes(): Promise<string[]> {
+    const ids: string[] = []
+    for (const { change, settled } of await this.records.list())
+      if (settled?.sha === null && (await this.ctx.fs.stat(settled.path)) === null)
+        ids.push(change.file_id)
+    return ids
+  }
+
   /**
    * A scan's already-settled local outcomes wait for approval, rather than being pushed again.
    * Deletes whose staged change is the server's own delete are gone on both sides: their entry

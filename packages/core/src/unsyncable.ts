@@ -227,6 +227,39 @@ export async function holdRenamed(
   return { held, unsyncable }
 }
 
+/**
+ * The sizes of the files whose bytes may decide whether `ready` are held: their own, and, since
+ * a candidate of their name is theirs only while no other file's bytes claim it, those of every
+ * file linked to them by a size or a name.
+ */
+export async function decidingSizes(
+  ready: readonly StateEntry[],
+  missing: readonly StateEntry[],
+  names: readonly Misnamed[],
+  work: ScanWork
+): Promise<Set<number>> {
+  const sizes = await work.set(await work.map(ready, (entry) => entry.size))
+  if (names.length === 0 || ready.length === 0) return sizes
+  const called = await work.set(await work.map(ready, (entry) => neutralPath(entry.wirePath)))
+  const files = await work.map(missing, ({ size, wirePath }) => ({
+    size,
+    name: neutralPath(wirePath),
+  }))
+  for (const { info } of names) files.push({ size: info.size, name: neutralPath(info.path) })
+  for (let grew = true; grew;) {
+    grew = false
+    for (const { size, name } of files) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (sizes.has(size) === called.has(name)) continue
+      sizes.add(size)
+      called.add(name)
+      grew = true
+    }
+  }
+  return sizes
+}
+
 /** What to tell the person of such a name, in one line without the path itself. */
 export function unsyncableReason({ reason, keeps }: UnsyncableName): string {
   const more = keeps.length > 1 ? ` and ${keeps.length - 1} more` : ''

@@ -514,7 +514,7 @@ class Pusher {
     private readonly report: PushReport,
     /** wirePath → the on-disk spelling, as the scan found it; empty on a replay. */
     diskPaths: Map<string, string>,
-    scan?: ScanResult
+    private readonly scan?: ScanResult
   ) {
     this.hash = opts.hash ?? sha256
     this.transferBudget = opts.transferBudget ?? new TransferBudget()
@@ -642,7 +642,10 @@ class Pusher {
     for (const op of ops) {
       await work.step()
       const path =
-        (checkPaths && this.client.pathRefusal) || this.opts.retries || this.opts.retryRefused
+        (checkPaths && this.client.pathRefusal) ||
+        this.opts.retries ||
+        this.opts.retryRefused ||
+        this.scan?.unproven?.has(op)
           ? op.op === 'create'
             ? op.path
             : op.op === 'move'
@@ -663,8 +666,9 @@ class Pusher {
         if (
           checkPaths &&
           path !== undefined &&
-          this.opts.retries &&
-          !this.opts.retries.ready(path, 'push', retryAttempt(op))
+          // What held an unproven op back is over since the scan: the next one proves it.
+          (this.scan?.unproven?.has(op) ||
+            (this.opts.retries && !this.opts.retries.ready(path, 'push', retryAttempt(op))))
         ) {
           this.report.kept.push(path)
           continue

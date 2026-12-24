@@ -20,9 +20,14 @@ import { z } from 'zod'
 import type { FileInfo, FileSystem } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, wirePath } from './localPaths.js'
-import { freshFingerprintFile } from './fs.js'
-import { ChangedDuringScan, hintedSha, scanHintEpoch } from './scanHints.js'
-import { holdRenamed, isMisnamed, misnamedFiles } from './unsyncable.js'
+import { ChangedDuringScan, ScanDigests } from './scanHints.js'
+import {
+  decidingSizes,
+  holdRenamed,
+  isMisnamed,
+  misnamedFiles,
+  type Misnamed,
+} from './unsyncable.js'
 
 const KEY = 'v2-directories'
 const DocumentSchema = z
@@ -869,32 +874,79 @@ export class V2Directories {
     const evidenceRows = new Map(
       previousEvidence.map((row) => [JSON.stringify([row.source, row.path]), row])
     )
-    let hintEpoch: Promise<string> | undefined
-    const epoch = (): Promise<string> => (hintEpoch ??= scanHintEpoch(this.state))
-    const renamed = await this.heldForNames(
-      roots,
-      childrenByParent,
-      inventory,
-      misnamed,
-      epoch,
-      work
-    )
-    /** What a candidate's file holds, read once for as long as it stays the same; null when it
-     * was written to meanwhile. */
+    const digests = new ScanDigests(this.fs, this.state, { hints: true, signal: this.signal })
+    let files: Promise<Misnamed[]> | undefined
+    const heldForNames = (ready: ReadonlySet<LocalDirectory>) =>
+      this.heldForNames(
+        roots,
+        childrenByParent,
+        inventory,
+        misnamed,
+        () => (files ??= misnamedFiles(this.fs, work)),
+        digests,
+        ready,
+        work
+      )
+    const renamed = await heldForNames(new Set())
+    /** What a candidate's file holds; null when it was written to meanwhile. */
     const contentOf = async (info: FileInfo, fresh = false) => {
       try {
-        return await hintedSha(this.fs, this.state, info, {
-          epoch: await epoch(),
-          fresh,
-          fingerprint: freshFingerprintFile,
-          signal: this.signal,
-        })
+        return await digests.of(info, fresh)
       } catch (error) {
         if (error instanceof ChangedDuringScan) return null
         throw error
       }
     }
-    const plans: Array<{ old: LocalDirectory; moved?: (typeof local)[number]; empty: boolean }> = []
+    /** The candidates that hold a file of the folder, and the files a kept digest answered for. */
+    const corroborate = async (old: LocalDirectory, empty: boolean) => {
+      const candidates = candidatesBySource.get(old.path) ?? []
+      const matches: typeof candidates = []
+      const kept: FileInfo[] = []
+      for (const candidate of candidates) {
+        await work.step()
+        const tracked = trackedByPath.get(wirePath(candidate.path))
+        if (tracked && tracked.file_id !== old.file_id) continue
+        if (empty && candidates.length === 1) {
+          matches.push(candidate)
+          continue
+        }
+        for (const child of childrenByParent.get(old.path) ?? []) {
+          await work.step()
+          const target = wirePath(candidate.path) + child.wirePath.slice(old.path.length)
+          if (inventory.blocked(target)) continue
+          const path = inventory.resolve(target, 'file')
+          const here = await this.fs.stat(path)
+          if (!here || here.size !== child.size) continue
+          const sha = await contentOf(here)
+          if (digests.kept(here.path)) kept.push(here)
+          if (sha === child.sha) {
+            matches.push(candidate)
+            break
+          }
+        }
+      }
+      return { matches, kept }
+    }
+    /** Never reinterpret an ambiguous move as recursive deletion: both subtrees stay. */
+    const hold = async (old: LocalDirectory) => {
+      const candidates = candidatesBySource.get(old.path) ?? []
+      for (const [path, candidateIdentity] of [
+        [old.path, undefined],
+        ...candidates.map((dir) => [wirePath(dir.path), dir.identity]),
+      ] as Array<[string, string | undefined]>) {
+        evidenceRows.set(JSON.stringify([old.path, path]), {
+          path,
+          source: old.path,
+          candidateIdentity,
+          code: 'conflict',
+          message: 'directory move evidence is ambiguous; old and candidate subtrees are held',
+          direction: 'push',
+          evidence: true,
+        })
+        await work.step()
+      }
+    }
+    let plans: Array<{ old: LocalDirectory; moved?: (typeof local)[number]; empty: boolean }> = []
     for (const old of roots.sort((a, b) => a.path.length - b.path.length)) {
       this.signal?.throwIfAborted()
       // Inode equality only nominates candidates. A replacement rename and
@@ -902,58 +954,11 @@ export class V2Directories {
       const candidates = candidatesBySource.get(old.path) ?? []
       const children = childrenByParent.get(old.path) ?? []
       const empty = children.length === 0 && !directoryParents.has(old.path)
-      let moved: (typeof local)[number] | undefined
-      const corroborated: typeof candidates = []
-      // Candidates taken by a digest kept from an earlier scan, and the file it is of.
-      const unproven = new Map<(typeof local)[number], { here: FileInfo; sha: string }>()
-      for (const candidate of candidates) {
-        await work.step()
-        const tracked = trackedByPath.get(wirePath(candidate.path))
-        if (tracked && tracked.file_id !== old.file_id) continue
-        if (empty && candidates.length === 1) {
-          corroborated.push(candidate)
-          continue
-        }
-        for (const child of children) {
-          await work.step()
-          const target = wirePath(candidate.path) + child.wirePath.slice(old.path.length)
-          if (inventory.blocked(target)) continue
-          const path = inventory.resolve(target, 'file')
-          const here = await this.fs.stat(path)
-          if (!here || here.size !== child.size) continue
-          const found = await contentOf(here)
-          if (found?.sha === child.sha) {
-            corroborated.push(candidate)
-            if (found.hinted) unproven.set(candidate, { here, sha: child.sha })
-            break
-          }
-        }
-      }
-      if (corroborated.length === 1) {
-        // A kept digest only nominates: what authorizes the move is read now. If it is another
-        // one, both folders stay as they are until the next scan, which knows it.
-        const proof = unproven.get(corroborated[0]!)
-        if (!proof || (await contentOf(proof.here, true))?.sha === proof.sha)
-          moved = corroborated[0]
-      }
-      // Never reinterpret an ambiguous move as recursive deletion. In
-      // particular, replacement of an occupied remote identity needs resolution.
+      const { matches } = await corroborate(old, empty)
+      const moved = matches.length === 1 ? matches[0] : undefined
+      // In particular, replacement of an occupied remote identity needs resolution.
       if (!moved && ((candidates.length > 0 && !empty) || evidenceBySource.has(old.path))) {
-        for (const [path, candidateIdentity] of [
-          [old.path, undefined],
-          ...candidates.map((dir) => [wirePath(dir.path), dir.identity]),
-        ] as Array<[string, string | undefined]>) {
-          evidenceRows.set(JSON.stringify([old.path, path]), {
-            path,
-            source: old.path,
-            candidateIdentity,
-            code: 'conflict',
-            message: 'directory move evidence is ambiguous; old and candidate subtrees are held',
-            direction: 'push',
-            evidence: true,
-          })
-          await work.step()
-        }
+        await hold(old)
         continue
       }
       // Still here under a name the wire refuses, or a file of it is: no delete, for as long
@@ -961,31 +966,78 @@ export class V2Directories {
       if (!moved && renamed.has(old)) continue
       plans.push({ old, moved, empty })
     }
-    doc.refused = [...(doc.refused ?? []).filter((row) => !row.evidence), ...evidenceRows.values()]
+    const blockedTree = (path: string) =>
+      this.refusalFor(path) ||
+      doc.refused?.some((row) => row.evidence && row.path.startsWith(wirePath(path) + '/'))
+    const setRefused = async (rows: DirectoryRefusal[] | undefined) => {
+      doc.refused = rows
+      await this.indexRefusals(rows ?? [])
+    }
+    const publishEvidence = () =>
+      setRefused([...(doc.refused ?? []).filter((row) => !row.evidence), ...evidenceRows.values()])
+    /** Whether nothing bars the operation; its own evidence, which it resolves, is then lifted. */
+    const unbarred = async (old: LocalDirectory, moved?: { path: string }): Promise<boolean> => {
+      const retained: DirectoryRefusal[] | undefined = doc.refused
+      if (moved)
+        await setRefused(doc.refused?.filter((row) => !row.evidence || row.source !== old.path))
+      // A widened/reset scope needs its snapshot before absence is a deletion.
+      // The next ordinary cycle can delete missing folders on a known baseline.
+      if (
+        !blockedTree(old.path) &&
+        (moved ? !blockedTree(moved.path) : (await this.state.getCursor()) !== 0)
+      )
+        return true
+      await setRefused(retained)
+      return false
+    }
+    await publishEvidence()
+    // Kept digests have only nominated so far. What is ready to be sent is decided once more by
+    // what the files hold now, before anything is sent, as a hold it ends in may bar the others.
+    const barred = new Set<LocalDirectory>()
+    if (digests.kept()) {
+      const refuted = new Set<LocalDirectory>()
+      const deletes = new Set<LocalDirectory>()
+      for (const { old, moved, empty } of plans) {
+        await work.step()
+        if (!moved) continue
+        const open = await unbarred(old, moved)
+        await publishEvidence()
+        if (!open) {
+          barred.add(old)
+          continue
+        }
+        let found = await corroborate(old, empty)
+        while (found.kept.length > 0) {
+          for (const file of found.kept) await contentOf(file, true)
+          found = await corroborate(old, empty)
+        }
+        if (found.matches.length === 1 && found.matches[0] === moved) continue
+        refuted.add(old)
+        await hold(old)
+        await publishEvidence()
+      }
+      for (const { old, moved } of plans) {
+        await work.step()
+        if (!moved) (await unbarred(old)) ? deletes.add(old) : barred.add(old)
+      }
+      if (deletes.size > 0)
+        for (const old of await heldForNames(deletes)) if (deletes.has(old)) refuted.add(old)
+      plans = plans.filter(({ old }) => !refuted.has(old))
+    }
     // Keep resolved candidate evidence durable until the replacement move journal
     // is saved: a crash between clearing the hold and saving that journal must
     // not forget a candidate whose inode has since changed.
     // Publish all subtree barriers together before emitting any directory operation.
     // A restart sees the previous complete decision or this recomputed one.
     await this.save(doc)
-    const blockedTree = (path: string) =>
-      this.refusalFor(path) ||
-      doc.refused?.some((row) => row.evidence && row.path.startsWith(wirePath(path) + '/'))
     for (const { old: planned, moved, empty } of plans) {
       // record() reloads the document after each commit. Plans retain evidence,
       // never ownership of a mutable entry in that earlier document snapshot.
       const old = doc.directories.find((entry) => entry.file_id === planned.file_id)
       if (!old || old.path !== planned.path || old.version_id !== planned.version_id) continue
-      const retained: DirectoryRefusal[] | undefined = doc.refused
-      if (moved) {
-        doc.refused = doc.refused?.filter((row) => !row.evidence || row.source !== old.path)
-        await this.indexRefusals(doc.refused ?? [])
-      }
-      if (blockedTree(old.path) || (moved && blockedTree(moved.path))) {
-        doc.refused = retained
-        await this.indexRefusals(doc.refused ?? [])
-        continue
-      }
+      // Freed only by an operation of this scan: the next one reads what it is decided by.
+      if (barred.has(planned)) continue
+      if (!(await unbarred(old, moved))) continue
       if (moved && wirePath(moved.path) === old.path) {
         // Returning the verified tree resolves locally. Persist its baseline
         // and removal of every source nomination together, without a wire move.
@@ -994,9 +1046,6 @@ export class V2Directories {
         await this.save(doc)
         continue
       }
-      // A widened/reset scope needs its snapshot before absence is a deletion.
-      // The next ordinary cycle can delete missing folders on a known baseline.
-      if (!moved && (await this.state.getCursor()) === 0) continue
       const op: V2CommitOp = moved
         ? {
             op: 'move_directory',
@@ -1047,18 +1096,20 @@ export class V2Directories {
     }
   }
 
-  /** A recreated directory revokes the old recursive-delete intent, never current bytes. */
   /**
    * The missing folders that are still here, whole or in part, under a name the wire refuses:
    * the folder itself, by its identity or its name, or any file the scan would hold a delete
-   * for. Deleting the folder on the server would take those files with it.
+   * for. Deleting the folder on the server would take those files with it. For the `ready` ones,
+   * whose delete is otherwise about to be sent, that is told by what the files hold now.
    */
   private async heldForNames(
     roots: readonly LocalDirectory[],
     childrenByParent: ReadonlyMap<string, StateEntry[]>,
     inventory: LocalPaths,
     misnamed: ReadonlyArray<{ path: string; identity: string }>,
-    epoch: () => Promise<string>,
+    listed: () => Promise<Misnamed[]>,
+    digests: ScanDigests,
+    ready: ReadonlySet<LocalDirectory>,
     work: ScanWork
   ): Promise<Set<LocalDirectory>> {
     const kept = new Set<LocalDirectory>()
@@ -1066,6 +1117,7 @@ export class V2Directories {
     const identities = new Set(misnamed.map((dir) => dir.identity))
     const names = new Set(misnamed.map((dir) => neutralPath(dir.path)))
     const lost: StateEntry[] = []
+    const deciding: StateEntry[] = []
     for (const old of roots) {
       if (identities.has(old.identity) || names.has(neutralPath(old.path))) {
         kept.add(old)
@@ -1073,18 +1125,23 @@ export class V2Directories {
       }
       for (const child of childrenByParent.get(old.path) ?? []) {
         await work.step()
-        if (!inventory.hasPhysicalFile(child.wirePath, child.path)) lost.push(child)
+        if (inventory.hasPhysicalFile(child.wirePath, child.path)) continue
+        lost.push(child)
+        if (ready.has(old)) deciding.push(child)
       }
     }
     if (lost.length === 0) return kept
-    const files = await misnamedFiles(this.fs, work)
+    const files = await listed()
+    const sizes = await decidingSizes(deciding, lost, files, work)
+    for (const { info } of files)
+      if (sizes.has(info.size) && digests.kept(info.path))
+        // One that cannot be read now holds what it may be.
+        await digests.of(info, true).catch(() => checkCancellation(this.signal))
     const { held } = await holdRenamed(
       files,
       [],
       lost,
-      async (info) =>
-        (await hintedSha(this.fs, this.state, info, { epoch: await epoch(), signal: this.signal }))
-          .sha,
+      (info) => digests.of(info),
       work,
       this.signal
     )
@@ -1092,6 +1149,7 @@ export class V2Directories {
       if ((childrenByParent.get(old.path) ?? []).some((child) => held.has(child))) kept.add(old)
     return kept
   }
+  /** A recreated directory revokes the old recursive-delete intent, never current bytes. */
   async retireRecreatedDelete(snapshot?: Document): Promise<boolean> {
     const doc = snapshot ?? (await this.read()),
       pending = doc.pending

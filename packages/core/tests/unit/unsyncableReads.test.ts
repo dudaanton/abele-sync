@@ -170,6 +170,139 @@ it('answers a read-only scan from what a sync has read', async () => {
   expect(v.fs.reads).toEqual([])
 })
 
+/** Another file under the same name, size and times: only its bytes tell. */
+const swap = (v: Awaited<ReturnType<typeof vault>>, path: string, text: string) =>
+  v.fs.writeAtomic(path, encodeText(text), 1)
+const nothingSent = 'nothing is to be sent'
+
+it('deletes no folder on a kept digest of a file that is now one of its own', async () => {
+  const v = await vault({ 'Folder/in.md': 'inside', 'note.md': 'other!' })
+  await v.fs.move('note.md', ' z.md')
+  await v.sync()
+  await v.fs.remove(' z.md')
+  await v.fs.move('Folder/in.md', ' z.md')
+  const found = await v.sync()
+  expect(v.sent).toEqual([])
+  expect(found.ops).toMatchObject([{ op: 'delete', file_id: 'note.md' }])
+  expect(found.unsyncable).toMatchObject([{ keeps: ['Folder/in.md'] }])
+})
+
+it('deletes no file on a kept digest of a file that now has its bytes', async () => {
+  const v = await vault({ 'a.md': 'inside', 'b.md': 'other!' })
+  await v.fs.move('b.md', ' z.md')
+  await v.sync()
+  await v.fs.remove(' z.md')
+  await v.fs.move('a.md', ' z.md')
+  expect((await v.sync()).ops).toMatchObject([{ op: 'delete', file_id: 'b.md' }])
+})
+
+it("deletes no file whose name a candidate has once its bytes are no other file's", async () => {
+  const v = await vault({ 'a.md': 'a longer text', 'b.md': 'other!' })
+  await v.fs.remove('b.md')
+  await v.fs.remove('a.md')
+  await v.fs.writeAtomic(' a.md', encodeText('other!'), 1)
+  expect((await v.sync()).unsyncable).toMatchObject([{ keeps: ['b.md'] }])
+  await swap(v, ' a.md', 'edited')
+  const { ops, unsyncable } = await v.sync()
+  expect(ops).toMatchObject([{ op: 'delete', file_id: 'b.md' }])
+  expect(unsyncable).toMatchObject([{ keeps: ['a.md'] }])
+})
+
+it('moves no folder while a rejected candidate may have become a match', async () => {
+  const v = await vault({ 'Folder/in.md': 'inside' })
+  await v.fs.remove('Folder/in.md')
+  await v.fs.writeAtomic('Second/in.md', encodeText('INSIDE'), 1)
+  await v.sync()
+  await swap(v, 'Second/in.md', 'inside')
+  await v.fs.writeAtomic('Copy/in.md', encodeText('inside'), 1)
+  for (let n = 0; n < 3; n++) {
+    v.fs.reads.length = 0
+    await v.sync()
+  }
+  expect(v.sent).toEqual([])
+  expect(v.fs.reads).toEqual([])
+})
+
+it('moves a folder once a rejected candidate is read again and still another', async () => {
+  const v = await vault({ 'Folder/in.md': 'inside' })
+  await v.fs.remove('Folder/in.md')
+  await v.fs.writeAtomic('Second/in.md', encodeText('INSIDE'), 1)
+  await v.sync()
+  await v.fs.writeAtomic('Copy/in.md', encodeText('inside'), 1)
+  v.fs.reads.length = 0
+  await expect(v.sync()).rejects.toThrow(nothingSent)
+  expect(v.sent).toMatchObject([{ op: 'move_directory', to_path: 'Copy' }])
+  expect([...v.fs.reads].sort()).toEqual(['Copy/in.md', 'Second/in.md'])
+})
+
+it('reads nothing again for a folder move that another hold bars', async () => {
+  const v = await vault({ 'Folder/in.md': 'inside', 'B/b.md': 'other!' })
+  await v.fs.move('Folder/in.md', ' Folder/in.md')
+  await v.fs.remove('B/b.md')
+  await v.fs.writeAtomic('Copy/in.md', encodeText('inside'), 1)
+  await v.fs.writeAtomic('Copy/b.md', encodeText('OTHER!'), 1)
+  await v.sync()
+  v.fs.reads.length = 0
+  for (let n = 0; n < 3; n++) await v.sync()
+  expect(v.fs.reads).toEqual([])
+  expect(v.sent).toEqual([])
+})
+
+/** Scans as after a push that never took place, so that a fresh file stays one. */
+const scanned = (v: Awaited<ReturnType<typeof vault>>, opts: Parameters<typeof scan>[3] = {}) =>
+  scan(v.fs, v.state, filter, { persistHints: true, ...opts })
+
+it('pairs a rename only by what the fresh files hold now', async () => {
+  const v = await vault({ 'a.bin': 'inside' })
+  await v.fs.move('a.bin', 'b.bin')
+  await v.fs.writeAtomic('c.bin', encodeText('INSIDE'), 1)
+  expect((await scanned(v)).ops.map((op) => op.op)).toEqual(['move', 'create'])
+  await swap(v, 'c.bin', 'inside')
+  expect((await scanned(v)).ops.map((op) => op.op)).toEqual(['delete', 'create', 'create'])
+  await swap(v, 'b.bin', 'INSIDE')
+  expect((await scanned(v)).ops).toMatchObject([
+    { op: 'move', file_id: 'a.bin', to_path: 'c.bin' },
+    { op: 'create', path: 'b.bin', sha: await sha256(encodeText('INSIDE')) },
+  ])
+})
+
+it('holds a delete or a move that turns on a file it cannot read now', async () => {
+  const v = await vault({ 'a.bin': 'inside' })
+  await v.fs.move('a.bin', 'b.bin')
+  await v.fs.writeAtomic('c.bin', encodeText('INSIDE'), 1)
+  await scanned(v)
+  const read = v.fs.read.bind(v.fs)
+  v.fs.read = (path) => (path === 'c.bin' ? Promise.reject(new Error('locked')) : read(path))
+  const found = await scanned(v)
+  expect(found.ops).toEqual([])
+  expect(found.skipped).toEqual([{ path: 'c.bin', reason: 'locked' }])
+})
+
+it('does not take the index of the host for the bytes', async () => {
+  const v = await vault({ 'a.bin': 'inside' })
+  await v.fs.remove('a.bin')
+  await v.fs.writeAtomic('b.bin', encodeText('INSIDE'), 1)
+  const stale = { size: 6, sha: await sha256(encodeText('inside')) }
+  Object.assign(v.fs, { fingerprint: () => Promise.resolve(stale) })
+  expect((await scanned(v)).ops.map((op) => op.op)).toEqual(['delete', 'create'])
+})
+
+it('reads nothing for a delete that waits for something else, and says it is unproven', async () => {
+  const v = await vault({ 'a.bin': 'inside', 'b.bin': 'other!' })
+  await v.fs.remove('a.bin')
+  await v.fs.move('b.bin', ' b.bin')
+  await scanned(v)
+  v.fs.reads.length = 0
+  // Its wait is over by the time it would be sent, which must not let it out.
+  let asked = 0
+  const found = await scanned(v, { withheld: () => asked++ === 0 })
+  expect(v.fs.reads).toEqual([])
+  expect(found.ops).toMatchObject([{ op: 'delete', file_id: 'a.bin' }])
+  expect([...found.unproven!]).toEqual(found.ops)
+  expect((await scanned(v)).unproven!.size).toBe(0)
+  expect(v.fs.reads).toEqual([' b.bin'])
+})
+
 it('adds no check of a name to what an unchanged folder costs', async () => {
   const v = await vault(Object.fromEntries([...Array(50).keys()].map((n) => [`f${n}/a.md`, 'a'])))
   const work = async () => {

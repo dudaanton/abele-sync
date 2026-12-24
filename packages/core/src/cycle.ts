@@ -576,6 +576,17 @@ export class SyncCycle {
     const verifyPaths = await work.set(
       chain(observed === undefined ? inspection.found.dirty : [], reported)
     )
+    // Deletes that wait for the person, and what the server refused a moment ago.
+    const waiting = await work.set(
+      chain(
+        await work.map(await this.holds.list(), (one) => one.fileId),
+        await this.staging.settledDeletes()
+      )
+    )
+    const withheld = (op: CommitOp, path: string): boolean =>
+      ('file_id' in op && waiting.has(op.file_id) && !confirmed.has(op.file_id)) ||
+      client.pathRefusal?.(path) !== undefined ||
+      !this.retries.ready(path, 'push', retryAttempt(op))
     const found = await this.scanWork(() =>
       scan(scanningFs, state, this.scanFilter, {
         yieldTask: this.ctx.opts.yieldTask,
@@ -585,6 +596,7 @@ export class SyncCycle {
         known: observed,
         log,
         previous,
+        withheld,
         verifyPaths,
         pairMoves: !reconciliation || reconciliation.phase === 'complete',
       })

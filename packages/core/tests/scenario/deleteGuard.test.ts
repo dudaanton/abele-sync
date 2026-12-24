@@ -315,6 +315,32 @@ describe('a hold waits for its decision', () => {
     expect(report.pull.bootstrapped).toBe(false)
   })
 
+  it('reads nothing for the deletes it holds, and the bytes before it sends them', async () => {
+    const { seeder, d } = await vaultOf('guard-kept-digest', 40)
+    for (let k = 0; k < 20; k++) await d.rm(name(k))
+    const put = (text: string) => d.fs.writeAtomic(' z.md', new TextEncoder().encode(text), 1)
+    await put('note X\n')
+    await d.sync()
+    expect(d.engine.status.heldDeletes).toBe(20)
+    const reads = vi.spyOn(d.fs, 'read')
+    const read = () => reads.mock.calls.filter(([path]) => path === ' z.md').length
+    await d.sync()
+    await d.sync()
+    expect(read()).toBe(0)
+
+    // The same size and time as before, and the bytes of one of the held files.
+    await put('note 3\n')
+    const held = await d.engine.heldDeletes()
+    await d.engine.decideDeletes(
+      'confirm',
+      held.map((one) => one.fileId)
+    )
+    await d.sync()
+    expect(read()).toBe(1)
+    expect(await trashCount(seeder)).toBe(19)
+    expect(await livePaths(seeder)).toContain(name(3))
+  })
+
   it('keeps a held path clear of the first pull on a host whose watcher reports', async () => {
     const { seeder, d } = await vaultOf('guard-watching', 40)
     const synced = new Promise<void>((resolve) => {

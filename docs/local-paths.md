@@ -113,5 +113,10 @@ same path but for what is refused. Each scan decides again and stores no decisio
 of a file is kept, so nothing is read again while it is unchanged, after a restart either. A file
 edited and renamed to an otherwise different name is a delete, which history can undo.
 
+A kept digest may hold an operation back but never sends one: just before a delete or a move goes
+to the server, every file whose digest decided it is read again, and one that cannot be read holds
+it. While nothing is to be sent, a file replaced by another of the same size and times may go
+unnoticed.
+
 The names are in `SyncReport.unsyncable` and, as `scan` rows, in `EngineStatus.waitingFiles`; the
 CLI prints them as `misnamed`. Hidden names are left out of the vault as before.

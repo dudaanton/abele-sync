@@ -1,7 +1,12 @@
 import { chain, ScanWork, type ScanScheduling } from './scanWork.js'
 import { AbeleError, caseKey, splitPath, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
-import { fingerprintFile, freshFingerprintFile, sweepFingerprintFile } from './fs.js'
+import {
+  EAGER_READ_CAP,
+  fingerprintFile,
+  freshFingerprintFile,
+  sweepFingerprintFile,
+} from './fs.js'
 import { MAX_TEXT_BYTES } from './streaming.js'
 import { sha256 } from './hash.js'
 import { alike, comparable } from './likeness.js'
@@ -9,11 +14,12 @@ import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, rememberedCollisions, wirePath as localToWire } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
-import { hintedSha, scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
+import { ScanDigests, scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
 import {
+  decidingSizes,
   holdRenamed,
   isFolderIcon,
   isMisnamed,
@@ -91,6 +97,8 @@ export interface ScanResult {
    * never synced, are left out. Always set by `scan`; optional so a literal still types.
    */
   unsyncable?: UnsyncableName[]
+  /** Deletes and moves decided while `withheld`, by digests of earlier scans: not to be sent. */
+  unproven?: ReadonlySet<CommitOp>
 }
 
 export interface ScanOptions extends ScanScheduling {
@@ -113,6 +121,11 @@ export interface ScanOptions extends ScanScheduling {
   /** The digest, `sha256` by default. Tests count its calls; hosts may cache by inode. */
   hash?: (bytes: Uint8Array) => Promise<string>
   log?: (message: string) => void
+  /**
+   * Whether something other than the scan keeps this delete or move, of or to `wirePath`, from
+   * being sent for now. Such an op reads no file again to be sure of it, and is `unproven`.
+   */
+  withheld?: (op: CommitOp, wirePath: string) => boolean
   /**
    * The bytes a synced file last held, read by its entry: what a fresh note is compared with
    * to tell an edited rename from a delete and an unrelated create (`likeness.ts`). The engine
@@ -543,9 +556,12 @@ export async function scan(
   // The names synced files still hold on this disk. A synced file that is gone frees its name,
   // so a case-only rename on a case-sensitive disk is still paired into a move below.
   const synced = new Map<string, string>()
+  // A fresh file of the size of a gone one may be it renamed: it is read, not looked up.
+  const goneSizes = new Set<number>()
   for (const entry of entries.values()) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
+    if (!present.has(entry.wirePath) || recreated.has(entry.wirePath)) goneSizes.add(entry.size)
     if (present.has(entry.wirePath) && !recreated.has(entry.wirePath))
       synced.set(caseKey(entry.wirePath), entry.wirePath)
   }
@@ -565,6 +581,12 @@ export async function scan(
   const diskPaths = new Map<string, string>()
   const infos = new Map<string, FileInfo>()
   const verified = new Set<string>()
+  const digests = new ScanDigests(fs, state, {
+    hints: opts.persistHints === true,
+    readOnly: opts.readOnly,
+    hash,
+    signal: opts.signal,
+  })
   const modifies: Array<{ path: string; op: CommitOp }> = []
   let fresh: string[] = []
   let unreadCandidate = false
@@ -614,6 +636,7 @@ export async function scan(
     }
     let sha: string
     let contentVerified = false
+    let readNow = false
     try {
       const hint =
         !recreatedPaths.has(wirePath) &&
@@ -631,12 +654,15 @@ export async function scan(
         sha = hint
         contentVerified = true
       } else {
-        const fingerprint =
-          opts.revalidate === 'all'
-            ? await freshFingerprintFile(fs, info.path, hash, opts.signal)
-            : typeof opts.revalidate === 'number' && revalidate.has(wirePath)
-              ? await sweepFingerprintFile(fs, info.path, info.size, hash, opts.signal)
-              : await fingerprintFile(fs, info.path, hash, opts.signal)
+        const whole =
+          opts.revalidate === 'all' ||
+          (!entry && goneSizes.has(info.size) && info.size <= EAGER_READ_CAP)
+        readNow = whole || !fs.fingerprint
+        const fingerprint = whole
+          ? await freshFingerprintFile(fs, info.path, hash, opts.signal)
+          : typeof opts.revalidate === 'number' && revalidate.has(wirePath)
+            ? await sweepFingerprintFile(fs, info.path, info.size, hash, opts.signal)
+            : await fingerprintFile(fs, info.path, hash, opts.signal)
         if (fingerprint.size !== info.size) throw new Error('file changed during scan')
         sha = fingerprint.sha
         contentVerified = true
@@ -664,6 +690,7 @@ export async function scan(
     diskPaths.set(wirePath, info.path)
     infos.set(wirePath, info)
     if (!entry) {
+      digests.note(info.path, sha, readNow)
       fresh.push(wirePath)
     } else if (sha !== entry.sha) {
       modifies.push({
@@ -685,12 +712,30 @@ export async function scan(
   // Absence/recreation evidence binds this identity to the observed move target.
   // If that target changed, leave both paths for review rather than guessing a move.
   const classified = new Map<string, string>()
+  // The sizes of files whose bytes a delete or a move turned on and which could not be read.
+  const doubted = new Set<number>()
+  /** Take the digest of a fresh file from its bytes, if an earlier scan's is all there is. */
+  const prove = async (path: string): Promise<void> => {
+    const info = infos.get(path)
+    if (!info || !digests.kept(info.path)) return
+    try {
+      hashes.set(path, await digests.of(info, true))
+    } catch (error) {
+      checkCancellation(opts.signal)
+      doubted.add(info.size)
+      fresh = fresh.filter((one) => one !== path)
+      for (const map of [hashes, diskPaths, infos]) map.delete(path)
+      verified.delete(path)
+      skip(info.path, reasonOf(error))
+    }
+  }
   const freshPaths = await work.set(fresh)
   const blockedFresh = new Set<string>()
   for (const [wirePath, record] of recreated) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
     const target = record.target.normalize('NFC')
+    if (!opts.readOnly && freshPaths.has(target)) await prove(target)
     if (
       opts.pairMoves !== false &&
       freshPaths.has(target) &&
@@ -737,15 +782,7 @@ export async function scan(
       misnamed,
       misnamedFolders,
       lost,
-      async (info) =>
-        (
-          await hintedSha(fs, state, info, {
-            epoch: opts.persistHints ? hintEpoch : null,
-            readOnly: opts.readOnly,
-            hash,
-            signal: opts.signal,
-          })
-        ).sha,
+      (info) => digests.of(info),
       work,
       opts.signal
     )
@@ -753,43 +790,81 @@ export async function scan(
     unsyncable = answer.unsyncable
     return held
   }
-  if (opts.pairMoves === false)
-    await hold(await work.collect(missing, (entry) => !classified.has(entry.wirePath)))
-  const moves =
-    opts.pairMoves === false
-      ? new Map<string, string>()
-      : await pairRenames(
-          await work.collect(missing, (entry) => !classified.has(entry.wirePath)),
-          await work.collect(
-            fresh,
-            (path) => !classified.has(path) && !classifiedTargets.has(path)
-          ),
-          hashes,
-          hold,
-          async (lost, found) => {
-            const path = diskPaths.get(found)
-            if (
-              opts.previous === undefined ||
-              path === undefined ||
-              !comparable(found) ||
-              lost.size > MAX_TEXT_BYTES ||
-              (infos.get(found)?.size ?? Infinity) > MAX_TEXT_BYTES
-            )
-              return false
-            const before = await opts.previous(lost)
-            try {
-              return before !== null && alike(before, await fs.read(path))
-            } catch (error) {
-              checkCancellation(opts.signal)
-              if (!opts.retries || !isFileFailure(error)) throw error
-              await opts.retries.failed(found, 'scan', error)
-              unreadCandidate = true
-              skip(path, reasonOf(error))
-              return false
-            }
-          },
-          work
-        )
+  const unclassified = await work.collect(missing, (entry) => !classified.has(entry.wirePath))
+  const sameFile = async (lost: StateEntry, found: string): Promise<boolean> => {
+    const path = diskPaths.get(found)
+    if (
+      opts.previous === undefined ||
+      path === undefined ||
+      !comparable(found) ||
+      lost.size > MAX_TEXT_BYTES ||
+      (infos.get(found)?.size ?? Infinity) > MAX_TEXT_BYTES
+    )
+      return false
+    const before = await opts.previous(lost)
+    try {
+      return before !== null && alike(before, await fs.read(path))
+    } catch (error) {
+      checkCancellation(opts.signal)
+      if (!opts.retries || !isFileFailure(error)) throw error
+      await opts.retries.failed(found, 'scan', error)
+      unreadCandidate = true
+      skip(path, reasonOf(error))
+      return false
+    }
+  }
+  /** Which missing files are here under another name: held, or the source of a move. */
+  const pair = async (): Promise<Map<string, string>> => {
+    if (opts.pairMoves === false) {
+      await hold(unclassified)
+      return new Map()
+    }
+    const targets = await work.collect(
+      fresh,
+      (path) => !classified.has(path) && !classifiedTargets.has(path)
+    )
+    return pairRenames(unclassified, targets, hashes, hold, sameFile, work)
+  }
+  /** The op of a missing file that is not held. */
+  const opOf = ({ fileId, versionId }: StateEntry, to: string | undefined): CommitOp =>
+    to === undefined
+      ? { op: 'delete', file_id: fileId, base_version_id: versionId }
+      : { op: 'move', file_id: fileId, base_version_id: versionId, to_path: to }
+  // Asked once: what was passed over as withheld stays unproven, though its wait ends meanwhile.
+  const answers = new Map<string, boolean>()
+  const withheld = (entry: StateEntry, to: string | undefined): boolean => {
+    if (!opts.withheld) return false
+    const key = JSON.stringify([entry.fileId, to])
+    const answer = answers.get(key) ?? opts.withheld(opOf(entry, to), to ?? entry.wirePath)
+    answers.set(key, answer)
+    return answer
+  }
+  let moves = await pair()
+  // What kept digests have decided is decided once more, by the bytes, for as long as a delete
+  // or a move that is ready to be sent turns on one of them.
+  while (!opts.readOnly && digests.kept()) {
+    let edited = false
+    const ready = await work.collect(unclassified, (entry) => {
+      const to = moves.get(entry.wirePath)
+      if (held.has(entry) || doubted.has(entry.size) || (to === undefined && unreadCandidate))
+        return false
+      if (withheld(entry, to)) return false
+      // Paired as the only two left: every other pair has a part in that.
+      if (to !== undefined && hashes.get(to) !== entry.sha) edited = true
+      return true
+    })
+    const sizes = await decidingSizes(edited ? unclassified : ready, unclassified, misnamed, work)
+    const decides = (info: FileInfo | undefined): boolean =>
+      info !== undefined && sizes.has(info.size) && digests.kept(info.path)
+    const names = await work.collect(misnamed, ({ info }) => decides(info))
+    const paths = await work.collect(fresh, (path) => decides(infos.get(path)))
+    if (names.length === 0 && paths.length === 0) break
+    for (const { info } of names)
+      // One that cannot be read now holds what it may be.
+      await digests.of(info, true).catch(() => checkCancellation(opts.signal))
+    for (const path of paths) await prove(path)
+    moves = await pair()
+  }
 
   for (const [from, to] of classified) {
     const checkpoint = work.step()
@@ -797,6 +872,7 @@ export async function scan(
     moves.set(from, to)
   }
   const ops: CommitOp[] = []
+  const unproven = new Set<CommitOp>()
   const dirty = new Set<string>()
   for (const [path, record] of recreated) {
     const checkpoint = work.step()
@@ -808,11 +884,11 @@ export async function scan(
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
     if (moves.has(entry.wirePath)) continue
-    if (unreadCandidate || held.has(entry)) {
-      dirty.add(entry.wirePath)
-      continue
+    if (!unreadCandidate && !held.has(entry) && !doubted.has(entry.size)) {
+      const op = opOf(entry, undefined)
+      ops.push(op)
+      if (withheld(entry, undefined)) unproven.add(op)
     }
-    ops.push({ op: 'delete', file_id: entry.fileId, base_version_id: entry.versionId })
     dirty.add(entry.wirePath)
   }
   for (const entry of missing) {
@@ -820,14 +896,12 @@ export async function scan(
     if (checkpoint) await checkpoint
     const to = moves.get(entry.wirePath)
     if (to === undefined) continue
-    ops.push({
-      op: 'move',
-      file_id: entry.fileId,
-      base_version_id: entry.versionId,
-      to_path: to,
-    })
     dirty.add(entry.wirePath)
     dirty.add(to)
+    if (doubted.has(entry.size)) continue
+    const op = opOf(entry, to)
+    ops.push(op)
+    if (!classified.has(entry.wirePath) && withheld(entry, to)) unproven.add(op)
     // A rename by sha needs nothing more; a rename that came with an edit needs its bytes.
     const info = files.get(to)
     const sha = hashes.get(to)
@@ -865,5 +939,16 @@ export async function scan(
   }
 
   await work.sort(collisions, (a, b) => byPath(a.wirePath, b.wirePath))
-  return { ops, hashes, diskPaths, infos, verified, dirty, skipped, collisions, unsyncable }
+  return {
+    ops,
+    hashes,
+    diskPaths,
+    infos,
+    verified,
+    dirty,
+    skipped,
+    collisions,
+    unsyncable,
+    unproven,
+  }
 }
