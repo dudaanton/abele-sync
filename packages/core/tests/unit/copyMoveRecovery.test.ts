@@ -40,7 +40,7 @@ async function moved(...names: string[]) {
     await retries.load()
     await recoverCopyMoves(fileErrors(disk), state, retries, () => {})
   }
-  return { state, closed, retries, recover, later: () => (now += 3_600_000) }
+  return { disk, state, closed, retries, recover, later: () => (now += 3_600_000) }
 }
 
 it('finishes the copies it can look at, and leaves both names of the others alone', async () => {
@@ -62,14 +62,57 @@ it('finishes the copies it can look at, and leaves both names of the others alon
   expect(await state.metadataKeys('conflict-copy-move')).toEqual([])
 })
 
-it('finishes a copy filed under the one key earlier builds had', async () => {
-  const { state, recover } = await moved('A')
-  const key = 'conflict-copy-move:A'
-  await state.setMeta('conflict-copy-move', (await state.getMeta(key))!)
-  await state.setMeta(key, null)
+it('finishes a copy in a store that cannot list its metadata, and holds one it cannot', async () => {
+  const { state, closed, retries, recover } = await moved('A', 'B')
+  Object.defineProperty(state, 'metadataKeys', { value: undefined })
+  closed.add('B')
   await recover()
   expect(await state.get('A/N.md')).toBeNull()
+  expect((await state.get('B/N.md'))?.fileId).toBe('B')
+  for (const path of ['B/N.md', copyOf('B')]) expect(retries.ready(path, 'scan')).toBe(false)
+  closed.clear()
+  await recover()
+  expect(await state.get('B/N.md')).toBeNull()
+  for (const path of ['B/N.md', copyOf('B')]) expect(retries.ready(path, 'scan')).toBe(true)
+})
+
+it('waits on, without a failure, for a file that is at neither name', async () => {
+  const { disk, state, retries, recover, later } = await moved('A')
+  await disk.remove(copyOf('A'))
+  for (let round = 0; round < 4; round++) {
+    await recover()
+    expect((await state.get('A/N.md'))?.fileId).toBe('A')
+    for (const phase of ['scan', 'pull', 'push', 'recovery'] as const)
+      for (const path of ['A/N.md', copyOf('A')]) expect(retries.ready(path, phase)).toBe(false)
+    expect(retries.list().map((row) => row.path)).toEqual(['A/N.md', copyOf('A')])
+    // A retry the person asks for looks again, and is no answer from the disk.
+    await retries.retryNow()
+    expect(retries.ready('A/N.md', 'scan')).toBe(false)
+    later()
+  }
+  // Put back where it was, it keeps its entry.
+  await disk.writeAtomic('A/N.md', new Uint8Array([1]), 1)
+  await recover()
+  expect((await state.get('A/N.md'))?.fileId).toBe('A')
+  expect(retries.ready('A/N.md', 'scan')).toBe(true)
+  expect(retries.list()).toEqual([])
   expect(await state.metadataKeys('conflict-copy-move')).toEqual([])
+})
+
+it('holds both names from before the move is on record', async () => {
+  const state = new MemoryStateStore()
+  const retries = new FileRetries(
+    state,
+    () => 0,
+    () => {}
+  )
+  const { setMeta } = state
+  state.setMeta = async (key, value) => {
+    for (const path of ['A/N.md', copyOf('A')]) expect(retries.ready(path, 'scan')).toBe(false)
+    await setMeta.call(state, key, value)
+  }
+  await noteCopyMove(state, entry('A'), copyOf('A'), retries)
+  expect(await state.metadataKeys('conflict-copy-move:')).toHaveLength(1)
 })
 
 it('does not take a broken database for a file that cannot be read', async () => {

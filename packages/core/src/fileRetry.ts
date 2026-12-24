@@ -4,6 +4,7 @@ import { HostPathAdmissionError } from './pathAdmission.js'
 import type { FileSystem } from './fs.js'
 import type { StateStore } from './state.js'
 import { isFinalForBatch } from './commitErrors.js'
+import { COPY_MOVE_PREFIX } from './conflictCopy.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
 
 export type RetryPhase = 'pull' | 'push' | 'scan' | 'recovery' | 'departure'
@@ -51,11 +52,38 @@ export function isFileFailure(error: unknown): boolean {
 export class FileRetries {
   private rows = new Map<string, WaitingFile>()
   private readonly askedAgain = new Set<string>()
+  /** By file, the two names of a conflict copy whose making is not settled (`conflictCopy.ts`). */
+  private readonly copies = new Map<string, readonly string[]>()
   constructor(
     private readonly state: StateStore,
     private readonly now: () => number,
     private readonly log: (line: string) => void
   ) {}
+  /**
+   * Leave both names of a file on its way to a conflict copy alone, in every phase, until
+   * `releaseCopy`. No retry the person asks for ends this, as it would end a wait.
+   */
+  holdCopy(fileId: string, names: readonly string[]): void {
+    this.copies.set(fileId, names)
+  }
+  releaseCopy(fileId: string): void {
+    this.copies.delete(fileId)
+  }
+  releaseCopies(): void {
+    this.copies.clear()
+  }
+  /** Whether the file, by its id, is on its way to a conflict copy. */
+  copying(fileId: string): boolean {
+    return this.copies.has(fileId)
+  }
+  /** The wire paths held for conflict copies under way. */
+  heldForCopies(): Set<string> {
+    return new Set([...this.copies.values()].flat())
+  }
+  private heldForCopy(path: string): boolean {
+    for (const names of this.copies.values()) if (names.includes(path)) return true
+    return false
+  }
   async load(): Promise<void> {
     const work = new ScanWork(scanScheduling(this.state))
     const rows = new Map<string, WaitingFile>()
@@ -119,7 +147,7 @@ export class FileRetries {
   private async recoveryOwners(): Promise<Map<string, string>> {
     const owners = new Map<string, string>()
     const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
-    for (const prefix of ['push-receipt:', 'pull-write:', 'pull-evict:', 'conflict-copy-move']) {
+    for (const prefix of ['push-receipt:', 'pull-write:', 'pull-evict:', COPY_MOVE_PREFIX]) {
       for (const name of (await this.state.metadataKeys?.(prefix)) ?? []) {
         const checkpoint = work.step()
         if (checkpoint) await checkpoint
@@ -198,6 +226,10 @@ export class FileRetries {
     return true
   }
   ready(path: string, phase?: RetryPhase, attempt?: string): boolean {
+    return !this.heldForCopy(path) && this.due(path, phase, attempt)
+  }
+  /** Whether no failure keeps the path waiting. */
+  private due(path: string, phase?: RetryPhase, attempt?: string): boolean {
     const target = path
     for (;;) {
       const row = this.rows.get(path)
@@ -251,7 +283,7 @@ export class FileRetries {
       return
     const changedAttempt =
       attempt !== undefined && prior?.attempt !== undefined && attempt !== prior.attempt
-    if (prior && prior.phase === phase && !changedAttempt && !this.ready(path)) return
+    if (prior && prior.phase === phase && !changedAttempt && !this.due(path)) return
     const attempts = (changedAttempt ? 0 : (prior?.attempts ?? 0)) + 1
     const row: WaitingFile = {
       path,

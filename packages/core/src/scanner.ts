@@ -591,13 +591,15 @@ export async function scan(
   const modifies: Array<{ path: string; op: CommitOp }> = []
   let fresh: string[] = []
   let unreadCandidate = false
+  // What a file on its way to a conflict copy is, is known: it leaves no doubt about the others.
+  const copying = opts.retries?.heldForCopies()
   for (const [wirePath, info] of files) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
     checkCancellation(opts.signal)
     const entry = recreated.has(wirePath) ? undefined : entries.get(wirePath)
     if (opts.retries && !opts.retries.ready(wirePath, 'scan')) {
-      if (entry === undefined) unreadCandidate = true
+      if (entry === undefined && !copying?.has(wirePath)) unreadCandidate = true
       skip(info.path, 'waiting for file retry')
       continue
     }

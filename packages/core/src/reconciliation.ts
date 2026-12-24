@@ -543,7 +543,11 @@ export async function reconciliationScan(
   )
   const missing: string[] = []
   const absent: string[] = []
-  const staged = await stagedPaths(state, work)
+  // Neither a staged file nor one on its way to a conflict copy, gone or back, says anything
+  // about the ledger.
+  const copying = retries?.heldForCopies() ?? new Set<string>()
+  const settledElsewhere = await stagedPaths(state, work)
+  for (const path of copying) settledElsewhere.add(path)
   const entries = new Map<string, StateEntry>()
   const files = new Map<string, FileInfo>()
   const disk = new Map<string, FileInfo>()
@@ -566,10 +570,10 @@ export async function reconciliationScan(
     if (info && info.size !== entry.size && filter.excluded(entry.wirePath, info.size)) continue
     if (!info) {
       absent.push(entry.wirePath)
-      if (!staged.has(entry.wirePath)) missing.push(entry.wirePath)
+      if (!settledElsewhere.has(entry.wirePath)) missing.push(entry.wirePath)
     } else {
       files.set(entry.wirePath, info)
-      if (!staged.has(entry.wirePath)) {
+      if (!settledElsewhere.has(entry.wirePath)) {
         if (info.mtime < entry.mtime) older.push({ entry, info })
         if (missingBefore.has(entry.wirePath))
           reason = 'previously missing tracked files reappeared'
@@ -835,14 +839,18 @@ export async function reconciliationScan(
   }
   // Two kinds of name are passed over by every scan until somebody changes them, and neither
   // leaves content unchecked: one the wire refuses, and a second spelling of a name already
-  // taken, which is reported as a collision. Whatever they were renamed from is held.
+  // taken, which is reported as a collision. Whatever they were renamed from is held. The names
+  // of a conflict copy under way are left alone too, and scanned once the disk has answered.
   const twins = active
     ? await work.set(await work.map(found.collisions, (one) => one.path))
     : new Set<string>()
   const unread = active
     ? await work.collect(
         found.skipped,
-        (one) => refusedName(one.path) === null && !twins.has(one.path)
+        (one) =>
+          refusedName(one.path) === null &&
+          !twins.has(one.path) &&
+          !copying.has(one.path.normalize('NFC'))
       )
     : []
   if (unread.length > 0)

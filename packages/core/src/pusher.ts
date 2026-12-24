@@ -866,12 +866,17 @@ class Pusher {
       )
     }
     const superseded = new Set<number>()
+    const waiting = new Set<number>()
     for (const [at, op] of sending.entries()) {
       if (!outcomeUnavailable(results[at])) continue
       const settled = await this.settleUnavailable(op)
       if (settled === 'moved') {
         superseded.add(at)
         this.report.conflicts++
+      } else if (settled === 'waiting') {
+        // The refusal is reported, and nothing more is made of it at either name.
+        superseded.add(at)
+        waiting.add(at)
       } else if (settled !== null) results[at] = settled
     }
     const countSuperseded = async (at: number, state = this.state) => {
@@ -886,6 +891,7 @@ class Pusher {
       else if (result.status === 'merged') this.report.merged++
       else this.report.conflicts++
     }
+    for (const at of waiting) await countSuperseded(at)
     // A recovered local journal is a replay even if the server had not received
     // the original request. Its answer cannot authorize an older local baseline.
     const replay = outcome.replayed || startedAt !== undefined
@@ -1049,16 +1055,36 @@ class Pusher {
   /**
    * An edit the server can no longer answer (`outcomeUnavailable`), settled when it is refused
    * the second time: its text is kept in a visible copy of its own, which the next scan sends
-   * as a new file, and the file takes the vault's head. Answers the head as a verdict to record, `moved` when the file
-   * itself became the copy, or null when the refusal has to stand — nothing is lost by that,
-   * the file stays as it is and is asked about again.
+   * as a new file, and the file takes the vault's head. Answers the head as a verdict to record,
+   * `moved` when the file itself became the copy, `waiting` while the disk cannot say whether it
+   * did, or null when the refusal has to stand — nothing is lost by that, the file stays as it is
+   * and is asked about again.
    */
-  private async settleUnavailable(op: CommitOp): Promise<CommitOpResult | 'moved' | null> {
+  private async settleUnavailable(
+    op: CommitOp
+  ): Promise<CommitOpResult | 'moved' | 'waiting' | null> {
     if (op.op !== 'create' && op.op !== 'modify') return null
     const entry = op.op === 'modify' ? await this.state.byFileId(op.file_id) : null
     if (op.op === 'modify' && entry === null) return null
     const wirePath = op.op === 'create' ? op.path : entry!.wirePath
+    const tell = (what: string) =>
+      this.opts.log?.(
+        `push: ${wirePath}: the copy the vault once made of this edit has changed; the text here ${what}`
+      )
     if (touchesDeferred(this.opts.defer, wirePath)) return null
+    const { retries } = this.opts
+    /** How the file's own move to its copy ended, if one is on record. */
+    const moved = async (): Promise<'moved' | 'waiting' | null> => {
+      const end = entry && (await settleCopyMove(this.fs, this.state, entry.fileId, retries))
+      if (end !== null && typeof end === 'object') {
+        tell(`is now ${end.copy}`)
+        return 'moved'
+      }
+      return end === 'waiting' ? end : null
+    }
+    // One a stop cut off comes first: while it is not settled, neither name is touched.
+    const before = await moved()
+    if (before !== null) return before
     // Not at the first refusal, which is reported: the copy may only come with the next pull,
     // and what it was made from is then retired by its own proof (`retireConflictResidue`).
     const asked = `outcome-unavailable:${encodeURIComponent(wirePath)}`
@@ -1075,11 +1101,10 @@ class Pusher {
       if (proof.sha !== op.sha || proof.size !== op.size) return null
       const content = { sha: op.sha, size: op.size, mtime: op.mtime }
       const source = { path, label: '', content }
-      const said = `push: ${wirePath}: the copy the vault once made of this edit has changed`
       if (entry === null) {
         const copy = await moveToCopy(this.client, this.fs, this.opts.filter, source)
         if (copy === null) return null
-        this.opts.log?.(`${said}; the text here is now ${copy}`)
+        tell(`is now ${copy}`)
         return 'moved'
       }
       const head = await currentHead(this.client, entry.fileId)
@@ -1089,15 +1114,12 @@ class Pusher {
           // The head is more than this device syncs, so its path is left empty here. The entry
           // goes only once the file has: one that stays keeps its history and is asked about again.
           await moveToCopy(this.client, this.fs, this.opts.filter, source, (copy) =>
-            noteCopyMove(this.state, entry, copy)
+            noteCopyMove(this.state, entry, copy, retries)
           )
-          const copy = await settleCopyMove(this.fs, this.state, entry.fileId)
-          if (copy === null) return null
-          this.opts.log?.(`${said}; the text here is now ${copy}`)
-          return 'moved'
+          return await moved()
         }
         const copy = await keepCopy(this.client, this.fs, this.opts.filter, source)
-        this.opts.log?.(`${said}; the text here is kept as ${copy}`)
+        tell(`is kept as ${copy}`)
       }
       return {
         status: 'merged',
@@ -1113,14 +1135,8 @@ class Pusher {
       checkCancellation(this.opts.signal)
       if (!(error instanceof ConflictCopyError) && !isFileFailure(error)) throw error
       this.opts.log?.(`push: ${wirePath}: no copy could be kept: ${(error as Error).message}`)
-      if (entry === null) return null
-      // A move that failed late may have been made all the same. While the disk cannot say, its
-      // record stays for the next sync to finish.
-      const copy = await settleCopyMove(this.fs, this.state, entry.fileId).catch((late) => {
-        if (!isFileFailure(late)) throw late
-        return null
-      })
-      return copy === null ? null : 'moved'
+      // A move that failed late may have been made all the same.
+      return moved()
     }
   }
 

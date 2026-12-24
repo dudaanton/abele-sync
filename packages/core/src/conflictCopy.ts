@@ -143,60 +143,81 @@ export async function moveToCopy(
 /**
  * The move of a synced file to its copy that is under way: which entry goes once it is made. One
  * record per file, as one whose folder cannot be read may wait for long beside the others.
+ *
+ * From before the record is written until it is gone, both its names are held
+ * (`FileRetries.holdCopy`): no pull, scan or push touches either, as a scan would send the file
+ * as deleted and its copy as a new one. The record goes when the disk shows how the move ended,
+ * and for nothing else: a disk that does not answer, or shows the file at neither name, may
+ * still be putting it back.
  */
-const COPY_MOVE_KEY = 'conflict-copy-move'
-const copyMoveKey = (fileId: string) => `${COPY_MOVE_KEY}:${fileId}`
+export const COPY_MOVE_PREFIX = 'conflict-copy-move:'
+const copyMoveKey = (fileId: string) => COPY_MOVE_PREFIX + fileId
 interface CopyMove {
   fileId: string
   path: string
   copy: string
 }
+const namesOf = ({ path, copy }: CopyMove) => [normalisePath(path), normalisePath(copy)]
 
 /** File the move of a synced file to its copy, before it is made; see `settleCopyMove`. */
 export async function noteCopyMove(
   state: StateStore,
   { fileId, path }: StateEntry,
-  copy: string
+  copy: string,
+  retries?: FileRetries
 ): Promise<void> {
-  await state.setMeta?.(
-    copyMoveKey(fileId),
-    JSON.stringify({ fileId, path, copy } satisfies CopyMove)
-  )
+  const move: CopyMove = { fileId, path, copy }
+  retries?.holdCopy(fileId, namesOf(move))
+  await state.setMeta?.(copyMoveKey(fileId), JSON.stringify(move))
 }
+
+class AtNeitherName extends Error {}
+
+/** `waiting` until the disk shows how the move ended; `none` when no move is on record. */
+export type CopyMoveEnd = 'none' | 'waiting' | 'stayed' | { copy: string }
 
 /**
  * Let go of the entry of a file that became its own copy, once the disk shows that it did. A
- * file still at its path keeps its entry, and with it its history. Answers the copy's path when
- * the file is there. Run again after a stop, it finishes what was filed before the stop.
+ * file still at its path keeps its entry, and with it its history. Run again after a stop, it
+ * finishes what was filed before the stop.
  */
-export function settleCopyMove(
+export async function settleCopyMove(
   fs: FileSystem,
   state: StateStore,
-  fileId: string
-): Promise<string | null> {
-  return settle(fs, state, copyMoveKey(fileId))
-}
-
-async function settle(fs: FileSystem, state: StateStore, key: string): Promise<string | null> {
+  fileId: string,
+  retries?: FileRetries
+): Promise<CopyMoveEnd> {
+  const key = copyMoveKey(fileId)
   const raw = await state.getMeta?.(key)
-  if (raw == null) return null
-  const { fileId, path, copy } = JSON.parse(raw) as CopyMove
-  const ours = (await state.byFileId(fileId))?.path === path
-  const left = ours && (await fs.stat(path)) === null
-  const moved = left && (await fs.stat(copy)) !== null
-  // At neither name, the disk may still be putting it back: that is looked at again.
-  if (left && !moved) return null
+  if (raw == null) return 'none'
+  const move = JSON.parse(raw) as CopyMove
+  const { path, copy } = move
+  const names = namesOf(move)
+  retries?.holdCopy(fileId, names)
+  let stayed = false
+  try {
+    stayed = (await fs.stat(path)) !== null
+    if (!stayed && (await fs.stat(copy)) === null)
+      throw new AtNeitherName(`neither the file nor its copy ${copy} is there`)
+  } catch (error) {
+    if (!(error instanceof AtNeitherName) && !isFileFailure(error)) throw error
+    // The person is told. The hold does not depend on it: a store may be unable to file it.
+    if (state.metadataKeys)
+      for (const name of names) await retries?.failed(name, 'recovery', error, true, state, key)
+    return 'waiting'
+  }
   await transact(state, async (tx) => {
-    if (moved) await tx.delete(path)
+    if (!stayed && (await tx.byFileId(fileId))?.path === path) await tx.delete(path)
     await tx.setMeta?.(key, null)
+    for (const name of names) await retries?.succeeded(name, 'recovery', tx, key)
   })
-  return moved ? copy : null
+  retries?.releaseCopy(fileId)
+  return stayed ? 'stayed' : { copy }
 }
 
 /**
- * Finish every move to a copy that a stop cut off. One the disk cannot answer for now keeps its
- * record, and both its names are left alone until it can: a scan would send the file as deleted
- * and its copy as a new one. It is looked at again by every sync, whatever its retry says.
+ * Finish every move to a copy that a stop cut off. One the disk cannot answer for yet is looked
+ * at again by every sync, whatever its retry says.
  */
 export async function recoverCopyMoves(
   fs: FileSystem,
@@ -204,22 +225,16 @@ export async function recoverCopyMoves(
   retries: FileRetries,
   log: (line: string) => void
 ): Promise<void> {
-  const keys = (await state.metadataKeys?.(COPY_MOVE_KEY)) ?? []
-  if (!state.metadataKeys)
-    for await (const entry of state.all()) keys.push(copyMoveKey(entry.fileId))
-  for (const key of keys) {
-    const raw = await state.getMeta?.(key)
-    if (raw == null) continue
-    const { path, copy } = JSON.parse(raw) as CopyMove
-    const names = [normalisePath(path), normalisePath(copy)]
-    try {
-      const copied = await settle(fs, state, key)
-      if (copied !== null) log(`push: finished moving a file to its copy ${copied}`)
-      for (const name of names) await retries.succeeded(name, 'recovery')
-    } catch (error) {
-      if (!isFileFailure(error)) throw error
-      for (const name of names) await retries.failed(name, 'recovery', error, true, state, key)
-    }
+  const ids = ((await state.metadataKeys?.(COPY_MOVE_PREFIX)) ?? []).map((key) =>
+    key.slice(COPY_MOVE_PREFIX.length)
+  )
+  // A record is of a file with an entry, so a store that lists no keys finds it by that.
+  if (!state.metadataKeys) for await (const entry of state.all()) ids.push(entry.fileId)
+  // The records alone say what is held from here on.
+  retries.releaseCopies()
+  for (const fileId of ids) {
+    const end = await settleCopyMove(fs, state, fileId, retries)
+    if (typeof end === 'object') log(`push: finished moving a file to its copy ${end.copy}`)
   }
 }
 

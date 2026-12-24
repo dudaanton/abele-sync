@@ -215,6 +215,14 @@ copy named after its digest and takes the vault's head; a file with no history h
 renamed to that copy. Text typed since is sent as usual. Where no copy may be written, or the
 host stages the path, the refusal stands and is reported.
 
+Where the head is more than this device syncs, the file with its history is what becomes the
+copy. That move is put on record before it is made (`conflict-copy-move:<file id>`), and while
+the record stands neither of its two names is pulled over, scanned, paired as a rename, deleted
+or pushed; every other file goes on syncing. Only the disk ends it: it shows the copy, and the
+old entry is let go, or it shows the original, which keeps its entry. A disk that does not
+answer, or shows the file at neither name, ends nothing: both names are listed among the waiting
+files, and each sync looks again.
+
 ## Scope, removals and deletion
 
 `prepare()` is called by the engine, not by the plugin. It validates current token

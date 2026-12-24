@@ -893,7 +893,10 @@ export class Puller {
     const destinations = new Map(wanted.filter((c) => c.op !== 'delete').map((c) => [c.path, c]))
     for (const change of wanted) {
       checkCancellation(this.opts.signal)
-      if (this.opts.retries && !this.opts.retries.ready(change.path, 'pull')) {
+      if (
+        this.opts.retries &&
+        (!this.opts.retries.ready(change.path, 'pull') || this.opts.retries.copying(change.file_id))
+      ) {
         this.hold(change)
         await finish(change)
         continue
