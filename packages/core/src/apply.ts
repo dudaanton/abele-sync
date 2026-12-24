@@ -206,7 +206,8 @@ export async function localContentSource(
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
       if (size !== undefined && file.size !== size) continue
-      if (file.path === known) continue
+      // Both were read above, and hold something else now.
+      if (file.path === known || file.path === positive) continue
       const checked = pass.checked.get(file.path)
       if (checked !== undefined && checked !== sha) continue
       const entry = indexedPaths.get(local)?.get(file.path)

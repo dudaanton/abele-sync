@@ -429,3 +429,40 @@ it.each([
   ).rejects.toMatchObject({ code })
   expect(getBlob).not.toHaveBeenCalled()
 })
+
+it('reads a found copy that has changed since only once when its bytes are asked for again', async () => {
+  const fs: FileSystem = new MemoryFileSystem()
+  const bytes = encodeText('the same bytes'),
+    sha = await sha256(bytes)
+  const opened: string[] = []
+  fs.openRead = async (path) => {
+    opened.push(path)
+    const now = await fs.read(path)
+    return {
+      size: now.length,
+      read: async (at, length) => now.slice(at, at + length),
+      assertUnchanged: async () => {},
+      close: async () => {},
+    }
+  }
+  const entry = {
+    path: 'a.md',
+    wirePath: 'a.md',
+    fileId: 'a',
+    versionId: 'v',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+  }
+  const getBlob = vi.fn(async () => bytes)
+  const take = () => bytesFor({ getBlob }, fs, sha, new Map([[sha, entry]]), sha256, bytes.length)
+  await fs.writeAtomic('moved.md', bytes, 1)
+  expect(await take()).toEqual(bytes)
+  expect(getBlob).not.toHaveBeenCalled()
+
+  await fs.writeAtomic('moved.md', encodeText('not those here'), 2)
+  opened.length = 0
+  expect(await take()).toEqual(bytes)
+  expect(opened).toEqual(['moved.md'])
+  expect(getBlob).toHaveBeenCalledOnce()
+})
