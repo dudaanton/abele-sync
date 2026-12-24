@@ -744,8 +744,6 @@ export async function reconciliationScan(
     await requestReconciliation(state, reason)
     reconciliation = await readReconciliation(state)
   }
-  if (retiredEntries && reason && reconciliation?.phase === 'requested')
-    reconciliation.reason += `; local restore evidence: ${reason}`
   let active = reconciliation !== null && reconciliation.phase !== 'complete'
   const directoryDocument = await state.getMeta?.('v2-directories')
   const pendingDirectory = directoryDocument
@@ -764,6 +762,9 @@ export async function reconciliationScan(
   }
   await fenceRestoredJournal(state, head, fs, liveJournalKey, client)
   reconciliation = await readReconciliation(state)
+  // Onto what was just read again, which knows nothing of this scan's evidence.
+  if (retiredEntries && reason && reconciliation?.phase === 'requested')
+    reconciliation.reason += `; local restore evidence: ${reason}`
   active = reconciliation !== null && reconciliation.phase !== 'complete'
   let found: ScanResult
   if (reconciliation?.phase === 'requested') {
