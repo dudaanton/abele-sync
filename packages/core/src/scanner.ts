@@ -355,7 +355,8 @@ async function readState(state: StateStore, work: ScanWork): Promise<Map<string,
  * guard judges, and a create.
  *
  * `hold` is asked in between, about what no bytes have paired: which of those files are still
- * here under a name the wire refuses. They are neither compared with another note nor deleted.
+ * here under a name the wire refuses. They are neither compared with another note nor deleted,
+ * and what is left without them is paired by sha once more.
  */
 async function pairRenames(
   missing: StateEntry[],
@@ -365,42 +366,52 @@ async function pairRenames(
   sameFile: (lost: StateEntry, found: string) => Promise<boolean>,
   work: ScanWork
 ): Promise<Map<string, string>> {
-  const lost = new Map<string, StateEntry[]>()
-  for (const entry of missing) {
-    const checkpoint = work.step()
-    if (checkpoint) await checkpoint
-    const sha = entry.sha
-    const bucket = lost.get(sha)
-    if (bucket) bucket.push(entry)
-    else lost.set(sha, [entry])
-  }
-  const found = new Map<string, string[]>()
-  for (const path of fresh) {
-    const checkpoint = work.step()
-    if (checkpoint) await checkpoint
-    const sha = hashes.get(path)
-    if (sha === undefined) continue
-    const bucket = found.get(sha)
-    if (bucket) bucket.push(path)
-    else found.set(sha, [path])
-  }
-
   const moves = new Map<string, string>()
   const moved = new Set<string>()
-  for (const [sha, sources] of lost) {
-    const checkpoint = work.step()
-    if (checkpoint) await checkpoint
-    const targets = found.get(sha)
-    const source = sources[0]
-    const target = targets?.[0]
-    if (sources.length !== 1 || targets?.length !== 1 || !source || target === undefined) continue
-    moves.set(source.wirePath, target)
-    moved.add(target)
+  const pairBySha = async (sources: StateEntry[], targets: string[]): Promise<void> => {
+    const lost = new Map<string, StateEntry[]>()
+    for (const entry of sources) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      const bucket = lost.get(entry.sha)
+      if (bucket) bucket.push(entry)
+      else lost.set(entry.sha, [entry])
+    }
+    const found = new Map<string, string[]>()
+    for (const path of targets) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      const sha = hashes.get(path)
+      if (sha === undefined) continue
+      const bucket = found.get(sha)
+      if (bucket) bucket.push(path)
+      else found.set(sha, [path])
+    }
+    for (const [sha, entries] of lost) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      const paths = found.get(sha)
+      const source = entries[0]
+      const target = paths?.[0]
+      if (entries.length !== 1 || paths?.length !== 1 || !source || target === undefined) continue
+      moves.set(source.wirePath, target)
+      moved.add(target)
+    }
   }
+  await pairBySha(missing, fresh)
 
   const unpaired = await work.collect(missing, (entry) => !moves.has(entry.wirePath))
   const held = await hold(unpaired)
-  const leftMissing = await work.collect(unpaired, (entry) => !held.has(entry))
+  // A held file is accounted for, which may leave its twin the only one of their bytes.
+  if (held.size > 0)
+    await pairBySha(
+      await work.collect(unpaired, (entry) => !held.has(entry)),
+      await work.collect(fresh, (path) => !moved.has(path))
+    )
+  const leftMissing = await work.collect(
+    unpaired,
+    (entry) => !held.has(entry) && !moves.has(entry.wirePath)
+  )
   const leftFresh = await work.collect(fresh, (path) => !moved.has(path))
   const lostOne = leftMissing[0]
   const freshOne = leftFresh[0]

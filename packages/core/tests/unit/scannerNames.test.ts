@@ -128,6 +128,27 @@ it('prefers a rename the wire takes, and keeps one that valid copies make ambigu
   expect(ops.map((op) => op.op)).toEqual(['create', 'create'])
 })
 
+it('sends a plain rename as one while its twin has a name the wire refuses', async () => {
+  const v = new Vault()
+  await v.synced('a.bin', 'same', true)
+  await v.synced('b.bin', 'same', true)
+  await v.write(' a.bin', 'same')
+  await v.write('c.bin', 'same')
+  const found = await v.scan()
+  expect(found.ops).toEqual([
+    { op: 'move', file_id: 'b.bin', base_version_id: 'v-b.bin', to_path: 'c.bin' },
+  ])
+  expect(found.unsyncable).toEqual([{ path: ' a.bin', reason: 'leading space', keeps: ['a.bin'] }])
+})
+
+it('pairs no rename that is still ambiguous once a twin is held', async () => {
+  const v = new Vault()
+  for (const path of ['a.bin', 'b.bin', 'c.bin']) await v.synced(path, 'same', true)
+  await v.write(' a.bin', 'same')
+  await v.write('d.bin', 'same')
+  expect((await v.scan()).ops.map((op) => op.op)).toEqual(['delete', 'delete', 'create'])
+})
+
 it('takes an empty file for another only with the same mtime', async () => {
   const v = new Vault()
   await v.synced('a.md', '', true)
