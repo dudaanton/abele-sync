@@ -135,3 +135,58 @@ it.each(['pull-delete', 'pull-source', 'pull-eviction', 'push-source', 'departur
     expect(await fs.read(base.path)).toEqual(bytes)
   }
 )
+
+it('a departure keeps a file whose entry was moved to the server version without its bytes', async () => {
+  const fs = new MemoryFileSystem(),
+    state = new MemoryStateStore(),
+    bytes = new Uint8Array([1])
+  await fs.writeAtomic('a.md', bytes, 1)
+  // What "keep mine" files: the server's version and bytes, under an mtime no file has.
+  const base = {
+    path: 'a.md',
+    wirePath: 'a.md',
+    fileId: 'a',
+    versionId: 'theirs',
+    size: 1,
+    mtime: -1,
+    sha: await sha256(new Uint8Array([2])),
+  }
+  await state.put(base)
+  await state.setCursor(1)
+  const scope = { kind: 'group' as const, id: 'g', path: 'Shared' }
+  const client = new V2EngineClient(
+    encodeAccessToken({ v: 1, address: 'https://example.test', key: 'k'.repeat(43), scope }),
+    {
+      fetch: async (url) =>
+        new URL(String(url)).pathname === '/v2/connection'
+          ? Response.json({
+              protocol: 2,
+              token_id: 'token',
+              space_id: 'space',
+              scope,
+              status: 'active',
+              limits: { max_file_bytes: 10000, quota_bytes: null },
+            })
+          : Response.json({
+              items: [
+                {
+                  type: 'removal',
+                  file_id: 'a',
+                  path: 'a.md',
+                  cursor: 2,
+                  at: '2026-01-01T00:00:00.000Z',
+                },
+              ],
+              next: null,
+              cursor: 2,
+            }),
+    }
+  )
+  await client.prepare(fs, state, () => false, undefined, true)
+  const page = await client.changes(1)
+  await captureDepartures(state, page.departures, fs)
+  await dispatchDepartures(state, client)
+  expect(await fs.read('a.md')).toEqual(bytes)
+  expect(await state.get('a.md')).toEqual(base)
+  expect(await fs.stat('.abele-sync/retained-removals/summary.json')).toBeNull()
+})

@@ -175,6 +175,58 @@ describe('a device that stages its settings', () => {
     await a.assertStateMatchesDisk()
   })
 
+  it('keeps syncing when a file kept here and not yet sent is deleted on another device', async () => {
+    const { a, b, seeder } = await pair('defer-keep-then-deleted')
+    await b.write(APP, '{"a":2}')
+    await b.sync()
+    await a.sync()
+    expect(await a.engine.keepLocal()).toEqual({ kept: [APP], left: [] })
+    // A is offline between the choice and its next sync, and B deletes the file meanwhile.
+    await b.rm(APP)
+    await b.write('Other.md', 'from b\n')
+    await b.sync()
+
+    await a.sync()
+    expect(await a.text(APP)).toBe('{"a":1}')
+    expect(await a.text('Other.md')).toBe('from b\n')
+    // The choice still stands: this device's copy goes back to the vault.
+    await a.engine.keepLocal()
+    await a.sync()
+    expect((await head(seeder, APP))?.sha).toBe(await shaOf('{"a":1}'))
+    await b.sync()
+    expect(await b.text(APP)).toBe('{"a":1}')
+  })
+
+  it('recovers at its next start when an earlier build stopped on such a delete', async () => {
+    const { vaultId, a, b } = await pair('defer-keep-then-deleted-restart')
+    await b.write(APP, '{"a":2}')
+    await b.sync()
+    await a.sync()
+    await a.engine.keepLocal()
+    await b.rm(APP)
+    await b.write('Other.md', 'from b\n')
+    await b.sync()
+    // What the failed run left: a claim on the removal, with no owner in the summary.
+    const base = (await a.state.get(APP))!
+    expect(base.mtime).toBe(-1)
+    await a.state.setMeta(`removal-source:${base.fileId}`, 'left')
+    await a.state.setMeta(
+      'removal-decision:left',
+      JSON.stringify({ id: 'left', base, committed: false })
+    )
+    await a.engine.stop()
+    const next = new Device(h, vaultId, a.deviceToken, 'A', {
+      defer: CONFIG,
+      fs: a.fs,
+      state: a.state,
+    })
+    await next.engine.recordScope()
+    await next.sync()
+    expect(await next.text(APP)).toBe('{"a":1}')
+    expect(await next.text('Other.md')).toBe('from b\n')
+    expect(await next.state.getMeta('removal-decision:left')).toBeNull()
+  })
+
   it('stages deletes and moves of plugin files, and applies them', async () => {
     const { a, b, seeder } = await pair('defer-plugin-files')
     await b.rm(`${PLUGIN}/main.js`)

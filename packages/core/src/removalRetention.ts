@@ -46,6 +46,9 @@ const same = (a: StateEntry, b: StateEntry) =>
   (['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
     (key) => a[key] === b[key]
   )
+/** An entry whose mtime no file has (`Staging.keep`) says the disk holds other bytes than it
+ * names. There is nothing here a removal could capture: the copy is this device's to send. */
+const describesFile = (expected: FileVersion): boolean => expected.mtime >= 0
 // Adapters may be wrapped independently for pause/error/host guards. Serialize
 // summary mutations across wrappers too; object identity is not vault identity.
 interface RetentionRuntime {
@@ -613,10 +616,12 @@ export async function captureRemoval(
     key = decisionKey(id)
   const identity =
     capturedIdentity !== undefined ? capturedIdentity : await fs.fileIdentity?.(base.path)
+  const absent = identity === null || (await fs.stat(base.path)) === null
+  if (!absent && !describesFile(expected)) return false
   await exclusive(async () => {
     await state.setMeta?.(`pull-base:${base.path}`, JSON.stringify({ base }))
   })
-  if (identity === null || (await fs.stat(base.path)) === null)
+  if (absent || (await fs.stat(base.path)) === null)
     return await retainRemoval(fs, {
       path: base.path,
       expected: null,
@@ -707,7 +712,7 @@ export async function prepareCaptureCohort(
       for (const entry of bases) {
         const pause = work.step()
         if (pause) await pause
-        if (paths.has(entry.path)) continue
+        if (paths.has(entry.path) || !describesFile(entry)) continue
         paths.add(entry.path)
         const base = { ...entry },
           id = crypto.randomUUID()
