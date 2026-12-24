@@ -8,7 +8,6 @@ import { createUser, effectiveScope, issueFromPrincipal } from '../access/tokens
 import { deleteFolder } from '../access/deleteFolder.js'
 import { withVaultLock } from '../oplog/lock.js'
 import { EventHub } from '../events/hub.js'
-import { listTrash } from '../history/trash.js'
 import { adminAudit, collectPurgedBlobs, purgeAfter, purgeVault } from '../access/vaultLifecycle.js'
 import { generationPath, pruneRestoreCheckpoint } from '../restoreGeneration.js'
 
@@ -115,18 +114,30 @@ async function connections(ctx: Context, space?: string) {
   }
   return result
 }
-async function stats(ctx: Context, id: string, prefix?: string) {
+export async function stats(ctx: Pick<Context, 'db'>, id: string, prefix?: string) {
+  // One statement: read apart, a file deleted between the two would count as live and as trash.
   const files = await ctx.db
     .selectFrom('files')
     .leftJoin('versions', 'versions.id', 'files.head_version_id')
-    .select(['files.path', 'files.deleted_at', 'versions.size', 'versions.created_at'])
+    .select((eb) => [
+      'files.path',
+      'files.deleted_at',
+      'versions.size',
+      'versions.created_at',
+      eb
+        .selectFrom('versions as v')
+        .select('v.size')
+        .whereRef('v.file_id', '=', 'files.id')
+        .where('files.deleted_at', 'is not', null)
+        .where('v.blob_sha', 'is not', null)
+        .orderBy('v.no', 'desc')
+        .limit(1)
+        .as('trash_size'),
+    ])
     .where('files.vault_id', '=', id)
     .execute()
   const selected = files.filter((f) => prefix === undefined || f.path.startsWith(prefix + '/'))
   const live = selected.filter((f) => !f.deleted_at)
-  const trash = (await listTrash(ctx.db, id)).filter(
-    (f) => prefix === undefined || f.path.startsWith(prefix + '/')
-  )
   let audit = ctx.db.selectFrom('audit').select('at').where('vault_id', '=', id)
   if (prefix !== undefined)
     audit = audit.where((eb) =>
@@ -139,7 +150,7 @@ async function stats(ctx: Context, id: string, prefix?: string) {
   return {
     file_count: live.length,
     bytes: live.reduce((n, f) => n + (f.size ?? 0), 0),
-    trash_bytes: trash.reduce((n, f) => n + f.size, 0),
+    trash_bytes: selected.reduce((n, f) => n + (f.trash_size ?? 0), 0),
     last_change:
       [...selected.map((f) => f.created_at), latest?.at ?? null]
         .filter((s): s is string => s !== null)
