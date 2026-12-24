@@ -169,3 +169,28 @@ it('answers a read-only scan from what a sync has read', async () => {
   expect(found.unsyncable).toMatchObject([{ keeps: ['recording.bin'] }])
   expect(v.fs.reads).toEqual([])
 })
+
+it('adds no check of a name to what an unchanged folder costs', async () => {
+  const v = await vault(Object.fromEntries([...Array(50).keys()].map((n) => [`f${n}/a.md`, 'a'])))
+  const work = async () => {
+    const normalize = String.prototype.normalize
+    const asked: string[] = []
+    String.prototype.normalize = function (form) {
+      if (/^f\d+$/.test(String(this))) asked.push(String(this))
+      return normalize.call(this, form)
+    }
+    try {
+      await new V2Directories(
+        v.fs,
+        v.state,
+        () => true,
+        async () => []
+      ).scan()
+    } finally {
+      String.prototype.normalize = normalize
+    }
+    return asked.length / 50
+  }
+  // What it cost before names the wire refuses were looked for here.
+  expect(await work()).toBeLessThanOrEqual(14)
+})

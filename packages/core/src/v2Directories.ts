@@ -22,7 +22,7 @@ import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, wirePath } from './localPaths.js'
 import { freshFingerprintFile } from './fs.js'
 import { ChangedDuringScan, hintedSha, scanHintEpoch } from './scanHints.js'
-import { holdRenamed, isMisnamed, misnamedFiles, refusedName } from './unsyncable.js'
+import { holdRenamed, isMisnamed, misnamedFiles } from './unsyncable.js'
 
 const KEY = 'v2-directories'
 const DocumentSchema = z
@@ -750,11 +750,13 @@ export class V2Directories {
     const inventory = beforeReplay
     for await (const dir of this.fs.listDirectories()) {
       await work.step()
-      if (refusedName(dir.path) !== null) {
+      let path: string
+      try {
+        path = wirePath(dir.path)
+      } catch {
         if (isMisnamed(dir.path)) misnamed.push(dir)
         continue
       }
-      const path = wirePath(dir.path)
       if (this.includes(path) && !inventory.blocked(path)) {
         inventory.resolve(path, 'directory')
         local.push(dir)

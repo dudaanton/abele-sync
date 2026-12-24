@@ -56,6 +56,13 @@ const byPath = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
  * folder, when it is a folder's name that is wrong, so that is what the person is told about.
  */
 export function refusedName(path: string): { path: string; reason: string } | null {
+  try {
+    // What the wire takes whole it takes in every part: one check for an ordinary path.
+    validatePath(path.normalize('NFC'))
+    return null
+  } catch {
+    // Which part it is.
+  }
   const segments = path.split('/')
   for (let n = 1; n <= segments.length; n++) {
     const part = segments.slice(0, n).join('/')
