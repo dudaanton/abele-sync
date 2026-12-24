@@ -59,6 +59,8 @@ export interface SendInit {
   signal?: AbortSignal
   query?: Query
   headers?: Record<string, string>
+  /** What this request's answer may use, besides what every request announces. */
+  capabilities?: readonly string[]
   /** A JSON body, serialised here so the bytes and the content type always agree. */
   json?: unknown
   /** A body of bytes, sent as an octet stream. */
@@ -163,6 +165,7 @@ export class Http {
     headers[V2_CAPABILITIES_HEADER] = [
       V2_READ_ONLY_CAPABILITY,
       V2_TOKEN_ITEM_COUNT_CAPABILITY,
+      ...(init.capabilities ?? []),
     ].join(',')
     if (this.generation !== undefined) headers[RESTORE_GENERATION_HEADER] = this.generation
     if (this.opts.token !== '') headers['authorization'] = `Bearer ${this.opts.token}`

@@ -20,7 +20,14 @@ import type { CommitOutcome } from './engineClient.js'
 import type { EngineClient } from './engineClient.js'
 import type { ExpectedWrites } from './echo.js'
 import { EngineError } from './errors.js'
-import type { FileSystem } from './fs.js'
+import { freshFingerprintFile, type FileSystem } from './fs.js'
+import {
+  ConflictCopyError,
+  currentHead,
+  keepCopy,
+  moveToCopy,
+  outcomeUnavailable,
+} from './conflictCopy.js'
 import { sha256 } from './hash.js'
 import type { ScanFilter, ScanResult } from './scanner.js'
 import { touchesDeferred, type Staged } from './defer.js'
@@ -857,6 +864,14 @@ class Pusher {
       )
     }
     const superseded = new Set<number>()
+    for (const [at, op] of sending.entries()) {
+      if (!outcomeUnavailable(results[at])) continue
+      const settled = await this.settleUnavailable(op)
+      if (settled === 'moved') {
+        superseded.add(at)
+        this.report.conflicts++
+      } else if (settled !== null) results[at] = settled
+    }
     const countSuperseded = async (at: number, state = this.state) => {
       const result = results[at]!
       // Reports count acknowledged answers, including already-settled replay,
@@ -875,6 +890,7 @@ class Pusher {
     if (replay) {
       const releasing = new Set<string>()
       for (const [at, op] of sending.entries()) {
+        if (superseded.has(at)) continue
         const result = results[at]!
         const path = result.status !== 'rejected' ? result.path : op.op === 'create' ? op.path : ''
         // An earlier move releases this recreated source's ledger slot. Validate
@@ -1025,6 +1041,74 @@ class Pusher {
       if (interrupted) checkCancellation(this.opts.signal)
     } finally {
       await this.planner.discardStages(verdicts)
+    }
+  }
+
+  /**
+   * An edit the server can no longer answer (`outcomeUnavailable`), settled when it is refused
+   * the second time: its text is kept in a visible copy of its own, which the next scan sends
+   * as a new file, and the file takes the vault's head. Answers the head as a verdict to record, `moved` when the file
+   * itself became the copy, or null when the refusal has to stand — nothing is lost by that,
+   * the file stays as it is and is asked about again.
+   */
+  private async settleUnavailable(op: CommitOp): Promise<CommitOpResult | 'moved' | null> {
+    if (op.op !== 'create' && op.op !== 'modify') return null
+    const entry = op.op === 'modify' ? await this.state.byFileId(op.file_id) : null
+    if (op.op === 'modify' && entry === null) return null
+    const wirePath = op.op === 'create' ? op.path : entry!.wirePath
+    if (touchesDeferred(this.opts.defer, wirePath)) return null
+    // Not at the first refusal, which is reported: the copy may only come with the next pull,
+    // and what it was made from is then retired by its own proof (`retireConflictResidue`).
+    const asked = `outcome-unavailable:${encodeURIComponent(wirePath)}`
+    const attempt = retryAttempt(op)
+    if ((await this.state.getMeta?.(asked)) !== attempt) {
+      await this.state.setMeta?.(asked, attempt)
+      return null
+    }
+    try {
+      const path = entry?.path ?? (await resolveLocalFile(this.fs, this.state, wirePath))
+      // Typed into since: the next scan sends the newer text, which the server has not seen.
+      if ((await this.fs.stat(path)) === null) return null
+      const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal)
+      if (proof.sha !== op.sha || proof.size !== op.size) return null
+      const content = { sha: op.sha, size: op.size, mtime: op.mtime }
+      const source = { path, label: '', content }
+      const said = `push: ${wirePath}: the copy the vault once made of this edit has changed`
+      if (entry === null) {
+        const copy = await moveToCopy(this.client, this.fs, this.opts.filter, source)
+        if (copy === null) return null
+        this.opts.log?.(`${said}; the text here is now ${copy}`)
+        return 'moved'
+      }
+      const head = await currentHead(this.client, entry.fileId)
+      if (head === null || touchesDeferred(this.opts.defer, head.path)) return null
+      if (head.sha !== op.sha) {
+        if (this.opts.filter?.excluded(head.path, head.size)) {
+          // The head is more than this device syncs, so its path is left empty here. Without
+          // the entry first: cut off in between, the file is sent as a new one.
+          await this.state.delete(entry.path)
+          const copy = await moveToCopy(this.client, this.fs, this.opts.filter, source)
+          this.opts.log?.(`${said}; the text here is now ${copy ?? path}`)
+          return 'moved'
+        }
+        const copy = await keepCopy(this.client, this.fs, this.opts.filter, source)
+        this.opts.log?.(`${said}; the text here is kept as ${copy}`)
+      }
+      return {
+        status: 'merged',
+        file_id: entry.fileId,
+        version_id: head.version_id,
+        seq: head.seq,
+        path: head.path,
+        sha: head.sha,
+        size: head.size,
+        mtime: head.mtime,
+      }
+    } catch (error) {
+      checkCancellation(this.opts.signal)
+      if (!(error instanceof ConflictCopyError) && !isFileFailure(error)) throw error
+      this.opts.log?.(`push: ${wirePath}: no copy could be kept: ${(error as Error).message}`)
+      return null
     }
   }
 

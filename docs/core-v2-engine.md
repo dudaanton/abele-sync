@@ -204,6 +204,17 @@ pages, so the adapter declares `readEffects`. Engine stop drains these calls
 before the host may close the ledger. Filesystem/state effects still use the
 host's ownership/recovery guards.
 
+## Conflict copies whose answer was lost
+
+The server keeps an edit it cannot merge as a conflict copy, once. When the answer is lost and
+the copy is changed or deleted before the edit is sent again, it refuses the edit with
+`conflict_outcome_unavailable` (`not_found` from a server that does not know the code), and
+would do so for ever. The first refusal is reported and changes nothing, since a copy still on
+its way may settle the file. At the second one the engine keeps the local text in a visible
+copy named after its digest and takes the vault's head; a file with no history here is itself
+renamed to that copy. Text typed since is sent as usual. Where no copy may be written, or the
+host stages the path, the refusal stands and is reported.
+
 ## Scope, removals and deletion
 
 `prepare()` is called by the engine, not by the plugin. It validates current token

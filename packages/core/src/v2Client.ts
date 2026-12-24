@@ -27,6 +27,7 @@ import {
   CommitOpResultSchema,
   TRASH_RESTORE_MAX,
   EXTERNAL_FILES_VERSION_HEADER,
+  V2_CONFLICT_OUTCOME_CAPABILITY,
   type V2AccessToken,
   type V2Connection,
   type V2CommitResponse,
@@ -758,6 +759,7 @@ export class V2EngineClient implements EngineClient {
     if (assets.length === 0) {
       const response = await this.http.send('POST', '/v2/commit', {
         json: { ops },
+        capabilities: [V2_CONFLICT_OUTCOME_CAPABILITY],
         ...idempotency(key),
       })
       return {
@@ -788,6 +790,7 @@ export class V2EngineClient implements EngineClient {
       try {
         const response = await this.http.send('POST', '/v2/group-assets', {
           json: { path: op.path, sha: op.sha, size: op.size, mtime: op.mtime },
+          capabilities: [V2_CONFLICT_OUTCOME_CAPABILITY],
           ...idempotency(`${key}:asset:${index}`),
         })
         const body = await this.http.decode(

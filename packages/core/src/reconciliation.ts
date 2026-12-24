@@ -7,11 +7,11 @@ import type { Journal, StateEntry, StateStore } from './state.js'
 import type { EngineClient } from './engineClient.js'
 import { fingerprintFile, freshFingerprintFile, sweepFingerprintFile } from './fs.js'
 import { encodeText, sha256 } from './hash.js'
-import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
-import { AbeleError, fitGeneratedName, type ChangeItem } from '@abele/sync-protocol'
+import { AbeleError, type ChangeItem } from '@abele/sync-protocol'
 import { isEngineOwn } from './selective.js'
 import { refusedName } from './unsyncable.js'
 import { StagedChanges } from './defer.js'
+import { keepCopy } from './conflictCopy.js'
 import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
 import { authoredDirectory, authoredJournal } from './journalOrigin.js'
@@ -406,67 +406,12 @@ export async function preserveRestoredEdits(
       continue
     const copyRemote = op.mtime > head.mtime
     const copy = copyRemote ? { sha: head.sha, size: head.size, mtime: head.mtime } : op
-    const slash = entry.path.lastIndexOf('/')
-    const folder = entry.path.slice(0, slash + 1)
-    const file = entry.path.slice(slash + 1)
-    const dot = file.lastIndexOf('.')
-    const stem = dot > 0 ? file.slice(0, dot) : file
-    const ext = dot > 0 ? file.slice(dot) : ''
-    for (let n = 0; ; n++) {
-      const wire = fitGeneratedName(
-        folder.normalize('NFC'),
-        stem.normalize('NFC'),
-        ext.normalize('NFC'),
-        ` (Conflicted copy ${copyRemote ? 'remote' : 'restored'} ${copy.sha.slice(0, 16)}${n ? ` ${n}` : ''})`
-      )
-      // Fit the wire spelling, then retain the actual disk parent. A full parent
-      // may force the fitter's root fallback; do not reattach that parent then.
-      const slash = wire.lastIndexOf('/')
-      const path = slash < 0 ? wire : folder + wire.slice(slash + 1)
-      const wirePath = path.normalize('NFC')
-      if ((client.includes && !client.includes(wirePath)) || filter?.excluded(wirePath, copy.size))
-        throw new Error(
-          'restored conflict copy falls outside the sync selection; original bytes preserved'
-        )
-      if (await fs.stat(path)) {
-        if ((await freshFingerprintFile(fs, path, sha256)).sha === copy.sha) break
-        continue
-      }
-      if (fs.beginAtomicWrite && (copyRemote ? client.openVersion : fs.openRead)) {
-        const source = copyRemote
-          ? await client.openVersion!(entry.fileId, head.version_id, copy)
-          : await fs.openRead!(entry.path)
-        const stage = await fs.beginAtomicWrite(path, copy.mtime, null).catch(async (error) => {
-          await source.close()
-          throw error
-        })
-        try {
-          await downloadToStage(source, stage, copy, new TransferBudget())
-        } catch (error) {
-          await stage.discard()
-          throw error
-        }
-      } else {
-        if (copy.size > MAX_TEXT_BYTES)
-          throw new Error('restored conflict needs streaming copy support')
-        const bytes = copyRemote
-          ? await client.versionBytes(entry.fileId, head.version_id)
-          : await fs.read(entry.path)
-        if (bytes.length !== copy.size || (await sha256(bytes)) !== copy.sha)
-          throw new Error('restored edit changed during recovery')
-        if (!fs.conditionalFile)
-          throw new Error('restored conflict needs conditional publication support')
-        if (
-          !(await fs.conditionalFile({
-            path,
-            expected: null,
-            effect: { kind: 'write', bytes, mtime: copy.mtime },
-          }))
-        )
-          continue
-      }
-      break
-    }
+    await keepCopy(client, fs, filter, {
+      path: entry.path,
+      label: copyRemote ? 'remote ' : 'restored ',
+      content: copy,
+      ...(copyRemote ? { remote: { fileId: entry.fileId, versionId: head.version_id } } : {}),
+    })
   }
 }
 
