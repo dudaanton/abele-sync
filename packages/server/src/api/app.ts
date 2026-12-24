@@ -5,6 +5,7 @@ import { AbeleError, RESTORE_GENERATION_HEADER } from '@abele/sync-protocol'
 import Fastify, { type FastifyInstance } from 'fastify'
 import type { Kysely } from 'kysely'
 import type { BlobStore } from '../blobs/store.js'
+import { createUploadManager } from '../blobs/uploads.js'
 import type { Config } from '../config.js'
 import type { Dialect } from '../db/connect.js'
 import type { Database } from '../db/schema.js'
@@ -28,6 +29,9 @@ export interface AppDeps {
 /** Public server: one token API, no legacy login/device/vault/scoped compatibility routes. */
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const generation = await restoreGeneration(deps.db, generationPath(deps.config.blobDir))
+  // Before the first request: a completion the last process died in would hold its quota, and keep
+  // its device from resuming it, until gc gave the upload up.
+  await createUploadManager(deps).recoverCompletions()
   const app = Fastify({
     logger: false,
     bodyLimit: Math.max(deps.config.simpleUploadBytes, deps.config.partBytes) + 4096,

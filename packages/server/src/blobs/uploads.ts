@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError, type UploadBeginResponse } from '@abele/sync-protocol'
-import type { Kysely } from 'kysely'
+import type { Kysely, Selectable } from 'kysely'
 import type { Config } from '../config.js'
 import type { Dialect } from '../db/connect.js'
 import { readJson, writeJson } from '../db/json.js'
@@ -246,6 +246,10 @@ export class UploadManager {
    * A process can die after claiming completion. On the next start, finish a blob already
    * sealed by that completion, or release the claim so the original device can send missing
    * parts again. Do this before listening, when no completion from this process can race it.
+   *
+   * An upload that cannot be finished for a reason of the server's own, a full disk say, is
+   * logged and released as well: its parts stay, its device can ask again, and neither the other
+   * uploads nor the start of the server wait on it.
    */
   async recoverCompletions(): Promise<void> {
     const claimed = await this.db
@@ -254,39 +258,54 @@ export class UploadManager {
       .where('completing_at', 'is not', null)
       .execute()
     for (const upload of claimed) {
-      // The claim precedes hashing the parts. A shared blob from another vault
-      // cannot stand in for proof that this upload supplied its own bytes.
       try {
-        await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size)
+        await this.recoverCompletion(upload)
       } catch (error) {
-        if (
-          !(error instanceof AbeleError) ||
-          (error.code !== 'invalid_request' && error.code !== 'hash_mismatch')
-        )
-          throw error
-        await this.db
-          .updateTable('uploads')
-          .set({ completing_at: null })
-          .where('id', '=', upload.id)
-          .execute()
-        continue
+        console.error(`upload ${upload.id} could not be recovered:`, error)
       }
-      if (upload.vault_id !== null && upload.device_id !== null) {
-        await withVaultLock(this.db, this.dialect, upload.vault_id, async (trx) => {
-          await waitOn(trx, {
-            vaultId: upload.vault_id!,
-            deviceId: upload.device_id!,
-            sha: upload.sha,
-            size: Number(upload.size),
-            at: this.now(),
-          })
-          await trx.deleteFrom('uploads').where('id', '=', upload.id).execute()
-        })
-      } else {
-        await this.db.deleteFrom('uploads').where('id', '=', upload.id).execute()
-      }
-      await rm(this.dirFor(upload.id), { recursive: true, force: true })
     }
+  }
+
+  private async recoverCompletion(
+    upload: Pick<
+      Selectable<Database['uploads']>,
+      'id' | 'sha' | 'size' | 'part_size' | 'vault_id' | 'device_id'
+    >
+  ): Promise<void> {
+    // The claim precedes hashing the parts. A shared blob from another vault
+    // cannot stand in for proof that this upload supplied its own bytes.
+    try {
+      await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size)
+    } catch (error) {
+      await this.db
+        .updateTable('uploads')
+        .set({ completing_at: null })
+        .where('id', '=', upload.id)
+        .execute()
+      // Parts missing or wrong are the device's to send again, and nothing for the log.
+      if (
+        error instanceof AbeleError &&
+        (error.code === 'invalid_request' || error.code === 'hash_mismatch')
+      )
+        return
+      throw error
+    }
+    if (upload.vault_id !== null && upload.device_id !== null) {
+      const { vault_id: vaultId, device_id: deviceId } = upload
+      await withVaultLock(this.db, this.dialect, vaultId, async (trx) => {
+        await waitOn(trx, {
+          vaultId,
+          deviceId,
+          sha: upload.sha,
+          size: Number(upload.size),
+          at: this.now(),
+        })
+        await trx.deleteFrom('uploads').where('id', '=', upload.id).execute()
+      })
+    } else {
+      await this.db.deleteFrom('uploads').where('id', '=', upload.id).execute()
+    }
+    await rm(this.dirFor(upload.id), { recursive: true, force: true })
   }
 
   /** The parts opened in order and handed to the store, which hashes them as it seals them. */
