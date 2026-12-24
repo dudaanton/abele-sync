@@ -80,7 +80,8 @@ when it was written, so a long-untouched file that is overwritten stays
 restorable for the whole window. Content under a delete stays in the trash and is
 only replaced once the file is written again. Until that window ends, a sweep also keeps the
 versions that date the replacement, even past their own window, so later sweeps and a clock
-set back cannot move its end.
+set back cannot move its end. A replacement is dated when its commit gets the vault's lock,
+not when the request arrived.
 
 Storage cleanup uses spaces/settings and live token receipts. Live heads,
 restore dependencies and merge bases remain retained. Partial content reads use

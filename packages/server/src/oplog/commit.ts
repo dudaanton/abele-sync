@@ -73,12 +73,14 @@ export async function commitChosen(
   actor: Actor,
   choose: (trx: Transaction<Database>) => Promise<Array<V2CommitOp | CommitOpResult>>
 ): Promise<CommitResponse> {
-  const at = deps.now?.() ?? new Date()
-  const { ops, ran, results, headSeq, creationOutcomes } = await withVaultLock(
+  const { at, ops, ran, results, headSeq, creationOutcomes } = await withVaultLock(
     deps.db,
     deps.dialect,
     vaultId,
     async (trx) => {
+      // Dated once the vault is this commit's, and again when the transaction is run again: the
+      // retention window of what the batch replaces starts here, not when the request came in.
+      const at = deps.now?.() ?? new Date()
       const settings = await getVaultSettings({ db: trx }, vaultId)
       const ctx: Ctx = {
         trx,
@@ -136,7 +138,7 @@ export async function commitChosen(
           },
           at
         )
-      return { ops, ran, results: wireResults, headSeq, creationOutcomes }
+      return { at, ops, ran, results: wireResults, headSeq, creationOutcomes }
     }
   )
   if (deps.keyed !== undefined) deps.keyed.filed = true
