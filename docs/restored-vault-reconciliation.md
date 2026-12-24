@@ -90,3 +90,7 @@ Directory journals remain separate from file publication journals.
 Directory publication is deferred during file reconciliation so a recursive operation
 cannot bypass file holds. An unresolved destructive directory journal of another ledger, or of
 a version that did not record which ledger it was of, against an advanced server stops with a manual-review error, preserving its protocol document unchanged.
+
+Some files never keep a check open: a name the wire refuses, a second spelling of a name
+already taken, and a file over the server's size cap. Each is reported on every run and left
+as it is. Unreadable files, pending deletes and files kept out by the quota still do.
