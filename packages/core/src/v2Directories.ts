@@ -2,6 +2,8 @@ import { hostPathRefusal, assertHostPath, HostPathAdmissionError } from './pathA
 import { ScanWork, parents, scanScheduling, type ScanScheduling } from './scanWork.js'
 import { replayAuthority } from './replayAuthority.js'
 import { transact } from './stateTransaction.js'
+import { GENERATION_KEY } from './restoreGeneration.js'
+import { PUSH_BATCH_LIMITS } from './pushBatches.js'
 import { checkCancellation } from './cancellation.js'
 import {
   AbeleError,
@@ -21,15 +23,41 @@ import type { FileInfo, FileSystem } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, wirePath } from './localPaths.js'
 import { ChangedDuringScan, ScanDigests } from './scanHints.js'
-import {
-  decidingSizes,
-  holdRenamed,
-  isMisnamed,
-  misnamedFiles,
-  type Misnamed,
-} from './unsyncable.js'
+import { holdRenamed, isMisnamed, misnamedFiles, type Misnamed } from './unsyncable.js'
 
 const KEY = 'v2-directories'
+const REVIEW_KEY = 'v2-directory-review'
+/** The folders found deleted here whose files' deletes are not all through yet. */
+const LEAVING_KEY = 'v2-directory-leaving'
+const LeavingSchema = z.object({
+  cursor: z.number(),
+  generation: z.string().nullable(),
+  folders: z.array(z.string()),
+})
+
+/**
+ * Whether a missing file went with a folder this very ledger found deleted. A run cut off half
+ * way through the folder's files leaves the server advanced by its own deletes, which is no sign
+ * of a restored profile. Each of those deletes still names the version it is of.
+ */
+export async function wentWithFolder(
+  state: StateStore,
+  cursor: number
+): Promise<(path: string) => boolean> {
+  const raw = await state.getMeta?.(LEAVING_KEY)
+  const saved = raw ? LeavingSchema.parse(JSON.parse(raw)) : null
+  if (
+    saved === null ||
+    cursor < saved.cursor ||
+    saved.generation !== ((await state.getMeta?.(GENERATION_KEY)) ?? null)
+  )
+    return () => false
+  const folders = new Set(saved.folders)
+  return (path) => {
+    for (const parent of parents(path)) if (folders.has(parent)) return true
+    return false
+  }
+}
 const DocumentSchema = z
   .object({
     schemaVersion: z.literal(2).optional(),
@@ -601,7 +629,19 @@ export class V2Directories {
       await this.save(doc)
     }
   }
-  async scan() {
+  /**
+   * Publish what became of the folders here. A folder deleted with files in it is not sent as a
+   * whole: the server would take what another device has put or changed in it meanwhile. Its
+   * files' ids are answered instead. They go as deletes of the versions this device knew, and
+   * the folder follows, once empty, in the next scan.
+   */
+  async scan(): Promise<ReadonlySet<string> | undefined> {
+    const leaving = new Set<string>()
+    await this.publish(leaving)
+    return leaving.size > 0 ? leaving : undefined
+  }
+
+  private async publish(leaving: Set<string>): Promise<void> {
     if (!this.fs.listDirectories) return
     let doc = await this.read()
     if (await this.retireRecreatedDelete(doc)) return
@@ -640,6 +680,12 @@ export class V2Directories {
       const op = pending.op
       if (!('empty_only' in op) || !op.empty_only || error.code !== 'conflict') return false
       const source = doc.directories.find((dir) => dir.file_id === op.file_id)
+      if (op.op === 'delete_directory' && source && this.fs.mkdir) {
+        delete doc.pending
+        await this.save(doc)
+        await this.putBack([source])
+        return true
+      }
       for (const path of [source?.path, op.op === 'move_directory' ? op.to_path : undefined]) {
         if (path === undefined) continue
         this.refuse(doc, path, error, 'push')
@@ -875,19 +921,15 @@ export class V2Directories {
       previousEvidence.map((row) => [JSON.stringify([row.source, row.path]), row])
     )
     const digests = new ScanDigests(this.fs, this.state, { hints: true, signal: this.signal })
-    let files: Promise<Misnamed[]> | undefined
-    const heldForNames = (ready: ReadonlySet<LocalDirectory>) =>
-      this.heldForNames(
-        roots,
-        childrenByParent,
-        inventory,
-        misnamed,
-        () => (files ??= misnamedFiles(this.fs, work)),
-        digests,
-        ready,
-        work
-      )
-    const renamed = await heldForNames(new Set())
+    const renamed = await this.heldForNames(
+      roots,
+      childrenByParent,
+      inventory,
+      misnamed,
+      () => misnamedFiles(this.fs, work),
+      digests,
+      work
+    )
     /** What a candidate's file holds; null when it was written to meanwhile. */
     const contentOf = async (info: FileInfo, fresh = false) => {
       try {
@@ -947,6 +989,7 @@ export class V2Directories {
       }
     }
     let plans: Array<{ old: LocalDirectory; moved?: (typeof local)[number]; empty: boolean }> = []
+    const filesOf = (old: LocalDirectory) => childrenByParent.get(old.path) ?? []
     for (const old of roots.sort((a, b) => a.path.length - b.path.length)) {
       this.signal?.throwIfAborted()
       // Inode equality only nominates candidates. A replacement rename and
@@ -996,7 +1039,6 @@ export class V2Directories {
     const barred = new Set<LocalDirectory>()
     if (digests.kept()) {
       const refuted = new Set<LocalDirectory>()
-      const deletes = new Set<LocalDirectory>()
       for (const { old, moved, empty } of plans) {
         await work.step()
         if (!moved) continue
@@ -1018,10 +1060,8 @@ export class V2Directories {
       }
       for (const { old, moved } of plans) {
         await work.step()
-        if (!moved) (await unbarred(old)) ? deletes.add(old) : barred.add(old)
+        if (!moved && !(await unbarred(old))) barred.add(old)
       }
-      if (deletes.size > 0)
-        for (const old of await heldForNames(deletes)) if (deletes.has(old)) refuted.add(old)
       plans = plans.filter(({ old }) => !refuted.has(old))
     }
     // Keep resolved candidate evidence durable until the replacement move journal
@@ -1030,6 +1070,16 @@ export class V2Directories {
     // Publish all subtree barriers together before emitting any directory operation.
     // A restart sees the previous complete decision or this recomputed one.
     await this.save(doc)
+    const folders: string[] = []
+    for (const { old, moved } of plans) {
+      if (moved || filesOf(old).length === 0 || barred.has(old) || !(await unbarred(old))) continue
+      folders.push(old.path)
+      for (const child of filesOf(old)) {
+        await work.step()
+        leaving.add(child.fileId)
+      }
+    }
+    await this.noteLeaving(folders)
     for (const { old: planned, moved, empty } of plans) {
       // record() reloads the document after each commit. Plans retain evidence,
       // never ownership of a mutable entry in that earlier document snapshot.
@@ -1038,6 +1088,13 @@ export class V2Directories {
       // Freed only by an operation of this scan: the next one reads what it is decided by.
       if (barred.has(planned)) continue
       if (!(await unbarred(old, moved))) continue
+      if (!moved) {
+        if (filesOf(planned).length > 0) continue
+        if (!(await this.deleteWithin(doc, old, work))) {
+          doc = await this.read()
+          continue
+        }
+      }
       if (moved && wirePath(moved.path) === old.path) {
         // Returning the verified tree resolves locally. Persist its baseline
         // and removal of every source nomination together, without a wire move.
@@ -1058,7 +1115,7 @@ export class V2Directories {
             op: 'delete_directory',
             file_id: old.file_id,
             base_version_id: old.version_id,
-            ...(empty ? { empty_only: true as const } : {}),
+            empty_only: true as const,
           }
       doc.pending = {
         key: crypto.randomUUID(),
@@ -1096,11 +1153,76 @@ export class V2Directories {
     }
   }
 
+  /** File which folders the files that are leaving went with; see `wentWithFolder`. */
+  private async noteLeaving(folders: string[]): Promise<void> {
+    if (folders.length === 0) {
+      if ((await this.state.getMeta!(LEAVING_KEY)) !== null)
+        await this.state.setMeta!(LEAVING_KEY, null)
+      return
+    }
+    const generation = (await this.state.getMeta!(GENERATION_KEY)) ?? null
+    const saved = { cursor: await this.state.getCursor(), generation, folders }
+    await this.state.setMeta!(LEAVING_KEY, JSON.stringify(saved))
+  }
+
+  /**
+   * Delete the folders inside one that went, innermost first and each only if it is empty.
+   * False when one of them is not: another device has put something there, so it stays, and so
+   * does all it lies in. No journal: after a lost answer the feed tells which of them are gone.
+   */
+  private async deleteWithin(doc: Document, root: LocalDirectory, work: ScanWork) {
+    const inside: LocalDirectory[] = []
+    for (const dir of doc.directories) {
+      await work.step()
+      if (dir.path.startsWith(root.path + '/') && this.includes(dir.path)) inside.push(dir)
+    }
+    inside.sort((a, b) => b.path.length - a.path.length)
+    const gone = new Set<string>()
+    const kept: LocalDirectory[] = []
+    for (let at = 0; at < inside.length; at += PUSH_BATCH_LIMITS.operations) {
+      this.signal?.throwIfAborted()
+      const batch = inside.slice(at, at + PUSH_BATCH_LIMITS.operations)
+      const results = await this.commit(
+        batch.map((dir) => ({
+          op: 'delete_directory' as const,
+          file_id: dir.file_id,
+          base_version_id: dir.version_id,
+          empty_only: true as const,
+        })),
+        crypto.randomUUID()
+      )
+      for (const [n, dir] of batch.entries()) {
+        const result = results[n]
+        if (result?.status === 'applied') gone.add(dir.file_id)
+        else if (result?.status === 'rejected' && result.code === 'conflict') kept.push(dir)
+      }
+    }
+    if (gone.size > 0) {
+      doc.directories = doc.directories.filter((dir) => !gone.has(dir.file_id))
+      await this.save(doc)
+    }
+    if (kept.length === 0) return true
+    if (this.fs.mkdir) await this.putBack([root, ...kept])
+    return false
+  }
+
+  /**
+   * Folders deleted here that the server kept, since they hold what this device had not seen:
+   * they are put back, and the pull brings what is in them. Left missing, each would be asked
+   * for again at every sync, and refused again.
+   */
+  private async putBack(folders: LocalDirectory[]): Promise<void> {
+    for (const dir of folders.sort((a, b) => a.path.length - b.path.length)) {
+      const { file_id, version_id, path, kind, mtime } = dir
+      await this.receive({ file_id, version_id, path, kind, mtime })
+    }
+  }
+
   /**
    * The missing folders that are still here, whole or in part, under a name the wire refuses:
    * the folder itself, by its identity or its name, or any file the scan would hold a delete
-   * for. Deleting the folder on the server would take those files with it. For the `ready` ones,
-   * whose delete is otherwise about to be sent, that is told by what the files hold now.
+   * for. Kept digests may tell it here: the scan reads what they stand for once more before it
+   * sends the delete of a file, and a folder goes only when it is empty.
    */
   private async heldForNames(
     roots: readonly LocalDirectory[],
@@ -1109,7 +1231,6 @@ export class V2Directories {
     misnamed: ReadonlyArray<{ path: string; identity: string }>,
     listed: () => Promise<Misnamed[]>,
     digests: ScanDigests,
-    ready: ReadonlySet<LocalDirectory>,
     work: ScanWork
   ): Promise<Set<LocalDirectory>> {
     const kept = new Set<LocalDirectory>()
@@ -1117,7 +1238,6 @@ export class V2Directories {
     const identities = new Set(misnamed.map((dir) => dir.identity))
     const names = new Set(misnamed.map((dir) => neutralPath(dir.path)))
     const lost: StateEntry[] = []
-    const deciding: StateEntry[] = []
     for (const old of roots) {
       if (identities.has(old.identity) || names.has(neutralPath(old.path))) {
         kept.add(old)
@@ -1127,16 +1247,10 @@ export class V2Directories {
         await work.step()
         if (inventory.hasPhysicalFile(child.wirePath, child.path)) continue
         lost.push(child)
-        if (ready.has(old)) deciding.push(child)
       }
     }
     if (lost.length === 0) return kept
     const files = await listed()
-    const sizes = await decidingSizes(deciding, lost, files, work)
-    for (const { info } of files)
-      if (sizes.has(info.size) && digests.kept(info.path))
-        // One that cannot be read now holds what it may be.
-        await digests.of(info, true).catch(() => checkCancellation(this.signal))
     const { held } = await holdRenamed(
       files,
       [],
@@ -1149,6 +1263,27 @@ export class V2Directories {
       if ((childrenByParent.get(old.path) ?? []).some((child) => held.has(child))) kept.add(old)
     return kept
   }
+  /**
+   * An earlier version recorded the delete of a folder with all in it. Sent again it could take
+   * what others have put there since, so it is set aside: if the server took it, the feed says
+   * so, and if not, the folder is still missing here and its files go one by one.
+   */
+  private async dropRecursive(doc: Document): Promise<false> {
+    const pending = doc.pending
+    if (pending?.op.op !== 'delete_directory' || pending.op.empty_only) return false
+    const review = JSON.parse((await this.state.getMeta!(REVIEW_KEY)) ?? '[]') as unknown[]
+    delete doc.pending
+    await transact(this.state, async (tx) => {
+      const reason = 'recursive directory deletion replaced by deletes of its known files'
+      await tx.setMeta!(
+        REVIEW_KEY,
+        JSON.stringify([...review, { pending, path: pending.localPath, reason }])
+      )
+      await this.save(doc, tx)
+    })
+    return false
+  }
+
   /** A recreated directory revokes the old recursive-delete intent, never current bytes. */
   async retireRecreatedDelete(snapshot?: Document): Promise<boolean> {
     const doc = snapshot ?? (await this.read()),
@@ -1156,7 +1291,7 @@ export class V2Directories {
     if (pending?.op.op !== 'delete_directory' || !this.fs.listDirectories) return false
     const fileId = pending.op.file_id
     const old = doc.directories.find((dir) => dir.file_id === fileId)
-    if (!old) return false
+    if (!old) return this.dropRecursive(doc)
     if (old.version_id !== pending.op.base_version_id) {
       // A later remote version is not a recreated local directory. Retire only
       // the obsolete delete request, keeping its newer identity and baseline.
@@ -1165,11 +1300,9 @@ export class V2Directories {
       return true
     }
     const inventory = await LocalPaths.forPath(this.fs, old.path, this.state)
-    if (
-      inventory.blocked(old.path) ||
-      !inventory.directory(inventory.resolve(old.path, 'directory'))
-    )
-      return false
+    if (inventory.blocked(old.path)) return false
+    if (!inventory.directory(inventory.resolve(old.path, 'directory')))
+      return this.dropRecursive(doc)
     const within = (path: string) => path === old.path || path.startsWith(old.path + '/')
     const entries: StateEntry[] = []
     const work = new ScanWork({ signal: this.signal })
@@ -1177,9 +1310,7 @@ export class V2Directories {
       await work.step()
       if (within(entry.wirePath)) entries.push(entry)
     }
-    const review = JSON.parse(
-      (await this.state.getMeta!('v2-directory-review')) ?? '[]'
-    ) as unknown[]
+    const review = JSON.parse((await this.state.getMeta!(REVIEW_KEY)) ?? '[]') as unknown[]
     delete doc.pending
     doc.directories = doc.directories.filter((dir) => !within(dir.path))
     doc.incoming = doc.incoming?.filter((item) => !within(item.path))
@@ -1189,7 +1320,7 @@ export class V2Directories {
     await transact(this.state, async (tx) => {
       checkCancellation(this.signal)
       await tx.setMeta!(
-        'v2-directory-review',
+        REVIEW_KEY,
         JSON.stringify([
           ...review,
           {

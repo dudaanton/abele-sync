@@ -112,6 +112,7 @@ describe.each([191, 192, 193, 194])(
             expect(origins.get(op.to_path), 'unrelated subtree claimed').toBe('original')
           else {
             expect(deleted, `remote content deleted without local deletion cut=${cut}`).toBe(true)
+            expect(op.empty_only).toBe(true)
             remoteDeleted = true
           }
           const previous = remote
@@ -159,13 +160,25 @@ describe.each([191, 192, 193, 194])(
       const points: string[] = []
       const observe = async (held: boolean) => {
         const run = async () => {
-          await directories.scan()
+          const leaving = await directories.scan()
           await pull(client, fs, state, {
             expected: new ExpectedWrites(),
             filter: { excluded: () => false },
             dirty: new Set(),
           })
           const found = await scan(fs, state, { excluded: () => false })
+          if (leaving) {
+            // Really deleted: the file goes by the version known here, then the empty folder.
+            expect(deleted).toBe(true)
+            expect([...leaving]).toEqual(['child'])
+            const entry = (await state.byFileId('child'))!
+            expect(found.ops).toEqual([
+              { op: 'delete', file_id: 'child', base_version_id: entry.versionId },
+            ])
+            await state.delete(entry.path)
+            await directories.scan()
+            return
+          }
           expect(found.ops, 'held or already settled tree emitted file operations').toEqual([])
         }
         const start = scheduler.points.length

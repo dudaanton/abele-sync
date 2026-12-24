@@ -489,10 +489,12 @@ export class SyncCycle {
     // What went out before a decision counts no more toward the guard.
     if (filed !== null) await this.holds.resetTally()
     const confirmed = new Set(filed?.decision.kind === 'confirm' ? filed.decision.fileIds : [])
+    /** The deletes the guard does not judge: the confirmed ones, and those of a deleted folder. */
+    const passing = new Set(confirmed)
     // Counted as each commit lands, so a push cut off half way still counts what it sent — and
     // so does a replay, whose batch may have landed before its answer was lost.
     const tally = (ops: readonly CommitOp[], tx: StateStore): Promise<void> =>
-      this.gate.tallySent(ops, confirmed, tx)
+      this.gate.tallySent(ops, passing, tx)
     if (filed?.decision.kind === 'restore') await this.gate.putBack(filed.decision)
 
     if (this.rewind) {
@@ -514,7 +516,18 @@ export class SyncCycle {
       if (checkpoint) await checkpoint
       this.kept.add(path)
     }
-    if (!reconciliation || reconciliation.phase === 'complete') await client.syncDirectories?.()
+    const leaving =
+      !reconciliation || reconciliation.phase === 'complete'
+        ? await client.syncDirectories?.()
+        : undefined
+    if (leaving) {
+      // One the person has been asked about already stays held until they answer.
+      const held = await work.set(await work.map(await this.holds.list(), (one) => one.fileId))
+      for (const id of leaving) {
+        await work.step()
+        if (!held.has(id)) passing.add(id)
+      }
+    }
 
     // The watcher's latest batch, without waiting for the debounce: what it holds is exactly
     // what the pull must not write over.
@@ -608,7 +621,7 @@ export class SyncCycle {
     }
     this.unscanned = false
     this.unsettled = await work.set(found.dirty)
-    const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), confirmed)
+    const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), passing)
     this.ctx.set({ pending: judged.length })
     await this.noteCollisions(found.collisions, work)
     this.noteUnsyncable(found.unsyncable ?? [])
@@ -656,6 +669,15 @@ export class SyncCycle {
       pending: this.kept.size,
       headSeq: pushed.committed?.head_seq ?? this.ctx.status().headSeq,
     })
+
+    // The files of a deleted folder have gone, so the folder can: before the pull, which brings
+    // back whatever another device has put into it.
+    if (
+      leaving &&
+      !this.ctx.stopping() &&
+      judged.some((op) => op.op === 'delete' && leaving.has(op.file_id))
+    )
+      await client.syncDirectories?.()
 
     let secondPull: PullReport | null = null
     // A stop during upload/commit still records its ledger and clears the journal. Once

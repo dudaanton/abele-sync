@@ -98,7 +98,9 @@ export interface EngineClient {
     deferLocalScan?: boolean
   ): Promise<void>
   scanLocal?(fs: FileSystem, signal?: AbortSignal, changed?: ReadonlySet<string>): Promise<void>
-  syncDirectories?(): Promise<void>
+  /** Publish folder changes. Answers the ids of the files that went with a folder deleted here:
+   * their deletes are the folder's, and it follows them on the next call. */
+  syncDirectories?(): Promise<ReadonlySet<string> | undefined>
   /** Sequence numbers proved by directory transaction receipts in this live client. */
   locallyPublishedDirectorySeqs?(): ReadonlySet<number>
   finishPull?(): Promise<void>

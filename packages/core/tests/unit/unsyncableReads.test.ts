@@ -119,9 +119,11 @@ it('reads it again once its size, mtime or change time is another', async () => 
   expect(v.fs.reads).toHaveLength(2)
   await v.fs.writeAtomic(' recording.bin', encodeText('other'), 1)
   v.fs.times.set(' recording.bin', 9)
-  await expect(v.sync()).rejects.toThrow('nothing is to be sent')
-  expect(v.fs.reads).toHaveLength(3)
-  expect(v.sent).toMatchObject([{ op: 'delete_directory' }])
+  // Its folder is never deleted whole: the file goes first, by the version last synced, and
+  // like the delete of any file only once what lies there has been read for it.
+  expect((await v.sync()).ops).toMatchObject([{ op: 'delete', file_id: 'Folder/recording.bin' }])
+  expect(v.fs.reads).toHaveLength(4)
+  expect(v.sent).toEqual([])
 })
 
 it('reads a file dated before 1970 once', async () => {

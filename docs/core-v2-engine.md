@@ -189,6 +189,14 @@ journal/checkpoint. Missing metadata methods fail explicitly.
 
 Directory commits are journaled before HTTP. An uncertain response is replayed
 with the same key and body; explicit stale-base replies allow a feed refresh.
+A folder deleted here is never sent as a recursive delete. Its known files go as
+ordinary deletes naming the versions this device had, then the folders inside it
+and the folder itself go with `empty_only`. What another device edited or added
+meanwhile therefore stays, and the folder it lies in is put back here. The mass-delete
+guard does not judge the deletes of a deleted folder's files, except those already held.
+`v2-directory-leaving` records which folders are on their way out, so a run cut off
+between two commits is not taken for a restored profile.
+
 Remote directory effects can still occur while decoding scoped
 pages, so the adapter declares `readEffects`. Engine stop drains these calls
 before the host may close the ledger. Filesystem/state effects still use the

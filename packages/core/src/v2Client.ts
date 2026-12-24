@@ -548,8 +548,8 @@ export class V2EngineClient implements EngineClient {
       next_since: page.cursor,
     }
   }
-  syncDirectories() {
-    return this.directories?.scan() ?? Promise.resolve()
+  syncDirectories(): Promise<ReadonlySet<string> | undefined> {
+    return this.directories?.scan() ?? Promise.resolve(undefined)
   }
   locallyPublishedDirectorySeqs(): ReadonlySet<number> {
     return this.publishedDirectorySeqs

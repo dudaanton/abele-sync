@@ -15,6 +15,7 @@ import { StagedChanges } from './defer.js'
 import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
 import { authoredJournal } from './journalOrigin.js'
+import { wentWithFolder } from './v2Directories.js'
 import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { retentionSnapshot } from './removalRetention.js'
 
@@ -701,10 +702,21 @@ export async function reconciliationScan(
   const liveJournal =
     journal !== null &&
     (journal.idempotencyKey === liveJournalKey || (await authoredJournal(state, journal, fs)))
-  let unexplainedAbsence = missing.length > 0
-  if (client && missing.length > 0 && missing.length <= 16 && startup && head > comparisonCursor) {
+  let unexplained = missing
+  if (missing.length > 0 && startup && head > comparisonCursor) {
+    const withFolder = await wentWithFolder(state, comparisonCursor)
+    unexplained = await work.collect(missing, (path) => !withFolder(path))
+  }
+  let unexplainedAbsence = unexplained.length > 0
+  if (
+    client &&
+    unexplained.length > 0 &&
+    unexplained.length <= 16 &&
+    startup &&
+    head > comparisonCursor
+  ) {
     unexplainedAbsence = false
-    for (const path of missing) {
+    for (const path of unexplained) {
       const entry = entries.get(path)!
       const latest = (
         await client.versions(entry.fileId, { limit: 1 }).catch((error) => {
