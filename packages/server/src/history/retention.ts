@@ -218,9 +218,10 @@ function historiesOf(versions: VersionRow[]): VersionRow[][] {
 
 /**
  * When each version stopped being its file's head. A version with none after it has not been
- * replaced and is not in the map. Where versions between were swept, the next one left was
- * written later still, or the sweep would have kept one of them (`datesToKeep`), so a gap only
- * ever makes a window longer.
+ * replaced and is not in the map. While a version is inside its window the sweep keeps what
+ * dates its replacement (`datesToKeep`), so the date stands still. Where the versions after it
+ * are gone all the same (it was kept for another's sake, or an older server swept them), the
+ * next one left dates it: later than the truth, and from then on that one is kept.
  */
 function replacedAt(histories: VersionRow[][]): Map<string, string> {
   const replaced = new Map<string, string>()
@@ -234,10 +235,11 @@ function replacedAt(histories: VersionRow[][]): Map<string, string> {
 }
 
 /**
- * The versions about to go that still say when one inside its window was replaced. With the
- * versions after it swept, a window runs from the next ones left; when the clock was set back
- * between them, those are dated earlier and the window would end early. So the versions that
- * date it stay for as long as the window does.
+ * The versions about to go that still say when one inside its window was replaced. With them
+ * swept, the window would run from the next ones left. Those are usually dated later, and each
+ * sweep could move the end on again, so a note renamed to an attachment that keeps changing
+ * would never go; when the clock was set back they are dated earlier, and it would go too soon.
+ * So the versions that date it stay for as long as the window does.
  */
 function datesToKeep(
   histories: VersionRow[][],
@@ -257,7 +259,7 @@ function datesToKeep(
         next !== undefined &&
         left !== undefined &&
         inWindow.has(version.id) &&
-        replacedBy(version, [left, second]) < replacedBy(version, [next, own[at + 2]])
+        replacedBy(version, [left, second]) !== replacedBy(version, [next, own[at + 2]])
       ) {
         for (const dating of [next, next.op === 'delete' ? own[at + 2] : undefined]) {
           if (dating !== undefined && !keep.has(dating.id)) needed.push(dating.id)

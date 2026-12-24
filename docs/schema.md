@@ -78,8 +78,9 @@ are bigint on PostgreSQL. Live file paths remain unique case-insensitively.
 A version's retention window runs from when a later version replaced it, not from
 when it was written, so a long-untouched file that is overwritten stays
 restorable for the whole window. Content under a delete stays in the trash and is
-only replaced once the file is written again. If the clock was set back in between, a sweep
-keeps the versions that date the replacement until that window ends.
+only replaced once the file is written again. Until that window ends, a sweep also keeps the
+versions that date the replacement, even past their own window, so later sweeps and a clock
+set back cannot move its end.
 
 Storage cleanup uses spaces/settings and live token receipts. Live heads,
 restore dependencies and merge bases remain retained. Partial content reads use
