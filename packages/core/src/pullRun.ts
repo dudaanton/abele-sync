@@ -305,7 +305,7 @@ export class Puller {
       await this.follow()
       if (await this.retryObligations()) await this.save()
     }
-    if (this.report.bootstrapped) {
+    if (this.report.bootstrapped && this.opts.recheck?.size) {
       await this.recheck()
       // Recheck can add obligations after follow() has saved the frontier.
       await this.save()
