@@ -40,6 +40,8 @@ export interface RetentionReport {
   unreferenced_removed: number
   uploads_swept: number
   idempotency_swept: number
+  /** The steps that did not finish, by name; the log has why. Empty when all of them did. */
+  failed: string[]
 }
 
 export interface RetentionCatalog {
@@ -84,14 +86,60 @@ const DELETE_BATCH = 500
 /**
  * Sweep every vault, then the blobs that fell out of them, then the stale
  * uploads, then the idempotency keys no retry can use any more.
+ *
+ * Each step stands on its own: one that fails is logged and named in the report,
+ * and the rest still run, because what a later step frees may be the very thing
+ * the failed one was short of. The restore checkpoint comes last for the same
+ * reason: it is the one step that writes a file, on the disk the others make room on.
  */
 export async function runRetention(deps: RetentionDeps): Promise<RetentionReport> {
   const now = deps.now()
-  const catalog = deps.catalog ?? spaceCatalog
-  const vaults = await catalog.list(deps.db)
+  const uploadCutoff = new Date(now.getTime() - UPLOAD_GRACE_MS)
+  const failed: string[] = []
+  const step = async (name: string, run: () => Promise<number>): Promise<number> => {
+    try {
+      return await run()
+    } catch (error) {
+      console.error(`retention could not finish with the ${name}:`, error)
+      failed.push(name)
+      return 0
+    }
+  }
 
+  const versions_removed = await step('history', () => sweepHistory(deps, now))
+  const blobs_removed = await step('blobs', () =>
+    collectBlobs(deps, new Date(now.getTime() - BLOB_GRACE_MS))
+  )
+  const unreferenced_removed = await step('unreferenced blobs', () =>
+    collectUnreferenced(deps, uploadCutoff)
+  )
+  const uploads_swept = await step('uploads', () => deps.uploads.sweep(uploadCutoff))
+  const idempotency_swept = await step('idempotency keys', () =>
+    sweepIdempotency(
+      deps.db,
+      new Date(now.getTime() - deps.idempotencyTtlMs),
+      deps.liveReceiptActors
+    )
+  )
+  await step('restore checkpoint', async () => {
+    await pruneRestoreCheckpoint(deps.db, generationPath(deps.store.dir))
+    return 0
+  })
+  return {
+    versions_removed,
+    blobs_removed,
+    unreferenced_removed,
+    uploads_swept,
+    idempotency_swept,
+    failed,
+  }
+}
+
+/** Every vault's history, each under its own lock; one that cannot be swept is stepped over. */
+async function sweepHistory(deps: RetentionDeps, now: Date): Promise<number> {
+  const catalog = deps.catalog ?? spaceCatalog
   let removed = 0
-  for (const { id } of vaults) {
+  for (const { id } of await catalog.list(deps.db)) {
     try {
       removed += await withVaultLock(deps.db, deps.dialect, id, (trx) =>
         sweepVault(trx, id, now, catalog)
@@ -100,22 +148,7 @@ export async function runRetention(deps: RetentionDeps): Promise<RetentionReport
       console.error(`retention could not sweep vault ${id}:`, error)
     }
   }
-
-  await pruneRestoreCheckpoint(deps.db, generationPath(deps.store.dir))
-  return {
-    versions_removed: removed,
-    blobs_removed: await collectBlobs(deps, new Date(now.getTime() - BLOB_GRACE_MS)),
-    unreferenced_removed: await collectUnreferenced(
-      deps,
-      new Date(now.getTime() - UPLOAD_GRACE_MS)
-    ),
-    uploads_swept: await deps.uploads.sweep(new Date(now.getTime() - UPLOAD_GRACE_MS)),
-    idempotency_swept: await sweepIdempotency(
-      deps.db,
-      new Date(now.getTime() - deps.idempotencyTtlMs),
-      deps.liveReceiptActors
-    ),
-  }
+  return removed
 }
 
 /** One vault's history, inside its lock: what may go, goes, and its references are let go. */

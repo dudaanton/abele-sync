@@ -52,7 +52,10 @@ export async function pruneRestoreCheckpoint(db: Kysely<Database>, path: string)
     const ids = new Set(
       (await db.selectFrom('vault_seq').select('vault_id').execute()).map((v) => v.vault_id)
     )
-    for (const id of Object.keys(previous.heads)) if (!ids.has(id)) delete previous.heads[id]
+    const gone = Object.keys(previous.heads).filter((id) => !ids.has(id))
+    // Nothing to forget, nothing to write: a full disk is no reason to fail then.
+    if (gone.length === 0) return
+    for (const id of gone) delete previous.heads[id]
     await saveCheckpoint(path, previous)
   })
 }

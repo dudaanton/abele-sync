@@ -316,13 +316,15 @@ export function registerOperator(
         if (o.now) await purgeVault(db, row.id)
         return versions.flatMap((v) => (v.blob_sha ? [v.blob_sha] : []))
       })
-      await pruneRestoreCheckpoint(ctx.db, generationPath(ctx.config.blobDir))
       const blobs_removed = o.now ? await collectPurgedBlobs(ctx.db, ctx.store, shas) : 0
       emit(
         out,
         { id: row.id, status: o.now ? 'purged' : 'deleted', blobs_removed, preview },
         o.json
       )
+      // Last: it writes a file on the disk the blobs were just taken off, and the deletion has
+      // happened whether or not it can. The next gc prunes what is left.
+      await pruneRestoreCheckpoint(ctx.db, generationPath(ctx.config.blobDir))
     }
   )
   const cons = program

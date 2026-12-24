@@ -143,13 +143,16 @@ function buildProgram(out: AdminOutput, chosen: { command: AdminCommand | null }
         })
         if (program.opts<{ json?: boolean }>().json) {
           out.log(JSON.stringify(report))
-          return
+        } else {
+          out.log(`versions removed: ${report.versions_removed}`)
+          out.log(`blobs removed: ${report.blobs_removed}`)
+          out.log(`unreferenced blobs removed: ${report.unreferenced_removed}`)
+          out.log(`uploads swept: ${report.uploads_swept}`)
+          out.log(`idempotency keys swept: ${report.idempotency_swept}`)
         }
-        out.log(`versions removed: ${report.versions_removed}`)
-        out.log(`blobs removed: ${report.blobs_removed}`)
-        out.log(`unreferenced blobs removed: ${report.unreferenced_removed}`)
-        out.log(`uploads swept: ${report.uploads_swept}`)
-        out.log(`idempotency keys swept: ${report.idempotency_swept}`)
+        // The report is of what did come off; a scheduler still has to hear that not all of it did.
+        if (report.failed.length > 0)
+          throw new Error(`gc could not finish with: ${report.failed.join(', ')}`)
       }
     })
 
