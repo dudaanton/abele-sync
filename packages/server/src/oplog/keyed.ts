@@ -28,6 +28,9 @@ export interface KeyedRun {
   filed: boolean
 }
 
+/** The refusal of a receipt whose conflict copy moved on; see `OUTCOME_UNAVAILABLE`. */
+export const RECORDED_OUTCOME_UNAVAILABLE = 'recorded conflict outcome unavailable'
+
 /** A request already answered under its key: the route sends this instead of running. */
 export class Replay extends Error {
   constructor(
@@ -94,7 +97,7 @@ export async function replayIfAnswered(
             f.deleted_at === null
         )
       )
-        throw new AbeleError('not_found', 'recorded conflict outcome unavailable')
+        throw new AbeleError('not_found', RECORDED_OUTCOME_UNAVAILABLE)
     }
   }
   throw new Replay(stored.status, stored.response)

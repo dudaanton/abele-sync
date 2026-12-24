@@ -286,6 +286,22 @@ Other API paths have no browser CORS grant. Proxies must preserve these headers
 and pass OPTIONS to this handler; this capability does not promise proxy behavior
 or relax the client's refusal to follow redirects.
 
+### Unavailable conflict outcomes
+
+An edit the server already kept as a conflict copy is answered with that same copy when
+it is sent again. Once the copy was edited, moved out of reach or deleted, there is
+nothing left to answer with, and the edit is refused rather than copied twice: in
+`results` with message `existing conflict outcome unavailable`, or, for a replayed
+idempotency key, as a 404 for the whole request with message
+`recorded conflict outcome unavailable`. Sending the same edit on the same base again
+gets the same refusal; the client has to resolve its text against the current head.
+
+A client that appends `conflict-outcome` to `abele-client-capabilities` on
+`POST /v2/commit` and `POST /v2/group-assets` receives this refusal with the code
+`conflict_outcome_unavailable`. Without that exact token the code is `not_found`, as
+before, because released clients refuse an answer that carries a code they do not know.
+Status and message are the same either way. Older servers always send `not_found`.
+
 ## Unified folder/root sync API
 
 - `GET /v2/manifest?limit=1000&next=<opaque>`: `V2Manifest`, items and a fixed snapshot

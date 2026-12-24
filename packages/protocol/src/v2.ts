@@ -14,6 +14,8 @@ export const V2_CAPABILITIES_HEADER = 'abele-client-capabilities'
 export const V2_READ_ONLY_CAPABILITY = 'read-only'
 export const V2_TOKEN_ITEM_COUNT_CAPABILITY = 'token-item-count'
 export const V2_BROWSER_UPLOADS_CAPABILITY = 'browserUploads'
+/** The client knows the error code `conflict_outcome_unavailable`; without it, `not_found`. */
+export const V2_CONFLICT_OUTCOME_CAPABILITY = 'conflict-outcome'
 const id = z.string().min(1).max(200)
 const integer = z.number().int().nonnegative().safe()
 const timestamp = z.string().datetime({ offset: true })

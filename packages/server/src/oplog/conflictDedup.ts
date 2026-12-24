@@ -20,10 +20,13 @@ export function divergenceIdentity(vaultId: string, originalFileId: string, op: 
   }
 }
 
+/** Says which `not_found` this is, in receipts too; the public API reads it (`api/conflictOutcome.ts`). */
+export const OUTCOME_UNAVAILABLE = 'existing conflict outcome unavailable'
+
 const unavailable = (): CommitOpResult => ({
   status: 'rejected',
   code: 'not_found',
-  message: 'existing conflict outcome unavailable',
+  message: OUTCOME_UNAVAILABLE,
 })
 
 /** A colliding create has no wire file ID. Explicit locator evidence (not the generated

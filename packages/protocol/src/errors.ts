@@ -10,6 +10,7 @@ export const ERROR_CODES = [
   'scope_updating',
   'scope_unavailable',
   'not_found',
+  'conflict_outcome_unavailable',
   'invalid_path',
   'path_taken',
   'case_collision',
@@ -47,6 +48,12 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
   scope_updating: 503,
   scope_unavailable: 503,
   not_found: 404,
+  /**
+   * The edit was kept as a conflict copy once, and that copy has since changed or gone, so it
+   * cannot be answered with again. Sent only to a client that announces
+   * `V2_CONFLICT_OUTCOME_CAPABILITY`; any other is told `not_found`, the status being the same.
+   */
+  conflict_outcome_unavailable: 404,
   invalid_path: 400,
   path_taken: 409,
   case_collision: 409,

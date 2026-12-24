@@ -25,6 +25,7 @@ import {
 } from '../../access/reads.js'
 import { hasRoom, waitOn } from '../../blobs/pending.js'
 import { createUploadManager } from '../../blobs/uploads.js'
+import { namingConflictOutcome } from '../conflictOutcome.js'
 import { sendBlob } from '../blobResponse.js'
 import { historyWithToken, trashWithToken, restoreWithToken } from '../../access/history.js'
 import { publishExisting } from '../../access/groups/graph.js'
@@ -111,14 +112,17 @@ export function registerV2SyncRoutes(app: FastifyInstance, deps: AppDeps) {
       if (p.scope.kind !== 'group' || input.path.toLowerCase().endsWith('.md'))
         throw new AbeleError('forbidden', 'publication requires an attachment and group connection')
     })
-    return commitWithToken(
-      { ...deps, ...accessDeps(deps, request) },
-      bearerKey(request),
-      [{ op: 'create', ...input }],
-      z.string().min(1).max(200).parse(request.headers['idempotency-key']),
-      undefined,
-      { publication: input },
-      true
+    return namingConflictOutcome(
+      request,
+      commitWithToken(
+        { ...deps, ...accessDeps(deps, request) },
+        bearerKey(request),
+        [{ op: 'create', ...input }],
+        z.string().min(1).max(200).parse(request.headers['idempotency-key']),
+        undefined,
+        { publication: input },
+        true
+      )
     )
   })
   app.get('/v2/manifest', async (request) => {
@@ -135,17 +139,20 @@ export function registerV2SyncRoutes(app: FastifyInstance, deps: AppDeps) {
     )
   })
   app.post('/v2/commit', async (request, reply) =>
-    commitWithToken(
-      {
-        ...deps,
-        ...accessDeps(deps, request),
-        onCommitBase: (cursor) => {
-          reply.header('abele-commit-base', cursor)
+    namingConflictOutcome(
+      request,
+      commitWithToken(
+        {
+          ...deps,
+          ...accessDeps(deps, request),
+          onCommitBase: (cursor) => {
+            reply.header('abele-commit-base', cursor)
+          },
         },
-      },
-      bearerKey(request),
-      V2CommitRequestSchema.parse(request.body).ops,
-      z.string().min(1).max(200).parse(request.headers['idempotency-key'])
+        bearerKey(request),
+        V2CommitRequestSchema.parse(request.body).ops,
+        z.string().min(1).max(200).parse(request.headers['idempotency-key'])
+      )
     )
   )
   app.get<{ Params: { id: string } }>('/v2/files/:id/history', async (request) => {
