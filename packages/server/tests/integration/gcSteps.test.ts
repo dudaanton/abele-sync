@@ -14,8 +14,11 @@ import { PG_TEST_URL } from '../helpers/tempDb.js'
 import { v2Server, type V2Server } from '../helpers/v2Server.js'
 import { V2SyncClient } from '../helpers/v2SyncClient.js'
 
-/** While set, the checkpoint's own disk is full: its file can be made, and nothing written to it. */
-const disk = vi.hoisted(() => ({ full: false }))
+/**
+ * While `full`, the checkpoint's own disk is: its file can be made, and nothing written to it.
+ * The folder `failing` opens, and cannot be read past its first entry.
+ */
+const disk = vi.hoisted(() => ({ full: false, failing: '' }))
 vi.mock('node:fs/promises', async (original) => {
   const fs = await original<typeof import('node:fs/promises')>()
   const open: typeof fs.open = async (path, ...rest) => {
@@ -26,7 +29,19 @@ vi.mock('node:fs/promises', async (original) => {
       }
     return handle
   }
-  return { ...fs, open, default: { ...fs, open } }
+  const opendir: typeof fs.opendir = async (path, ...rest) => {
+    const dir = await fs.opendir(path, ...rest)
+    if (String(path) !== disk.failing) return dir
+    const read = dir[Symbol.asyncIterator].bind(dir)
+    dir[Symbol.asyncIterator] = async function* () {
+      for await (const entry of read()) {
+        yield entry
+        throw Object.assign(new Error('EIO: i/o error, scandir'), { code: 'EIO' })
+      }
+    }
+    return dir
+  }
+  return { ...fs, open, opendir, default: { ...fs, open, opendir } }
 })
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -43,6 +58,7 @@ function gcSteps(dialect: Dialect): void {
   })
   afterEach(async () => {
     disk.full = false
+    disk.failing = ''
     logged.mockRestore()
     await server.close()
   })
@@ -336,6 +352,31 @@ function gcSteps(dialect: Dialect): void {
         for (const folder of folders) await chmod(folder, 0o700)
       }
       expect(await runRetention(deps())).toMatchObject({ unreferenced_removed: 1, failed: [] })
+    }
+  )
+
+  it.each(['the store', 'a folder of the store'])(
+    'goes on with the other folders when reading %s fails partway',
+    async (where) => {
+      const shas = []
+      for (const text of ['one', 'two', 'three'])
+        shas.push((await server.store.put(Buffer.from(text))).sha)
+      const folder = dirname(server.store.pathFor(shas[0]!))
+      disk.failing = where === 'the store' ? server.config.blobDir : folder
+      const report = await runRetention(deps())
+      expect(report.failed).toEqual(['temporary files', 'unreferenced blobs'])
+      expect(String(logged.mock.calls)).toContain('EIO')
+      // What came off is counted, whatever could not be read.
+      const left = []
+      for (const sha of shas) if (await server.store.has(sha)) left.push(sha)
+      expect(report.unreferenced_removed).toBe(shas.length - left.length)
+      // The folder's one entry was read before it failed, so nothing was missed.
+      if (where !== 'the store') expect(left).toEqual([])
+      disk.failing = ''
+      expect(await runRetention(deps())).toMatchObject({
+        unreferenced_removed: left.length,
+        failed: [],
+      })
     }
   )
 

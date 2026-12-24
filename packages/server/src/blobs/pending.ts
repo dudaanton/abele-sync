@@ -1,4 +1,4 @@
-import type { Dir } from 'node:fs'
+import type { Dirent } from 'node:fs'
 import { opendir, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError } from '@abele/sync-protocol'
@@ -371,9 +371,7 @@ async function* storedFiles(
   for await (const first of folders(store.dir, unreadable)) {
     for await (const second of folders(join(store.dir, first), unreadable)) {
       const folder = join(store.dir, first, second)
-      const dir = await openFolder(folder, unreadable)
-      if (dir === null) continue
-      for await (const entry of dir) {
+      for await (const entry of entriesOf(folder, unreadable)) {
         if (entry.isFile() && entry.name.startsWith(first + second))
           yield { folder, name: entry.name }
       }
@@ -383,19 +381,20 @@ async function* storedFiles(
 
 /** The two-hex-digit folders directly under `path`. */
 async function* folders(path: string, unreadable: Unreadable): AsyncIterable<string> {
-  const dir = await openFolder(path, unreadable)
-  if (dir === null) return
-  for await (const entry of dir) {
+  for await (const entry of entriesOf(path, unreadable)) {
     if (entry.isDirectory() && HEX2.test(entry.name)) yield entry.name
   }
 }
 
-/** A folder to walk, or null: one that is not there holds nothing, one that will not open might. */
-async function openFolder(path: string, unreadable: Unreadable): Promise<Dir | null> {
+/**
+ * What a folder holds, as far as it can be read. One that is not there holds nothing; one that
+ * will not open, or fails partway through, may hold more, and is reported. Only its own failures
+ * are caught here: what goes wrong with an entry is thrown where the entry is used.
+ */
+async function* entriesOf(path: string, unreadable: Unreadable): AsyncIterable<Dirent> {
   try {
-    return await opendir(path)
+    for await (const entry of await opendir(path)) yield entry
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unreadable(error)
-    return null
   }
 }
