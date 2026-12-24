@@ -1,7 +1,7 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError, type UploadBeginResponse } from '@abele/sync-protocol'
-import type { Kysely, Selectable } from 'kysely'
+import { sql, type Kysely, type Transaction } from 'kysely'
 import type { Config } from '../config.js'
 import type { Dialect } from '../db/connect.js'
 import { readJson, writeJson } from '../db/json.js'
@@ -11,6 +11,15 @@ import { withVaultLock } from '../oplog/lock.js'
 import { getVaultSettings } from '../access/spaceSettings.js'
 import { hasRoom, waitOn, type UploadOwner } from './pending.js'
 import { SEAL_OVERHEAD, type BlobStore } from './store.js'
+
+/**
+ * Uploads the last process died completing that this one has yet to finish or hand back. Shared
+ * by every manager of the process, as the vault locks are: one is made per request.
+ */
+const recovering = new Set<string>()
+
+/** How long recovery waits for a lock on Postgres before it hands the upload back instead. */
+const RECOVERY_LOCK_TIMEOUT = '5s'
 
 /**
  * Resumable uploads. A client that loses its connection halfway through a large
@@ -97,14 +106,21 @@ export class UploadManager {
         const settings = await getVaultSettings({ db: trx }, owner.vaultId)
         if (size > settings.max_file_bytes)
           throw new AbeleError('too_large', 'file exceeds the space limit')
-        const earlier = await trx
+        const own = await trx
           .selectFrom('uploads')
-          .select(['id', 'size', 'part_size', 'created_at', 'last_active_at'])
+          .select(['id', 'size', 'part_size', 'created_at', 'last_active_at', 'completing_at'])
           .where('vault_id', '=', owner.vaultId)
           .where('device_id', '=', owner.deviceId)
           .where('sha', '=', sha)
-          .where('completing_at', 'is', null)
           .execute()
+        // Its bytes are here and about to be this device's, or its parts to be asked for again.
+        // Of the codes every released client knows, this is the one it asks again after.
+        if (own.some((upload) => recovering.has(upload.id)))
+          throw new AbeleError(
+            'quota_waiting',
+            'the server is still finishing an interrupted upload of this file; ask again shortly'
+          )
+        const earlier = own.filter((upload) => upload.completing_at === null)
         // Re-open the same upload after a client restart rather than discarding the bytes it
         // already sent. An upload of another size is replaced under the same vault lock.
         const same = earlier.find((upload) => Number(upload.size) === size)
@@ -243,35 +259,54 @@ export class UploadManager {
   }
 
   /**
-   * A process can die after claiming completion. On the next start, finish a blob already
-   * sealed by that completion, or release the claim so the original device can send missing
-   * parts again. Do this before listening, when no completion from this process can race it.
-   *
-   * An upload that cannot be finished for a reason of the server's own, a full disk say, is
-   * logged and released as well: its parts stay, its device can ask again, and neither the other
-   * uploads nor the start of the server wait on it.
+   * The uploads a process died completing. Ask before listening: from then on a claim may be a
+   * completion of this process, which is nobody else's to finish. Until `recoverCompletions` is
+   * through with one, its device is told to ask again.
    */
-  async recoverCompletions(): Promise<void> {
+  async interruptedCompletions(): Promise<string[]> {
     const claimed = await this.db
       .selectFrom('uploads')
-      .select(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
+      .select('id')
       .where('completing_at', 'is not', null)
       .execute()
-    for (const upload of claimed) {
+    for (const { id } of claimed) recovering.add(id)
+    return claimed.map(({ id }) => id)
+  }
+
+  /**
+   * Finish what an interrupted completion began, or release its claim so the original device can
+   * send missing parts again. One upload at a time, beside a server that already answers; once
+   * `stopping` says so, the rest is left claimed for the next start.
+   *
+   * An upload that cannot be finished for a reason of the server's own, a full disk say, is
+   * logged and released as well: its parts stay, its device can ask again, and the other uploads
+   * do not wait on it.
+   */
+  async recoverCompletions(
+    interrupted?: readonly string[],
+    stopping: () => boolean = () => false
+  ): Promise<void> {
+    const ids = interrupted ?? (await this.interruptedCompletions())
+    for (const id of ids) {
       try {
-        await this.recoverCompletion(upload)
+        if (!stopping()) await this.recoverCompletion(id)
       } catch (error) {
-        console.error(`upload ${upload.id} could not be recovered:`, error)
+        console.error(`upload ${id} could not be recovered:`, error)
+      } finally {
+        recovering.delete(id)
       }
     }
   }
 
-  private async recoverCompletion(
-    upload: Pick<
-      Selectable<Database['uploads']>,
-      'id' | 'sha' | 'size' | 'part_size' | 'vault_id' | 'device_id'
-    >
-  ): Promise<void> {
+  private async recoverCompletion(id: string): Promise<void> {
+    const upload = await this.db
+      .selectFrom('uploads')
+      .select(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
+      .where('id', '=', id)
+      .where('completing_at', 'is not', null)
+      .executeTakeFirst()
+    // Its token was revoked, or gc gave it up, while it waited its turn.
+    if (upload === undefined) return
     // The claim precedes hashing the parts. A shared blob from another vault
     // cannot stand in for proof that this upload supplied its own bytes.
     try {
@@ -292,20 +327,36 @@ export class UploadManager {
     }
     if (upload.vault_id !== null && upload.device_id !== null) {
       const { vault_id: vaultId, device_id: deviceId } = upload
-      await withVaultLock(this.db, this.dialect, vaultId, async (trx) => {
-        await waitOn(trx, {
-          vaultId,
-          deviceId,
-          sha: upload.sha,
-          size: Number(upload.size),
-          at: this.now(),
-        })
-        await trx.deleteFrom('uploads').where('id', '=', upload.id).execute()
-      })
+      await withVaultLock(
+        this.db,
+        this.dialect,
+        vaultId,
+        async (trx) => {
+          await this.close(trx, upload.id)
+          await waitOn(trx, {
+            vaultId,
+            deviceId,
+            sha: upload.sha,
+            size: Number(upload.size),
+            at: this.now(),
+          })
+        },
+        async (trx) => {
+          if (this.dialect === 'pg')
+            await sql`set local lock_timeout = ${sql.lit(RECOVERY_LOCK_TIMEOUT)}`.execute(trx)
+        }
+      )
     } else {
       await this.db.deleteFrom('uploads').where('id', '=', upload.id).execute()
     }
     await rm(this.dirFor(upload.id), { recursive: true, force: true })
+  }
+
+  /** Take a joined upload's row away. One that went meanwhile was dropped: it is owed nothing. */
+  private async close(trx: Transaction<Database>, uploadId: string): Promise<void> {
+    const gone = await trx.deleteFrom('uploads').where('id', '=', uploadId).executeTakeFirst()
+    if (Number(gone.numDeletedRows) === 0)
+      throw new AbeleError('not_found', `no upload ${uploadId}`)
   }
 
   /** The parts opened in order and handed to the store, which hashes them as it seals them. */

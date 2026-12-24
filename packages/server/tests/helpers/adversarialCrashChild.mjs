@@ -83,7 +83,7 @@ try {
       let completed = false,
         error = null
       try {
-        // Production startup recovers completion claims before accepting requests.
+        // Production recovers completion claims in the background once it listens.
         await uploads.recoverCompletions()
         completed =
           !(await db

@@ -8,7 +8,7 @@ import { runMigrations } from './db/migrate.js'
 import { EventHub } from './events/hub.js'
 
 /** Stage-1 public process: fresh schema and token management, no old sync compatibility.
- * `buildApp` recovers interrupted uploads before it listens; retention is the operator's `gc`. */
+ * The app recovers interrupted uploads once it listens; retention is the operator's `gc`. */
 async function main(): Promise<void> {
   const config = loadConfig(process.env)
   const handle = createDb(config.databaseUrl)

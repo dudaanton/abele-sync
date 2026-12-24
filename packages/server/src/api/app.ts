@@ -29,14 +29,26 @@ export interface AppDeps {
 /** Public server: one token API, no legacy login/device/vault/scoped compatibility routes. */
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const generation = await restoreGeneration(deps.db, generationPath(deps.config.blobDir))
-  // Before the first request: a completion the last process died in would hold its quota, and keep
-  // its device from resuming it, until gc gave the upload up.
-  await createUploadManager(deps).recoverCompletions()
+  // A completion the last process died in would hold its quota, and keep its device from resuming
+  // it, until gc gave the upload up. Which ones is asked before the first request; the work, which
+  // may be long or stuck, waits until the server listens.
+  const uploads = createUploadManager(deps)
+  const interrupted = await uploads.interruptedCompletions()
   const app = Fastify({
     logger: false,
     bodyLimit: Math.max(deps.config.simpleUploadBytes, deps.config.partBytes) + 4096,
     trustProxy: deps.config.trustProxy,
   })
+  let recovery: Promise<void> | undefined
+  let closing = false
+  app.addHook('onListen', async () => {
+    recovery = uploads.recoverCompletions(interrupted, () => closing)
+  })
+  app.addHook('preClose', async () => {
+    closing = true
+  })
+  // The database closes after the app: the upload in hand is finished first.
+  app.addHook('onClose', async () => recovery)
   await app.register(websocket, { options: { maxPayload: 4096 } })
   registerBrowserUploads(app)
   app.addHook('onRequest', async (request, reply) => {

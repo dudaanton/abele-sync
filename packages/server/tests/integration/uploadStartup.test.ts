@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUser } from '../../src/access/tokens.js'
-import type { Dialect } from '../../src/db/connect.js'
+import { createDb, type Dialect } from '../../src/db/connect.js'
+import { withVaultLock } from '../../src/oplog/lock.js'
 import { shaOf } from '../helpers/ops.js'
 import { PG_TEST_URL } from '../helpers/tempDb.js'
 import { v2Server, type V2Server } from '../helpers/v2Server.js'
 import { V2SyncClient } from '../helpers/v2SyncClient.js'
 
-/** The server dies between claiming a completion and finishing it; the next one picks it up. */
+/**
+ * The server dies between claiming a completion and finishing it; the next one picks it up, in
+ * the background once it listens.
+ */
 function uploadStartup(dialect: Dialect): void {
   const PART = 1024
   let server: V2Server
@@ -46,11 +50,39 @@ function uploadStartup(dialect: Dialect): void {
     return upload_id as string
   }
   const uploads = () => server.db.selectFrom('uploads').select(['id', 'completing_at']).execute()
+  /** Wait until no upload is claimed: every one was finished or handed back. */
+  const recovered = () =>
+    vi.waitFor(
+      async () => expect((await uploads()).filter((row) => row.completing_at !== null)).toEqual([]),
+      { timeout: 15_000, interval: 20 }
+    )
+  /** Restart, and run `meanwhile` while the recovery of these bytes is still storing them. */
+  const whileRecovering = async (bytes: Buffer, meanwhile: () => Promise<void>) => {
+    let letGo = () => {}
+    const held = new Promise<void>((resolve) => (letGo = resolve))
+    const put = server.store.putChunks.bind(server.store)
+    const storing = vi.spyOn(server.store, 'putChunks').mockImplementation(async (sha, source) => {
+      if (sha === shaOf(bytes)) await held
+      return put(sha, source)
+    })
+    let listening = false
+    const started = server.restart().then(() => (listening = true))
+    try {
+      await vi.waitFor(() => expect(storing).toHaveBeenCalled(), { timeout: 5000 })
+      await vi.waitFor(() => expect(listening).toBe(true), { timeout: 5000 })
+      await meanwhile()
+    } finally {
+      letGo()
+      await started
+    }
+  }
+  const entitled = () => server.db.selectFrom('blob_uploads').select(['sha', 'size']).execute()
 
   it('hands the same upload back after a restart, with the parts it has', async () => {
     const bytes = Buffer.alloc(2 * PART, 6)
     const id = await interrupted(bytes, [0])
     await server.restart()
+    await recovered()
     expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0] })
     expect(await uploads()).toHaveLength(1)
   })
@@ -59,6 +91,7 @@ function uploadStartup(dialect: Dialect): void {
     const bytes = Buffer.alloc(2 * PART, 7)
     await interrupted(bytes, [0, 1])
     await server.restart()
+    await recovered()
     expect(await uploads()).toEqual([])
     expect(await server.db.selectFrom('blob_uploads').select(['sha', 'size']).execute()).toEqual([
       { sha: shaOf(bytes), size: bytes.length },
@@ -79,6 +112,7 @@ function uploadStartup(dialect: Dialect): void {
       return put(sha, source)
     })
     await server.restart()
+    await recovered()
     expect(await uploads()).toEqual([{ id, completing_at: null }])
     expect(await server.store.has(shaOf(fine))).toBe(true)
     expect(String(logged.mock.calls)).toContain('ENOSPC')
@@ -88,6 +122,62 @@ function uploadStartup(dialect: Dialect): void {
     const done = await owner.request(`/uploads/${shaOf(stuck)}/${id}/complete`, 'POST', {})
     expect(done.status).toBe(201)
   })
+
+  it('listens at once, and asks a device to wait for its upload being recovered', async () => {
+    const bytes = Buffer.alloc(2 * PART, 10)
+    await interrupted(bytes, [0, 1])
+    await whileRecovering(bytes, async () => {
+      const other = Buffer.alloc(2 * PART, 11)
+      expect(await begin(other)).toMatchObject({ received: [] })
+      // Not a second upload of the same bytes beside it: released clients ask again after this.
+      await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+    })
+    await recovered()
+    expect((await owner.request(`/uploads/${shaOf(bytes)}`, 'HEAD')).status).toBe(200)
+    expect(await entitled()).toEqual([{ sha: shaOf(bytes), size: bytes.length }])
+  })
+
+  it('grants nothing for an upload dropped while it was being recovered', async () => {
+    const bytes = Buffer.alloc(2 * PART, 12)
+    const id = await interrupted(bytes, [0, 1])
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await whileRecovering(bytes, async () => {
+      await server.db.deleteFrom('uploads').where('id', '=', id).execute()
+    })
+    await vi.waitFor(() => expect(String(logged.mock.calls)).toContain(id))
+    expect(await entitled()).toEqual([])
+  })
+
+  it.skipIf(dialect !== 'pg')(
+    'hands an upload back when its vault stays locked, and serves the rest meanwhile',
+    async () => {
+      const bytes = Buffer.alloc(2 * PART, 13)
+      const id = await interrupted(bytes, [0, 1])
+      const { space_id } = await owner.json('/connection')
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const elsewhere = createDb(server.databaseUrl)
+      let letGo = () => {}
+      const held = new Promise<void>((resolve) => (letGo = resolve))
+      let locked = () => {}
+      const taken = new Promise<void>((resolve) => (locked = resolve))
+      const holding = withVaultLock(elsewhere.db, 'pg', space_id, async () => {
+        locked()
+        await held
+      })
+      try {
+        await taken
+        await server.restart()
+        expect((await fetch(`${server.address}/healthz`)).status).toBe(200)
+        await recovered()
+        expect(await uploads()).toEqual([{ id, completing_at: null }])
+        expect(String(logged.mock.calls)).toContain('lock timeout')
+      } finally {
+        letGo()
+        await holding
+        await elsewhere.close()
+      }
+    }
+  )
 }
 
 describe('upload recovery at start (sqlite)', () => uploadStartup('sqlite'))
