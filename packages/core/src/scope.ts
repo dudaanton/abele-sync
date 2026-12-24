@@ -85,6 +85,11 @@ export interface ScopeReview {
   recheck: Set<string>
 }
 
+interface ReviewOptions extends ScanScheduling {
+  /** Whether a file is on its way to a conflict copy (`conflictCopy.ts`). */
+  copying?: (fileId: string) => boolean
+}
+
 export class ScopeMarks {
   /** The marks, for a store that cannot file them: kept for as long as this engine lives. */
   private memory: Set<string> | null = null
@@ -146,16 +151,17 @@ export class ScopeMarks {
   /**
    * Mark what the scope excludes now, and settle what has come back into it. Every entry is
    * read — as the scan reads them all anyway — and the disk is asked only about the few that
-   * were marked and are back in scope.
+   * were marked and are back in scope. One on its way to a conflict copy keeps its mark, and is
+   * settled here once the disk has shown how that ended.
    */
-  review(fs: FileSystem, filter: ScanFilter, opts: ScanScheduling = {}): Promise<ScopeReview> {
+  review(fs: FileSystem, filter: ScanFilter, opts: ReviewOptions = {}): Promise<ScopeReview> {
     return serially(this.state, () => this.reviewNow(fs, filter, opts))
   }
 
   private async reviewNow(
     fs: FileSystem,
     filter: ScanFilter,
-    opts: ScanScheduling
+    opts: ReviewOptions
   ): Promise<ScopeReview> {
     const marks = await this.load()
     const work = new ScanWork(opts)
@@ -175,7 +181,7 @@ export class ScopeMarks {
         }
         continue
       }
-      if (!marks.has(entry.fileId)) continue
+      if (!marks.has(entry.fileId) || opts.copying?.(entry.fileId)) continue
       if ((await fs.stat(entry.path)) === null) {
         // Rewind first, then forget: killed between the two, a rewound feed with the entry
         // still here only costs a walk, while a dropped entry with the cursor past the file's

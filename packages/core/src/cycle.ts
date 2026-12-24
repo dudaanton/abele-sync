@@ -402,6 +402,7 @@ export class SyncCycle {
     const scope = await this.scope.review(scanningFs, this.filter, {
       signal: this.ctx.signal?.(),
       yieldTask: this.ctx.opts.yieldTask,
+      copying: (fileId) => this.retries.copying(fileId),
     })
     for (const path of scope.forgotten) {
       const checkpoint = work.step()
@@ -766,15 +767,23 @@ export class SyncCycle {
     }
     if (reconciliation && reconciliation.phase !== 'complete') {
       // A file over the cap is reported and stays as it is. It would keep the check open for
-      // ever, and with it every folder change and every delete of this device.
-      const open = (path: string | undefined): boolean => path === undefined || !settledNo.has(path)
+      // ever, and with it every folder change and every delete of this device. So would a file on
+      // its way to a conflict copy, which has a record of its own and is held by that alone.
+      const copies = this.retries.heldForCopies()
+      const open = (path: string | undefined): boolean =>
+        path === undefined || !(settledNo.has(path) || copies.has(path))
       const unresolved =
         (await work.collect(this.retries.list(), (row) => open(row.path))).length > 0 ||
         (await this.holds.list()).length > 0 ||
         (await work.collect(sent.rejected, (one) => open(one.path))).length > 0 ||
         (await work.collect(sent.kept, open)).length > 0 ||
         (await work.collect(this.kept, open)).length > 0 ||
-        (await work.collect((secondPull ?? before).held, (one) => open(one.path))).length > 0 ||
+        (
+          await work.collect(
+            (secondPull ?? before).held,
+            (one) => open(one.path) && !this.retries.copying(one.file_id)
+          )
+        ).length > 0 ||
         this.ctx.stopping()
       reconciliation.phase = unresolved ? 'review' : 'complete'
       await transact(state, async (tx) => {

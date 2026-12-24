@@ -475,6 +475,84 @@ it.each([
   }
 )
 
+it('finishes going over the whole content while a copy waits', async () => {
+  const path = 'F/N.md'
+  const fileId = await beforeTheCopy(path, async () => {
+    for (const name of ['gone.md', 'old.md', 'D/1.md']) await a.write(name, `${name}\n`)
+  })
+  await stoppedAfterTheMove(path)
+  const answer = unanswered(path, 'no answer')
+  const { engine, state } = a.connection(S).binding
+  // What the file waits for elsewhere is held here too, under a name of its own.
+  await b.sync(S)
+  await b.move(path, 'F/M.md')
+  await b.sync(S)
+  await requestReconciliation(state)
+  await a.sync(S)
+  await a.sync(S)
+  expect(engine.status.reconciliation?.phase).toBe('complete')
+  expect((await state.get(path))?.fileId).toBe(fileId)
+
+  const history = async (name: string) => {
+    const { items } = await new V2SyncClient(f.roots[0]!.token).manifest()
+    return items.find((item) => item.path === name)?.file_id
+  }
+  const renamed = await history('old.md')
+  await a.move('old.md', 'new.md')
+  await a.fs.moveDirectory('D', 'E')
+  await a.delete('gone.md')
+  await a.sync(S)
+  expect((await onServer()).sort()).toEqual(['E/1.md', 'F/M.md', 'new.md'])
+  expect(await history('new.md')).toBe(renamed)
+  expect((await state.get(path))?.fileId).toBe(fileId)
+
+  answer()
+  for (const d of [a, b, a, b]) await d.sync(S)
+  expect(Object.values(await files(a)).sort()).toEqual(['D/1.md\n', 'mine\n', 'old.md\n'])
+  expect(await b.text('F/M.md')).toBe(LONG)
+  await quiet()
+})
+
+it('keeps a content check open for anything but the copy that waits', async () => {
+  const path = 'F/N.md'
+  await beforeTheCopy(path, () => a.write('other.md', 'other\n'))
+  await stoppedAfterTheMove(path)
+  const answer = unanswered(path, 'no answer')
+  const { engine, state } = a.connection(S).binding
+  await engine.sync()
+  await engine['cycle'].retries.failed('other.md', 'scan', new Error('unreadable'), true)
+  await requestReconciliation(state)
+  await a.sync(S).catch(() => undefined)
+  expect(engine.status.reconciliation?.phase).not.toBe('complete')
+  answer()
+})
+
+it('goes on syncing the rest when the folder of a copy that waits comes back into scope', async () => {
+  const path = 'F/N.md'
+  const fileId = await beforeTheCopy(path)
+  await stoppedAfterTheMove(path)
+  const answer = unanswered(path, 'no answer')
+  const { engine, state } = a.connection(S).binding
+  const { selective } = (engine as unknown as { opts: EngineOptions }).opts
+  selective.excludedFolders = ['F']
+  await a.sync(S)
+  selective.excludedFolders = []
+  for (let n = 0; n < 2; n++) {
+    await a.write(`other ${n}.md`, `other ${n}\n`)
+    await a.sync(S)
+    expect((await onServer()).sort()).toEqual(
+      [path, ...Array.from({ length: n + 1 }, (_, m) => `other ${m}.md`)].sort()
+    )
+    expect((await state.get(path))?.fileId).toBe(fileId)
+  }
+
+  answer()
+  for (const d of [a, b, a, b]) await d.sync(S)
+  expect(Object.values(await files(a)).sort()).toEqual(['mine\n', 'other 0\n', 'other 1\n'])
+  expect(await b.text(path)).toBe(LONG)
+  await quiet()
+})
+
 /** A small seeded generator: the same seed makes the same run. */
 function random(seed: number): (below: number) => number {
   return (below) => {
