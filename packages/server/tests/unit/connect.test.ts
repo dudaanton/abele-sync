@@ -50,6 +50,21 @@ describe('createDb', () => {
     expect(existsSync(file)).toBe(true)
   })
 
+  it('flushes every commit of a file database before it is acknowledged', async () => {
+    const url = `sqlite://${join(tempRoot(), 'a.db')}`
+    const fresh = createDb(url)
+    await sql`create table t (x integer)`.execute(fresh.db)
+    await fresh.close()
+    // Only a file that is WAL already takes the driver's own default, which is NORMAL and leaves
+    // the last commits in the cache; a fresh one reads as FULL until it is written.
+    const { db, close } = createDb(url)
+    await sql`select * from t`.execute(db)
+    expect(await pragma(db, 'synchronous')).toBe(2)
+    // On macOS a plain fsync stops at the drive's own cache; elsewhere this changes nothing.
+    expect(await pragma(db, 'fullfsync')).toBe(1)
+    await close()
+  })
+
   it('resolves a relative sqlite path against the working directory', async () => {
     const root = tempRoot()
     const cwd = process.cwd()

@@ -73,7 +73,15 @@ function createSqliteDb(url: string): Db {
 
   const sqlite = new SqliteDatabase(file)
   // WAL is meaningless for an in-memory database and better-sqlite3 warns about it.
-  if (file !== MEMORY) sqlite.pragma('journal_mode = WAL')
+  if (file !== MEMORY) {
+    sqlite.pragma('journal_mode = WAL')
+    // A commit is answered for once it is made, so it has to be on the disk by then. Left alone,
+    // the driver opens a WAL file with NORMAL, which syncs at checkpoints only: a power cut then
+    // takes back commits every device was told had landed. `fullfsync` is for macOS, where a
+    // plain fsync stops at the drive's own cache; it does nothing anywhere else.
+    sqlite.pragma('synchronous = FULL')
+    sqlite.pragma('fullfsync = ON')
+  }
   sqlite.pragma('foreign_keys = ON')
   sqlite.pragma('busy_timeout = 5000')
 
