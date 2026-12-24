@@ -2,7 +2,7 @@ import { AbeleError, normalisePath, validatePath, type ChangeItem } from '@abele
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
-import type { FileSystem } from './fs.js'
+import { freshFingerprintFile, type FileSystem } from './fs.js'
 import type { EngineClient } from './engineClient.js'
 import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -103,19 +103,26 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
     throw new ExternalStateError('recovery-required', { cause })
   }
 }
-/** Put a file back where it was before an unfinished pull moved it. True when it is there. */
+/**
+ * Put a file back where it was before an unfinished pull moved it. True when nothing of that
+ * move is left: it is back, or what is at the target now is somebody's work and stays there.
+ */
 async function undoMove(fs: FileSystem, { from, target, base }: Intent): Promise<boolean> {
   if (from === null || (await fs.stat(from)) !== null || (await fs.stat(target)) === null)
     return true
   if (base === null) return false
   const { sha, size, mtime } = base
-  return (
-    (await fs.conditionalFile?.({
+  if (
+    await fs.conditionalFile?.({
       path: target,
       expected: { sha, size, mtime },
       effect: { kind: 'move', to: from },
-    })) ?? false
+    })
   )
+    return true
+  const there = await fs.stat(target)
+  if (there === null || there.size !== size || there.mtime !== mtime) return true
+  return (await freshFingerprintFile(fs, target, sha256)).sha !== sha
 }
 /** Legacy intents use metadata-only recovery. Stage intents resume their authorized
  * immutable version before ordinary scanning, using the supplied streaming client.

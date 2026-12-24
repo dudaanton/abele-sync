@@ -8,6 +8,8 @@ import {
   decodePullIntent,
   type FileSystem,
 } from '../../src/index.js'
+import { SimScheduler } from '../sim/scheduler.js'
+import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 
 async function fixture() {
   const fs = new MemoryFileSystem(),
@@ -90,6 +92,52 @@ describe('normal-pull recovery before engine activation', () => {
       const kept = edited ? 'new.bin' : 'old.bin'
       expect(await fs.read(kept)).toEqual(here)
       expect(await fs.stat(kept === 'old.bin' ? 'new.bin' : 'old.bin')).toBeNull()
+    }
+  )
+  it.each(['edited', 'touched', 'its own move'] as const)(
+    'gives up a withdrawn move with an unfinished download beside what is at its target (%s)',
+    async (what) => {
+      const fs = new MemoryStreamingFS(new SimScheduler(9)),
+        state = new MemoryStateStore(),
+        bytes = new Uint8Array([1, 2, 3])
+      const base = {
+        path: 'old.bin',
+        wirePath: 'old.bin',
+        fileId: 'file',
+        versionId: 'old',
+        sha: await sha256(bytes),
+        size: 3,
+        mtime: 1,
+      }
+      const here = what === 'edited' ? new Uint8Array([7]) : bytes
+      await fs.writeAtomic('new.bin', here, what === 'its own move' ? 1 : 5)
+      await state.put(base)
+      const stage = await fs.beginAtomicWrite('new.bin', 2, null)
+      await stage.append(0, new Uint8Array([4]))
+      await state.setMeta(
+        'pull-write:file',
+        JSON.stringify({
+          fileId: 'file',
+          versionId: 'new',
+          wirePath: 'new.bin',
+          sha: 'a'.repeat(64),
+          size: 9,
+          mtime: 2,
+          target: 'new.bin',
+          from: 'old.bin',
+          base,
+          stageId: stage.id,
+        })
+      )
+      const gone = async () => {
+        throw new AbeleError('not_found', 'no file in this scope')
+      }
+      await recoverPendingPullWrites(fs, state, ['file'], { getBlob: gone, openVersion: gone })
+      expect(await state.getMeta('pull-write:file')).toBeNull()
+      expect(fs.stages.size).toBe(0)
+      expect(await state.byFileId('file')).toEqual(base)
+      const kept = what === 'its own move' ? 'old.bin' : 'new.bin'
+      expect([...fs.snapshot()]).toEqual([[kept, here]])
     }
   )
   it.each([false, true])(
