@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { SimScheduler } from '../sim/scheduler.js'
+import { EAGER_READ_CAP } from '../../src/fs.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import {
   ExpectedWrites,
@@ -32,7 +33,7 @@ const source = (bytes: Uint8Array): ChunkSource => ({
 })
 
 it.each([false, true])(
-  'uses one adoption fingerprint and leaves changed indexed identity uncertified (drift=%s)',
+  'reads the bytes once to adopt them and leaves changed indexed identity uncertified (drift=%s)',
   async (drift) => {
     class TrustedFileSystem extends MemoryFileSystem {
       readonly trustedIndexIdentities = true
@@ -79,7 +80,8 @@ it.each([false, true])(
     const fingerprint = vi.spyOn(fs, 'fingerprint')
     const placer = new PullPlacer({ getBlob: async () => bytes }, fs, state, options(), sha256)
     expect(await placer.adoptExisting(change, null, true)).toBe(true)
-    expect(fingerprint).toHaveBeenCalledOnce()
+    // The one proof is of the bytes, never the host's indexed fingerprint.
+    expect(fingerprint).not.toHaveBeenCalled()
     expect(read).toHaveBeenCalledOnce()
     expect((await state.get('note.md'))?.ctime).toBe(drift ? undefined : fs.ctime)
   }
@@ -158,7 +160,8 @@ it.each([false, true])(
   async (port) => {
     const fs: FileSystem = new MemoryFileSystem(),
       state = new MemoryStateStore()
-    const bytes = new Uint8Array(2 * MAX_CHUNK_BYTES).fill(13),
+    // Without bounded reads a host reads whole files, up to its cap: this one is over it.
+    const bytes = new Uint8Array(port ? 2 * MAX_CHUNK_BYTES : EAGER_READ_CAP + 1).fill(13),
       sha = await sha256(bytes)
     await fs.writeAtomic('existing.bin', bytes, 1000)
     await state.put({
