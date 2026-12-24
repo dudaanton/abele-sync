@@ -1013,6 +1013,11 @@ class Pusher {
             }
           }
         }
+        // Answers nobody planned are still owed: the journal stays for a replay of them.
+        if (verdicts.stopped) {
+          interrupted = true
+          return
+        }
         await this.opts.onCommitted?.(sending, tx)
         await tx.setJournal(null)
       })

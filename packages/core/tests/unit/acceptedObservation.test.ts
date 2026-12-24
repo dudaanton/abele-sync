@@ -219,6 +219,7 @@ async function stoppedPush(count: number, when: 'answer' | 'proof', changed = fa
 it.each([
   [1, 'answer'],
   [1, 'proof'],
+  [3, 'answer'],
   [3, 'proof'],
 ] as const)(
   'a stop records the first of %i accepted files without waiting for its reading (at the %s)',
@@ -273,4 +274,50 @@ it('a claim lost with the stop still ends the run without a record', async () =>
   ).rejects.toThrow()
   expect(await f.state.get('0.md')).toBeNull()
   expect(await f.state.getJournal()).not.toBeNull()
+})
+
+it('a stop leaves an answer it did not plan to the replay, whatever that answer calls for', async () => {
+  const f = await fixture(3),
+    controller = new AbortController(),
+    merged = encodeText('merged'),
+    commit = f.client.commitRaw.bind(f.client)
+  f.client.commitRaw = async (...args) => {
+    const answer = await commit(...args),
+      second = answer.body.results[1]!
+    // The server merged the second file: its own bytes have to come down.
+    Object.assign(second, { status: 'merged', sha: await sha256(merged), size: merged.length })
+    controller.abort()
+    return answer
+  }
+  f.client.versions = async () => []
+  f.client.getBlob = async () => merged
+  await expect(
+    push(f.client, f.fs, f.state, f.found, {
+      expected: new ExpectedWrites(),
+      signal: controller.signal,
+    })
+  ).rejects.toThrow('sync stopped')
+  expect(await f.state.get('0.md')).toMatchObject({ versionId: 'v1' })
+  expect(await f.state.get('1.md')).toBeNull()
+  expect(await f.read('1.md')).toEqual(encodeText('old'))
+  expect(await f.state.getJournal()).not.toBeNull()
+
+  const again = new AbortController()
+  f.client.commitRaw = async (...args) => {
+    const answer = await commit(...args)
+    Object.assign(answer.body.results[1]!, {
+      status: 'merged',
+      sha: await sha256(merged),
+      size: merged.length,
+    })
+    return { ...answer, replayed: true }
+  }
+  await resumeJournal(f.client, f.fs, f.state, {
+    expected: new ExpectedWrites(),
+    signal: again.signal,
+  })
+  expect(await f.state.getJournal()).toBeNull()
+  expect(await f.read('1.md')).toEqual(merged)
+  expect(await f.state.get('1.md')).toMatchObject({ versionId: 'v1', sha: await sha256(merged) })
+  expect(await f.state.get('2.md')).toMatchObject({ versionId: 'v1' })
 })

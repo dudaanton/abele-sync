@@ -43,6 +43,8 @@ export interface Verdicts {
    * before it is recorded.
    */
   runs: number[][]
+  /** A stop came while planning: `runs` ends before the answers that were not planned. */
+  stopped: boolean
   /** The shas some write has to bring in, from a local file or the server. */
   wanted: Set<string>
   /** One synced file per sha, as the state stood when the plan was made. */
@@ -133,9 +135,16 @@ export class VerdictPlanner {
       base: string | null
       local: { path: string; sha: string | null }
     }> = []
+    // A stop leaves the rest to a replay, but not the first answer: that one is recorded.
+    const planned: number[] = []
+    let stopped = false
     for (const [at, result] of results.entries()) {
       if (superseded.has(at)) continue
-      if (at > 0) checkCancellation(this.opts.signal)
+      if (planned.length > 0 && this.opts.signal?.aborted) {
+        stopped = true
+        break
+      }
+      planned.push(at)
       try {
         if (result.status === 'rejected') continue
         const op = ops[at]
@@ -242,16 +251,13 @@ export class VerdictPlanner {
       if (sha === undefined || !wanted.has(sha) || result === undefined) return 0
       return result.status === 'rejected' ? 0 : result.size
     }
-    const runs = runsWithin(
-      [...results.keys()].filter((at) => !superseded.has(at)),
-      downloads,
-      budget
-    )
+    const runs = runsWithin(planned, downloads, budget)
     const verdicts: Verdicts = {
       failures,
       stages: new Map(),
       fetched: new Map(),
       runs,
+      stopped,
       wanted,
       // An acknowledged push of our own bytes needs no content-source scan.
       // In particular, pause must still let that issued commit settle.
