@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUser } from '../../src/access/tokens.js'
 import { createDb, type Dialect } from '../../src/db/connect.js'
@@ -6,6 +7,13 @@ import { shaOf } from '../helpers/ops.js'
 import { PG_TEST_URL } from '../helpers/tempDb.js'
 import { v2Server, type V2Server } from '../helpers/v2Server.js'
 import { V2SyncClient } from '../helpers/v2SyncClient.js'
+
+/** The real file system, with every look at a file counted. */
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  const counted = vi.fn(fs.stat)
+  return { ...fs, stat: counted, default: { ...fs, stat: counted } }
+})
 
 /**
  * The server dies between claiming a completion and finishing it; the next one picks it up, in
@@ -146,6 +154,37 @@ function uploadStartup(dialect: Dialect): void {
     })
     await vi.waitFor(() => expect(String(logged.mock.calls)).toContain(id))
     expect(await entitled()).toEqual([])
+  })
+
+  it('looks no further than the first missing part, however many the upload declares', async () => {
+    const sha = shaOf(Buffer.from('declared, never sent'))
+    const size = 200_000
+    const { upload_id } = await owner.json(`/uploads/${sha}/begin`, 'POST', {
+      size,
+      max_part_bytes: 1,
+    })
+    const looked = vi.mocked(stat)
+    looked.mockClear()
+    // Asked for by its device, the answer names some of the missing parts, not all of them.
+    const refused = await owner.request(`/uploads/${sha}/${upload_id}/complete`, 'POST', {})
+    expect(refused.status).toBe(400)
+    const { missing } = (await refused.json()).error.details
+    expect(missing).toEqual([...Array(1000).keys()])
+    const first = await owner.request(`/uploads/${sha}/${upload_id}/2`, 'PUT', Buffer.from('x'))
+    expect(first.status).toBe(204)
+    await server.db
+      .updateTable('uploads')
+      .set({ completing_at: new Date().toISOString() })
+      .execute()
+    looked.mockClear()
+    await server.restart()
+    await recovered()
+    expect(looked.mock.calls.filter(([path]) => String(path).includes(upload_id))).toHaveLength(1)
+    // Resuming reads the parts that are there, not the ones that could be.
+    looked.mockClear()
+    const again = await owner.json(`/uploads/${sha}/begin`, 'POST', { size, max_part_bytes: 1 })
+    expect(again).toMatchObject({ upload_id, received: [2] })
+    expect(looked.mock.calls.filter(([path]) => String(path).includes(upload_id))).toHaveLength(1)
   })
 
   it.skipIf(dialect !== 'pg')(

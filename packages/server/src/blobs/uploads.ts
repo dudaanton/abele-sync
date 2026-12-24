@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, opendir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError, type UploadBeginResponse } from '@abele/sync-protocol'
 import { sql, type Kysely, type Transaction } from 'kysely'
@@ -144,14 +144,11 @@ export class UploadManager {
       if (result.same !== null) {
         const existing = result.same
         const parts = partCount(size, existing.part_size)
-        const missing = new Set(
-          await this.missingParts(this.dirFor(existing.id), size, existing.part_size, parts)
-        )
         return {
           upload_id: existing.id,
           part_size: existing.part_size,
           parts,
-          received: [...Array(parts).keys()].filter((index) => !missing.has(index)),
+          received: await this.receivedParts(this.dirFor(existing.id), size, existing.part_size),
         }
       }
       for (const earlier of result.replaced) {
@@ -310,7 +307,7 @@ export class UploadManager {
     // The claim precedes hashing the parts. A shared blob from another vault
     // cannot stand in for proof that this upload supplied its own bytes.
     try {
-      await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size)
+      await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size, 1)
     } catch (error) {
       await this.db
         .updateTable('uploads')
@@ -364,11 +361,12 @@ export class UploadManager {
     uploadId: string,
     sha: string,
     size: number,
-    partSize: number
+    partSize: number,
+    nameMissing = MISSING_NAMED
   ): Promise<{ sha: string; size: number }> {
     const parts = partCount(size, partSize)
     const dir = this.dirFor(uploadId)
-    const missing = await this.missingParts(dir, size, partSize, parts)
+    const missing = await this.missingParts(dir, size, partSize, nameMissing)
     if (missing.length > 0) {
       throw new AbeleError('invalid_request', 'the upload is still missing parts', { missing })
     }
@@ -451,32 +449,59 @@ export class UploadManager {
   }
 
   /**
-   * Which part indexes are not on disk at the size they should be. This, and
-   * not the row, is what an upload has: parts are written in parallel, and a
-   * part half-written or removed under us must count as missing rather than
-   * fail the join with a disk error the client cannot read.
+   * The first part indexes, `atMost` of them, that are not on disk at the size they should be.
+   * This, and not the row, is what an upload has: parts are written in parallel, and a part
+   * half-written or removed under us must count as missing rather than fail the join with a disk
+   * error the client cannot read.
+   *
+   * One look at a time: an upload may declare a part for every byte, and what it declared must
+   * not decide how much memory the look takes.
    */
   private async missingParts(
     dir: string,
     size: number,
     partSize: number,
-    parts: number
+    atMost: number
   ): Promise<number[]> {
-    const present = await Promise.all(
-      [...Array(parts).keys()].map(async (index) => {
-        const info = await stat(join(dir, String(index))).catch((error: NodeJS.ErrnoException) => {
-          // A part that is not there is missing; a disk that will not answer is not the same thing.
-          if (error.code === 'ENOENT') return null
-          throw error
-        })
-        return (
-          info !== null &&
-          info.isFile() &&
-          info.size === expectedPartBytes(index, size, partSize) + SEAL_OVERHEAD
-        )
-      })
+    const missing: number[] = []
+    const parts = partCount(size, partSize)
+    for (let index = 0; index < parts && missing.length < atMost; index++) {
+      if (!(await this.hasPart(dir, index, size, partSize))) missing.push(index)
+    }
+    return missing
+  }
+
+  /** The part indexes that are there: the folder is read, not the parts the upload declared. */
+  private async receivedParts(dir: string, size: number, partSize: number): Promise<number[]> {
+    const received: number[] = []
+    const entries = await opendir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return []
+      throw error
+    })
+    for await (const { name } of entries) {
+      const index = Number(name)
+      if (!/^\d+$/.test(name) || index >= partCount(size, partSize)) continue
+      if (await this.hasPart(dir, index, size, partSize)) received.push(index)
+    }
+    return received.sort((a, b) => a - b)
+  }
+
+  private async hasPart(
+    dir: string,
+    index: number,
+    size: number,
+    partSize: number
+  ): Promise<boolean> {
+    const info = await stat(join(dir, String(index))).catch((error: NodeJS.ErrnoException) => {
+      // A part that is not there is missing; a disk that will not answer is not the same thing.
+      if (error.code === 'ENOENT') return null
+      throw error
+    })
+    return (
+      info !== null &&
+      info.isFile() &&
+      info.size === expectedPartBytes(index, size, partSize) + SEAL_OVERHEAD
     )
-    return [...Array(parts).keys()].filter((index) => present[index] !== true)
   }
 
   /** The upload, if there is one this owner may touch: another device's is not found either. */
@@ -534,6 +559,9 @@ export function createUploadManager(deps: {
     deps.authorizeOwner
   )
 }
+
+/** How many missing parts a refused completion names. Beginning again tells the client the rest. */
+const MISSING_NAMED = 1000
 
 /** How many parts a file of that size is cut into. The last one is short unless it divides evenly. */
 const partCount = (size: number, partBytes: number): number => Math.ceil(size / partBytes)
