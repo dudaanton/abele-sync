@@ -317,11 +317,13 @@ export class UploadManager {
   }
 
   private async recoverCompletion(id: string): Promise<void> {
+    // Active from here on: the server may have been down for longer than gc lets an upload lie.
     const upload = await this.db
-      .selectFrom('uploads')
-      .select(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
+      .updateTable('uploads')
+      .set({ last_active_at: this.now().toISOString() })
       .where('id', '=', id)
       .where('completing_at', 'is not', null)
+      .returning(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
       .executeTakeFirst()
     // Its token was revoked, or gc gave it up, while it waited its turn.
     if (upload === undefined) return

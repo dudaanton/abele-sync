@@ -283,15 +283,26 @@ async function removeUnclaimed(deps: CollectDeps, sha: string, at: Date): Promis
   return true
 }
 
+/** Whether some device waits on these bytes, or is about to: its upload of them is being completed. */
 export async function hasWaitingEntitlement(
   db: Kysely<Database>,
   sha: string,
   at: Date
 ): Promise<boolean> {
+  // One statement for both: finishing an upload swaps its row for the entitlement in one
+  // transaction, and two looks could fall on either side of it and see neither.
   const row = await db
     .selectFrom('blob_uploads')
     .select('sha')
     .where('sha', '=', sha)
+    .unionAll(
+      // Completing: its bytes may be stored already, and no row but this one says whose they are.
+      db
+        .selectFrom('uploads')
+        .select('sha')
+        .where('sha', '=', sha)
+        .where('completing_at', 'is not', null)
+    )
     .limit(1)
     .executeTakeFirst()
   if (row !== undefined) return true

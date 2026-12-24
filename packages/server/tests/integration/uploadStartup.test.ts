@@ -2,7 +2,9 @@ import { stat } from 'node:fs/promises'
 import { sql } from 'kysely'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUser } from '../../src/access/tokens.js'
+import { createUploadManager } from '../../src/blobs/uploads.js'
 import { createDb, type Dialect } from '../../src/db/connect.js'
+import { runRetention } from '../../src/history/retention.js'
 import { withVaultLock } from '../../src/oplog/lock.js'
 import { shaOf } from '../helpers/ops.js'
 import { PG_TEST_URL } from '../helpers/tempDb.js'
@@ -22,6 +24,7 @@ vi.mock('node:fs/promises', async (original) => {
  */
 function uploadStartup(dialect: Dialect): void {
   const PART = 1024
+  const LONG_AGO = '2020-01-01T00:00:00.000Z'
   let server: V2Server
   let owner: V2SyncClient
 
@@ -223,6 +226,34 @@ function uploadStartup(dialect: Dialect): void {
     expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0, 1] })
     expect(await complete()).toBe(201)
     expect(await uploads()).toEqual([])
+  })
+
+  it('keeps from gc the bytes and the parts of an upload being recovered', async () => {
+    const bytes = Buffer.alloc(2 * PART, 15)
+    const sha = shaOf(bytes)
+    const id = await interrupted(bytes, [0, 1])
+    // Its bytes are in the store already, as they are just before the device is entered for them.
+    await server.store.put(bytes)
+    await server.db
+      .updateTable('uploads')
+      .set({ created_at: LONG_AGO, last_active_at: LONG_AGO })
+      .where('id', '=', id)
+      .execute()
+    await whileRecovering(bytes, async () => {
+      const report = await runRetention({
+        db: server.db,
+        dialect,
+        store: server.store,
+        uploads: createUploadManager({ ...server, dialect }),
+        idempotencyTtlMs: 24 * 60 * 60 * 1000,
+        now: () => new Date(),
+      })
+      expect(report).toMatchObject({ unreferenced_removed: 0, uploads_swept: 0, failed: [] })
+      expect(await server.store.has(sha)).toBe(true)
+    })
+    await recovered()
+    expect(await entitled()).toEqual([{ sha, size: bytes.length }])
+    expect((await owner.request(`/uploads/${sha}`, 'HEAD')).status).toBe(200)
   })
 
   it.skipIf(dialect !== 'pg')(
