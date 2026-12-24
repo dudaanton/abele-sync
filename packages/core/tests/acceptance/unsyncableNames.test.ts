@@ -2,7 +2,7 @@ import { mkdir, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
-import { AccessClient } from '../../src/index.js'
+import { AccessClient, type SourceStamp } from '../../src/index.js'
 import { acceptanceFixture, type AcceptanceDevice, type AcceptanceFixture } from './fixture.js'
 
 /**
@@ -212,4 +212,48 @@ it('finishes a full content check with such a file on the disk', async () => {
   await settle()
   expect(await onServer()).toEqual(ALL)
   expect(await onDisk(b)).toEqual(FILES)
+})
+
+/**
+ * Every read of a file's bytes on this device from now on, by path, but for the rolling content
+ * check of tracked files: a host without an index of its own has a few of them read again at
+ * each sync, whatever their names. That one alone says beforehand how much it may read.
+ */
+function countReads({ fs }: AcceptanceDevice): string[] {
+  const reads: string[] = []
+  const read = fs.read.bind(fs)
+  const openRead = fs.openRead.bind(fs)
+  fs.read = (path) => (reads.push(path), read(path))
+  fs.openRead = (path: string, expected?: SourceStamp, admittedSize?: number) => {
+    if (admittedSize === undefined) reads.push(path)
+    return openRead(path, expected)
+  }
+  return reads
+}
+
+it.each([
+  ['a file taken out of its folder', 'Folder/Sub/deep.md', ' deep.md', 'Folder/Sub'],
+  ['a file', 'note.md', ' note.md', null],
+  ['a folder', 'Folder', ' Folder', null],
+])('reads no contents while nothing changes: %s', async (_what, from, to, emptied) => {
+  const reads = countReads(a)
+  // Of the size of what goes missing, so only its bytes tell that it is another file.
+  await a.write('Other/in.md', 'INSIDE\n')
+  await a.write('Other/Sub/deep.md', 'DEEP INSIDE\n')
+  await settle()
+  await mv(a, from, to)
+  if (emptied !== null) await rm(at(a, emptied), { recursive: true })
+  await settle()
+  expect(await onServer()).toEqual(expect.arrayContaining(ALL))
+
+  reads.length = 0
+  await a.sync(S)
+  await a.sync(S)
+  expect(reads).toEqual([])
+  await a.restart()
+  await a.sync(S)
+  await a.sync(S)
+  expect(reads).toEqual([])
+  expect(told(a)).toHaveLength(1)
+  expect(await onServer()).toEqual(expect.arrayContaining(ALL))
 })

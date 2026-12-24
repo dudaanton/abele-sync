@@ -85,7 +85,8 @@ export async function runStatus(opts: StatusOptions, ctx: CommandContext): Promi
       excluded: (path, size) =>
         !vault.client.includes(path) || size > cap || vault.filter.excluded(path, size),
     }
-    const found = await scan(vault.fs, vault.state, filter, { readOnly: true })
+    // What a sync has read and kept is used, and nothing is kept: asking changes no state.
+    const found = await scan(vault.fs, vault.state, filter, { readOnly: true, persistHints: true })
     // What the guard holds is waiting for a person, not for the next sync.
     const held = await readHeldDeletes(vault.state)
     const holding = new Set(held.map((one) => one.fileId))

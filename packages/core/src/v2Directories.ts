@@ -17,11 +17,11 @@ import {
 } from '@abele/sync-protocol'
 import type { Refusal } from './pusher.js'
 import { z } from 'zod'
-import type { FileSystem } from './fs.js'
+import type { FileInfo, FileSystem } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, wirePath } from './localPaths.js'
 import { freshFingerprintFile } from './fs.js'
-import { sha256 } from './hash.js'
+import { ChangedDuringScan, hintedSha, scanHintEpoch } from './scanHints.js'
 import { holdRenamed, isMisnamed, misnamedFiles, refusedName } from './unsyncable.js'
 
 const KEY = 'v2-directories'
@@ -867,7 +867,31 @@ export class V2Directories {
     const evidenceRows = new Map(
       previousEvidence.map((row) => [JSON.stringify([row.source, row.path]), row])
     )
-    const renamed = await this.heldForNames(roots, childrenByParent, inventory, misnamed, work)
+    let hintEpoch: Promise<string> | undefined
+    const epoch = (): Promise<string> => (hintEpoch ??= scanHintEpoch(this.state))
+    const renamed = await this.heldForNames(
+      roots,
+      childrenByParent,
+      inventory,
+      misnamed,
+      epoch,
+      work
+    )
+    /** What a candidate's file holds, read once for as long as it stays the same; null when it
+     * was written to meanwhile. */
+    const contentOf = async (info: FileInfo, fresh = false) => {
+      try {
+        return await hintedSha(this.fs, this.state, info, {
+          epoch: await epoch(),
+          fresh,
+          fingerprint: freshFingerprintFile,
+          signal: this.signal,
+        })
+      } catch (error) {
+        if (error instanceof ChangedDuringScan) return null
+        throw error
+      }
+    }
     const plans: Array<{ old: LocalDirectory; moved?: (typeof local)[number]; empty: boolean }> = []
     for (const old of roots.sort((a, b) => a.path.length - b.path.length)) {
       this.signal?.throwIfAborted()
@@ -878,6 +902,8 @@ export class V2Directories {
       const empty = children.length === 0 && !directoryParents.has(old.path)
       let moved: (typeof local)[number] | undefined
       const corroborated: typeof candidates = []
+      // Candidates taken by a digest kept from an earlier scan, and the file it is of.
+      const unproven = new Map<(typeof local)[number], { here: FileInfo; sha: string }>()
       for (const candidate of candidates) {
         await work.step()
         const tracked = trackedByPath.get(wirePath(candidate.path))
@@ -893,15 +919,21 @@ export class V2Directories {
           const path = inventory.resolve(target, 'file')
           const here = await this.fs.stat(path)
           if (!here || here.size !== child.size) continue
-          const found = await freshFingerprintFile(this.fs, path, sha256)
-          const after = await this.fs.stat(path)
-          if (found.sha === child.sha && after?.size === here.size && after.mtime === here.mtime) {
+          const found = await contentOf(here)
+          if (found?.sha === child.sha) {
             corroborated.push(candidate)
+            if (found.hinted) unproven.set(candidate, { here, sha: child.sha })
             break
           }
         }
       }
-      if (corroborated.length === 1) moved = corroborated[0]
+      if (corroborated.length === 1) {
+        // A kept digest only nominates: what authorizes the move is read now. If it is another
+        // one, both folders stay as they are until the next scan, which knows it.
+        const proof = unproven.get(corroborated[0]!)
+        if (!proof || (await contentOf(proof.here, true))?.sha === proof.sha)
+          moved = corroborated[0]
+      }
       // Never reinterpret an ambiguous move as recursive deletion. In
       // particular, replacement of an occupied remote identity needs resolution.
       if (!moved && ((candidates.length > 0 && !empty) || evidenceBySource.has(old.path))) {
@@ -1024,6 +1056,7 @@ export class V2Directories {
     childrenByParent: ReadonlyMap<string, StateEntry[]>,
     inventory: LocalPaths,
     misnamed: ReadonlyArray<{ path: string; identity: string }>,
+    epoch: () => Promise<string>,
     work: ScanWork
   ): Promise<Set<LocalDirectory>> {
     const kept = new Set<LocalDirectory>()
@@ -1047,7 +1080,9 @@ export class V2Directories {
       files,
       [],
       lost,
-      async (info) => (await freshFingerprintFile(this.fs, info.path, sha256, this.signal)).sha,
+      async (info) =>
+        (await hintedSha(this.fs, this.state, info, { epoch: await epoch(), signal: this.signal }))
+          .sha,
       work,
       this.signal
     )

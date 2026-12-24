@@ -9,7 +9,7 @@ import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, rememberedCollisions, wirePath as localToWire } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
-import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
+import { hintedSha, scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
@@ -737,17 +737,15 @@ export async function scan(
       misnamed,
       misnamedFolders,
       lost,
-      async (info) => {
-        const hint = opts.persistHints ? await readScanHint(state, info, hintEpoch) : null
-        if (hint !== null) return hint
-        const { sha, size } = await fingerprintFile(fs, info.path, hash, opts.signal)
-        const after = await fs.stat(info.path)
-        if (size !== info.size || after?.size !== info.size || after.mtime !== info.mtime)
-          throw new Error('file changed during scan')
-        if (opts.persistHints && !opts.readOnly && after.ctime === info.ctime)
-          await writeScanHint(state, info, hintEpoch, sha)
-        return sha
-      },
+      async (info) =>
+        (
+          await hintedSha(fs, state, info, {
+            epoch: opts.persistHints ? hintEpoch : null,
+            readOnly: opts.readOnly,
+            hash,
+            signal: opts.signal,
+          })
+        ).sha,
       work,
       opts.signal
     )

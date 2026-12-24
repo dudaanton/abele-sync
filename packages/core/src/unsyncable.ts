@@ -83,9 +83,11 @@ export const isFolderIcon = (path: string): boolean => /(^|\/)Icon\r$/.test(path
 /** Every file under a name to put right, for a decision taken before the scan. */
 export async function misnamedFiles(fs: FileSystem, work: ScanWork): Promise<Misnamed[]> {
   const names: Misnamed[] = []
-  for await (const info of fs.list()) {
+  for await (const listed of fs.list()) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
+    // Dated as the scan dates it.
+    const info = listed.mtime < 0 ? { ...listed, mtime: 0 } : listed
     if (refusedName(info.path) !== null && isMisnamed(info.path)) names.push({ info, told: false })
   }
   return names

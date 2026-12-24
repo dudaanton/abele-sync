@@ -109,8 +109,9 @@ normalization-sensitive memory tests still run.
 A name with a space before it, a backslash or control character in it, or more bytes than
 allowed is never sent. When a synced file or folder is renamed to one, the server keeps it under
 its old name: a missing file is held while a file under such a name has the same bytes, or the
-same path but for what is refused. Each scan decides again and stores no decision. A file edited
-and renamed to an otherwise different name is a delete, which history can undo.
+same path but for what is refused. Each scan decides again and stores no decision; only the digest
+of a file is kept, so nothing is read again while it is unchanged, after a restart either. A file
+edited and renamed to an otherwise different name is a delete, which history can undo.
 
 The names are in `SyncReport.unsyncable` and, as `scan` rows, in `EngineStatus.waitingFiles`; the
 CLI prints them as `misnamed`. Hidden names are left out of the vault as before.
