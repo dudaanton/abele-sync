@@ -28,6 +28,7 @@ import { createUploadManager } from '../../blobs/uploads.js'
 import { namingConflictOutcome } from '../conflictOutcome.js'
 import { sendBlob } from '../blobResponse.js'
 import { historyWithToken, trashWithToken, restoreWithToken } from '../../access/history.js'
+import { keepBlob } from '../../oplog/lock.js'
 import { publishExisting } from '../../access/groups/graph.js'
 
 const page = z.object({
@@ -258,6 +259,8 @@ export function registerV2SyncRoutes(app: FastifyInstance, deps: AppDeps) {
           sha,
           body.length
         )
+        // Bytes already stored are reused: no gc may take them before this row is committed.
+        await keepBlob(txAccess.db, sha)
         const stored = await deps.store.put(body, sha)
         await waitOn(
           txAccess.db as import('kysely').Transaction<import('../../db/schema.js').Database>,

@@ -5,6 +5,7 @@ import type { Database } from '../db/schema.js'
 import { releaseRef, TOMBSTONE } from '../blobs/refs.js'
 import { hasWaitingEntitlement } from '../blobs/pending.js'
 import type { BlobStore } from '../blobs/store.js'
+import { lockBlobForRemoval } from '../oplog/lock.js'
 
 /** Called after metadata purge commits: rollback must never revive references to removed bytes. */
 export async function collectPurgedBlobs(db: Kysely<Database>, store: BlobStore, shas: string[]) {
@@ -19,6 +20,7 @@ export async function collectPurgedBlobs(db: Kysely<Database>, store: BlobStore,
           .where('refs', '=', 0)
           .executeTakeFirst()
         if (Number(claim.numUpdatedRows) === 0) return false
+        await lockBlobForRemoval(trx, sha)
         if (await hasWaitingEntitlement(trx, sha, new Date())) {
           await trx.updateTable('blobs').set({ refs: 0 }).where('sha', '=', sha).execute()
           return false

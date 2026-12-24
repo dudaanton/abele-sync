@@ -14,7 +14,7 @@ import type { UploadManager } from '../blobs/uploads.js'
 import type { Dialect } from '../db/connect.js'
 import { readJson } from '../db/json.js'
 import type { Database, RetentionClass } from '../db/schema.js'
-import { withVaultLock } from '../oplog/lock.js'
+import { lockBlobForRemoval, withVaultLock } from '../oplog/lock.js'
 
 /**
  * The nightly sweep: history older than its vault's window goes, the blobs
@@ -477,6 +477,7 @@ async function collectBlobs(deps: RetentionDeps, cutoff: Date): Promise<number> 
           )
           .executeTakeFirst()
         if (Number(claimed.numUpdatedRows ?? 0n) === 0) return false
+        await lockBlobForRemoval(trx, sha)
         if (await hasWaitingEntitlement(trx, sha, deps.now())) {
           await trx.updateTable('blobs').set({ refs: 0 }).where('sha', '=', sha).execute()
           return false

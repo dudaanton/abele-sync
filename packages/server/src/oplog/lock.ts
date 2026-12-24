@@ -1,6 +1,6 @@
 import { Mutex } from 'async-mutex'
 import { setTimeout as delay } from 'node:timers/promises'
-import { sql, type Kysely, type Transaction } from 'kysely'
+import { PostgresAdapter, sql, type Kysely, type Transaction } from 'kysely'
 import type { Dialect } from '../db/connect.js'
 import type { Database } from '../db/schema.js'
 
@@ -74,3 +74,40 @@ export async function withVaultLock<T>(
     if (!mutex.isLocked()) mutexes.delete(vaultId)
   }
 }
+
+/** Advisory locks on blobs: two-key locks, which never meet the vaults' one-key ones. */
+const BLOB_LOCKS = 1
+
+/**
+ * Keep collectors from removing the bytes of `sha` until this transaction ends; one already at it
+ * is waited for. Whoever is about to reuse stored bytes takes it before looking whether they are
+ * there, and has the row that stands for them committed by the time it lets go. Uploads share it.
+ *
+ * The order is vault, `blobs` row, blob. Nobody asks for a vault or a row while holding this
+ * lock, so those who hold it never wait on those who want it. A long upload takes it alone, for
+ * a moment (see `UploadManager.complete`), never while its bytes are being joined.
+ *
+ * SQLite needs none of it: a collector writes its claim before it looks for uploads, and no other
+ * writer commits between that write and the end of its transaction.
+ */
+export async function keepBlob(trx: Kysely<Database>, sha: string): Promise<void> {
+  if (onPostgres(trx))
+    await sql`select pg_advisory_xact_lock_shared(${sql.lit(BLOB_LOCKS)}, hashtext(${sha}))`.execute(
+      trx
+    )
+}
+
+/**
+ * The collector's side of `keepBlob`: taken once the `blobs` row is claimed and before the last
+ * look for uploads, and held until the bytes are gone. Only what is asked after it counts: an
+ * upload that kept the blob has its row committed by then, and a later one waits and finds the
+ * bytes missing.
+ */
+export async function lockBlobForRemoval(trx: Kysely<Database>, sha: string): Promise<void> {
+  if (onPostgres(trx))
+    await sql`select pg_advisory_xact_lock(${sql.lit(BLOB_LOCKS)}, hashtext(${sha}))`.execute(trx)
+}
+
+/** Asked of the connection, so that no caller can leave the lock out by not naming its dialect. */
+const onPostgres = (db: Kysely<Database>): boolean =>
+  db.getExecutor().adapter instanceof PostgresAdapter

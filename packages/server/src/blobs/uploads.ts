@@ -7,7 +7,7 @@ import type { Dialect } from '../db/connect.js'
 import { readJson, writeJson } from '../db/json.js'
 import type { Database } from '../db/schema.js'
 import { newId } from '../ids.js'
-import { withVaultLock } from '../oplog/lock.js'
+import { keepBlob, withVaultLock } from '../oplog/lock.js'
 import { getVaultSettings } from '../access/spaceSettings.js'
 import { hasRoom, waitOn, type UploadOwner } from './pending.js'
 import { SEAL_OVERHEAD, type BlobStore } from './store.js'
@@ -216,6 +216,10 @@ export class UploadManager {
    *
    * Completion is claimed first, so no part changes while the parts are joined; a completion
    * that fails lets the claim go, and the client may send parts again.
+   *
+   * The claim is also what keeps gc off the stored bytes, until the entitlement takes its place.
+   * A collector that looked before the claim may still be removing them; it is waited for once,
+   * here (`keepBlob`), and no lock is held while the parts are joined.
    */
   async complete(uploadId: string, owner?: UploadOwner): Promise<{ sha: string; size: number }> {
     const upload = await this.row(uploadId, owner)
@@ -229,6 +233,7 @@ export class UploadManager {
       throw new AbeleError('conflict', 'this upload is already being completed')
     }
     return this.orRelease(uploadId, async () => {
+      await this.db.transaction().execute((trx) => keepBlob(trx, upload.sha))
       const stored = await this.join(uploadId, upload.sha, Number(upload.size), upload.part_size)
       const vaultId = upload.vault_id ?? owner?.vaultId
       const deviceId = upload.device_id ?? owner?.deviceId
@@ -244,7 +249,8 @@ export class UploadManager {
             size: stored.size,
             at: this.now(),
           })
-          await trx.deleteFrom('uploads').where('id', '=', uploadId).execute()
+          // Dropped meanwhile, the claim kept gc off nothing: the bytes may be gone.
+          await this.close(trx, uploadId)
         })
       }
       await rm(this.dirFor(uploadId), { recursive: true, force: true })
@@ -327,6 +333,8 @@ export class UploadManager {
       .executeTakeFirst()
     // Its token was revoked, or gc gave it up, while it waited its turn.
     if (upload === undefined) return
+    // As in `complete`: a gc that looked before the claim is done before the bytes are looked for.
+    await this.db.transaction().execute((trx) => keepBlob(trx, upload.sha))
     // The claim precedes hashing the parts. A shared blob from another vault
     // cannot stand in for proof that this upload supplied its own bytes.
     await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size, 1)

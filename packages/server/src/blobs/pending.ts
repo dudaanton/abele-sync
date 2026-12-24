@@ -5,7 +5,7 @@ import { AbeleError } from '@abele/sync-protocol'
 import { sql, type Kysely, type Transaction } from 'kysely'
 import type { Dialect } from '../db/connect.js'
 import type { Database } from '../db/schema.js'
-import { withVaultLock } from '../oplog/lock.js'
+import { lockBlobForRemoval, withVaultLock } from '../oplog/lock.js'
 import { getVaultSettings } from '../access/spaceSettings.js'
 import { TOMBSTONE } from './refs.js'
 import type { BlobStore } from './store.js'
@@ -273,6 +273,7 @@ async function removeUnclaimed(deps: CollectDeps, sha: string, at: Date): Promis
   const release = () =>
     deps.db.deleteFrom('blobs').where('sha', '=', sha).where('refs', '=', TOMBSTONE).execute()
   // An upload that came in between the look and the claim is somebody's commit in the making.
+  await lockBlobForRemoval(deps.db, sha)
   if (await hasWaitingEntitlement(deps.db, sha, deps.now?.() ?? new Date())) {
     await release()
     return false
