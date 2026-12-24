@@ -6,6 +6,10 @@ import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { EpochError, SimScheduler } from './scheduler.js'
 
+// Every cut has to be in a shard. A proof of a file's bytes opens, reads, checks and closes it,
+// each of them a cut.
+const SHARDS = 40
+
 describe.each([191, 192, 193, 194])(
   'directory evidence model survives every scan cut (seed %i)',
   (seed) => {
@@ -366,14 +370,14 @@ describe.each([191, 192, 193, 194])(
       return points
     }
     let points: string[] | undefined
-    it.each(Array.from({ length: 32 }, (_, n) => n))(
+    it.each(Array.from({ length: SHARDS }, (_, n) => n))(
       'cuts shard %i (at most 64)',
       async (shard) => {
         if (!points) {
           points = await execute()
           console.info(`directoryEvidence seed ${seed}: ${points.length} crash cuts`)
         }
-        expect(points.length).toBeLessThanOrEqual(32 * 64)
+        expect(points.length).toBeLessThanOrEqual(SHARDS * 64)
         for (const cut of points.slice(shard * 64, (shard + 1) * 64)) await execute(cut)
       },
       20000
