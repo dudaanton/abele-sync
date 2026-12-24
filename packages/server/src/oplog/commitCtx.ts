@@ -1,7 +1,8 @@
 import type { Actor, CommitOp, MergeInfo, VaultSettings, VersionOp } from '@abele/sync-protocol'
-import type { Transaction } from 'kysely'
+import type { Selectable, Transaction } from 'kysely'
 import type { BlobStore } from '../blobs/store.js'
 import type { Database } from '../db/schema.js'
+import type { DirectoriesTable } from '../db/schemaAccess.js'
 import type { BaseKnowledge, HeadState } from './resolve.js'
 
 /**
@@ -12,6 +13,9 @@ import type { BaseKnowledge, HeadState } from './resolve.js'
 
 /** The ops that carry bytes of their own. */
 export type ContentOp = Extract<CommitOp, { sha: string }>
+
+/** A live folder, with the case-folded path the table has no column for. */
+export type LiveDirectory = Selectable<DirectoriesTable> & { path_ci: string }
 
 /** What every step of one batch shares: the transaction, the vault and who is committing. */
 export interface Ctx {
@@ -27,6 +31,11 @@ export interface Ctx {
    * until then.
    */
   live?: number
+  /**
+   * The vault's live folders, once something has asked (`liveDirectories`). Whoever writes a
+   * folder row sets it back to undefined; nobody else writes one under the vault's lock.
+   */
+  directories?: readonly LiveDirectory[]
   configurationDirectories?: readonly string[]
   /** Token output boundary, applied before versions can become visible. */
   authorizeOutput?: (version: NewVersion, versionId: string) => Promise<void>

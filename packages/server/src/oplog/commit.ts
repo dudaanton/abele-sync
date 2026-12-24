@@ -1,7 +1,6 @@
 import {
   AbeleError,
   normalisePath,
-  nextFreeName,
   validatePath,
   type Actor,
   type CommitOp,
@@ -19,7 +18,7 @@ import { newId } from '../ids.js'
 import { getVaultSettings } from '../access/spaceSettings.js'
 import { headSeqOf } from './changes.js'
 import { corrupt, mustExist, type ContentOp, type Ctx, type LoadedHead } from './commitCtx.js'
-import { checkLimits, loadHead, pathTakenFor, requireBlobs, takenPredicate } from './commitHead.js'
+import { checkLimits, loadHead, pathTakenFor, requireBlobs, freePath } from './commitHead.js'
 import { applied, applyOp, headWins, keepBothSides, keepLoser, mergeOp } from './commitWrite.js'
 import { fileAnswer, replayIfAnswered, type KeyedRun } from './keyed.js'
 import { withVaultLock } from './lock.js'
@@ -226,7 +225,7 @@ async function resolveOp(ctx: Ctx, op: CommitOp): Promise<Resolved> {
       // lock as authorization. Includes explicit directories and canonical ancestry.
       decision.path = ctx.restoreDestination
         ? await ctx.restoreDestination(decision.path)
-        : nextFreeName(decision.path, await takenPredicate(ctx, decision.path))
+        : await freePath(ctx, decision.path)
       if (
         await pathTakenFor(
           ctx,

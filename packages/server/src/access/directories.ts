@@ -10,6 +10,7 @@ import {
 } from '@abele/sync-protocol'
 import type { Ctx } from '../oplog/commitCtx.js'
 import { runEngineOp } from '../oplog/commit.js'
+import { filesInTheWay, liveDirectories } from '../oplog/commitHead.js'
 import { recordItem } from './visibility.js'
 import type { AccessDeps } from './tokens.js'
 import type { DirectoriesTable } from '../db/schemaAccess.js'
@@ -19,14 +20,6 @@ type Directory = Selectable<DirectoriesTable>
 const atPath = (path: string, prefix: string) => path === prefix || path.startsWith(prefix + '/')
 const parentPath = (path: string) =>
   path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '/'
-export async function liveDirectories(ctx: Ctx) {
-  return ctx.trx
-    .selectFrom('directories')
-    .selectAll()
-    .where('space_id', '=', ctx.vaultId)
-    .where('deleted_at', 'is', null)
-    .execute()
-}
 /** All collision checks happen before directory/tree writes. Exact case spelling is stable. */
 export async function validateDestination(
   ctx: Ctx,
@@ -39,7 +32,7 @@ export async function validateDestination(
   const dirs = await liveDirectories(ctx)
   for (const dir of dirs) {
     if (dir.path === '/' || (exceptPrefix && atPath(dir.path, exceptPrefix))) continue
-    const other = caseKey(dir.path)
+    const other = dir.path_ci
     if (
       (other === key && (!directory || dir.path !== path)) ||
       (key.startsWith(other + '/') && !path.startsWith(dir.path + '/')) ||
@@ -50,21 +43,20 @@ export async function validateDestination(
         'a directory or case-folded path occupies that destination'
       )
   }
-  const files = await ctx.trx
-    .selectFrom('files')
-    .select(['path', 'path_ci'])
-    .where('vault_id', '=', ctx.vaultId)
-    .where('deleted_at', 'is', null)
-    .execute()
-  for (const file of files) {
-    if (exceptPrefix && atPath(file.path, exceptPrefix)) continue
-    if (
-      (directory && file.path_ci === key) ||
-      key.startsWith(file.path_ci + '/') ||
-      file.path_ci.startsWith(key + '/')
-    )
-      throw new AbeleError('path_taken', 'a file occupies that destination or its ancestry')
-  }
+  const occupied =
+    directory &&
+    (await ctx.trx
+      .selectFrom('files')
+      .select('path')
+      .where('vault_id', '=', ctx.vaultId)
+      .where('path_ci', '=', key)
+      .where('deleted_at', 'is', null)
+      .executeTakeFirst())
+  if (
+    (occupied && !(exceptPrefix && atPath(occupied.path, exceptPrefix))) ||
+    (await filesInTheWay(ctx, path, exceptPrefix ? { exceptPrefix } : {}))
+  )
+    throw new AbeleError('path_taken', 'a file occupies that destination or its ancestry')
 }
 export async function nextSequence(ctx: Ctx) {
   return (
@@ -86,6 +78,7 @@ const wire = (d: Directory) => ({
 async function record(ctx: Ctx, deps: AccessDeps, dir: Directory, deleted = false) {
   const seq = await nextSequence(ctx)
   await ctx.trx.updateTable('directories').set({ seq }).where('id', '=', dir.id).execute()
+  ctx.directories = undefined
   await recordItem(
     { ...deps, db: ctx.trx },
     ctx.vaultId,
@@ -122,6 +115,7 @@ async function mkdir(
     deleted_at: null,
   }
   await ctx.trx.insertInto('directories').values(dir).execute()
+  ctx.directories = undefined
   return answer(dir, await record(ctx, deps, dir))
 }
 function answer(dir: Directory, seq: number): CommitOpResult {
@@ -221,6 +215,7 @@ export async function runDirectory(
       .where('id', '=', dir.id)
       .execute()
   }
+  ctx.directories = undefined
   for (const file of files.filter((f) => atPath(f.path, source.path))) {
     const result = await runEngineOp(
       ctx,

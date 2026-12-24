@@ -1,4 +1,4 @@
-import { type KyselyPlugin, type RootOperationNode } from 'kysely'
+import { CompiledQuery, type KyselyPlugin, type RootOperationNode } from 'kysely'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import type { Actor, CommitOp } from '@abele/sync-protocol'
 import { commit } from '../../src/oplog/commit.js'
@@ -179,4 +179,36 @@ it('holds the carried live bytes equal to a fresh count after every way a head c
     'conflict',
   ])
   expect(carried).toEqual(counted)
+})
+
+it('looks for a folder in the way by the path index alone', async () => {
+  await putBlob(t.app, tok, 'text')
+  const { queries } = await watched([create('Folder/Sub/n.md', 'text') as CommitOp])
+
+  const onPaths = queries.filter(({ sql }) => /from "files"[\s\S]*where[\s\S]*path_ci/.test(sql))
+  expect(onPaths.length).toBeGreaterThan(0)
+  for (const query of onPaths) {
+    const { rows } = await t.db.executeQuery<{ detail: string }>(
+      CompiledQuery.raw(`explain query plan ${query.sql}`, [...query.parameters])
+    )
+    const reads = rows.map((row) => row.detail).filter((detail) => /^(SEARCH|SCAN) /.test(detail))
+    expect(reads.length).toBeGreaterThan(0)
+    for (const read of reads) expect(read, query.sql).toMatch(/path_ci[=<>]/)
+  }
+})
+
+it.each([
+  ['a file where a folder is', 'Folder', 'path_taken'],
+  ['a file inside a file', 'plain.md/inner.md', 'path_taken'],
+  ['a name the folder name only begins', 'Folde', 'applied'],
+  ['a name that only begins like the folder', 'Folder0', 'applied'],
+  ['a name with a wildcard in it', 'F_lder', 'applied'],
+])('still tells %s', async (_what, path, outcome) => {
+  await putBlob(t.app, tok, 'text')
+  await watched([create('FOLDER/n.md', 'text') as CommitOp, create('plain.md', 'text') as CommitOp])
+
+  const { answer } = await watched([create(path, 'text') as CommitOp])
+
+  const [one] = answer.results
+  expect(one?.status === 'rejected' ? one.code : one?.status).toBe(outcome)
 })

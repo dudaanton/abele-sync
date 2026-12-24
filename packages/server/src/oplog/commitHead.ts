@@ -1,8 +1,21 @@
-import { AbeleError, caseKey, type CommitOp, type MergeInfo } from '@abele/sync-protocol'
-import { sql } from 'kysely'
+import {
+  AbeleError,
+  caseKey,
+  nextFreeName,
+  type CommitOp,
+  type MergeInfo,
+} from '@abele/sync-protocol'
+import { PostgresAdapter, sql, type RawBuilder } from 'kysely'
 import { readJson } from '../db/json.js'
 import type { Database } from '../db/schema.js'
-import { corrupt, mergeBase, type ContentOp, type Ctx, type LoadedHead } from './commitCtx.js'
+import {
+  corrupt,
+  mergeBase,
+  type ContentOp,
+  type Ctx,
+  type LiveDirectory,
+  type LoadedHead,
+} from './commitCtx.js'
 import type { BaseKnowledge, Decision } from './resolve.js'
 
 /**
@@ -222,44 +235,90 @@ async function liveFileAt(ctx: Ctx, key: string, exceptFileId: string): Promise<
   return row !== undefined
 }
 
-/** A folder is implicit: no live file may occupy any ancestor or descendant of a file. */
-async function treeCollision(ctx: Ctx, path: string, except: string | null): Promise<boolean> {
+/** The vault's live folders: read once, and again only after a folder was written. */
+export async function liveDirectories(ctx: Ctx): Promise<readonly LiveDirectory[]> {
+  if (ctx.directories !== undefined) return ctx.directories
+  const rows = await ctx.trx
+    .selectFrom('directories')
+    .selectAll()
+    .where('space_id', '=', ctx.vaultId)
+    .where('deleted_at', 'is', null)
+    .execute()
+  ctx.directories = rows.map((row) => ({ ...row, path_ci: caseKey(row.path) }))
+  return ctx.directories
+}
+
+/**
+ * Whether a live file sits where `path` needs a folder, or under `path` itself. Left out: the
+ * file `exceptFileId`, and every file under the folder `exceptPrefix`, spelled exactly so.
+ */
+export async function filesInTheWay(
+  ctx: Ctx,
+  path: string,
+  { exceptFileId, exceptPrefix }: { exceptFileId?: string; exceptPrefix?: string } = {}
+): Promise<boolean> {
   const key = caseKey(path)
   const ancestors = key
     .split('/')
     .slice(0, -1)
     .map((_, i, parts) => parts.slice(0, i + 1).join('/'))
-  const pattern = `${key.replace(/[!%_]/g, '!$&')}/%`
-  let query = ctx.trx
+  // Two reads in one statement rather than an `or`, which SQLite answers by walking every live
+  // path of the vault.
+  const live = ctx.trx
     .selectFrom('files')
     .select('id')
     .where('vault_id', '=', ctx.vaultId)
     .where('deleted_at', 'is', null)
-    .where((eb) =>
-      eb.or([
-        sql<boolean>`path_ci like ${pattern} escape '!'`,
-        ...(ancestors.length === 0 ? [] : [eb('path_ci', 'in', ancestors)]),
-      ])
-    )
-  if (except !== null) query = query.where('id', '!=', except)
-  if (await query.executeTakeFirst()) return true
-  const dirs = await ctx.trx
-    .selectFrom('directories')
-    .select('path')
-    .where('space_id', '=', ctx.vaultId)
-    .where('deleted_at', 'is', null)
-    .execute()
-  return dirs.some(
+    .$if(exceptFileId !== undefined, (query) => query.where('id', '!=', exceptFileId!))
+    .$if(exceptPrefix !== undefined, (query) => {
+      const folder = `${exceptPrefix}/`
+      // Not `like`, which folds ASCII case on SQLite.
+      return query.where(
+        sql<boolean>`substr(path, 1, length(cast(${folder} as text))) != ${folder}`
+      )
+    })
+  let query = live.where(below(ctx, key))
+  if (ancestors.length > 0) query = query.unionAll(live.where('path_ci', 'in', ancestors))
+  return (await query.limit(1).executeTakeFirst()) !== undefined
+}
+
+/**
+ * The paths under a folder's key. SQLite compares text byte by byte, so they are the range from
+ * `key/` up to `key0`, `0` being the byte after `/`, and the path index answers it. A Postgres
+ * database orders text by its own collation, where that range could miss a path, so there the
+ * prefix is asked for as such.
+ */
+function below(ctx: Ctx, key: string): RawBuilder<boolean> {
+  if (ctx.trx.getExecutor().adapter instanceof PostgresAdapter) {
+    return sql<boolean>`path_ci like ${`${key.replace(/[!%_]/g, '!$&')}/%`} escape '!'`
+  }
+  return sql<boolean>`(path_ci >= ${`${key}/`} and path_ci < ${`${key}0`})`
+}
+
+/** A folder is implicit: no live file may occupy any ancestor or descendant of a file. */
+async function treeCollision(ctx: Ctx, path: string, except: string | null): Promise<boolean> {
+  if (await filesInTheWay(ctx, path, except === null ? {} : { exceptFileId: except })) return true
+  const key = caseKey(path)
+  return (await liveDirectories(ctx)).some(
     (dir) =>
       dir.path !== '/' &&
-      (caseKey(dir.path) === key ||
-        caseKey(dir.path).startsWith(key + '/') ||
-        (key.startsWith(caseKey(dir.path) + '/') && !path.startsWith(dir.path + '/')))
+      (dir.path_ci === key ||
+        dir.path_ci.startsWith(key + '/') ||
+        (key.startsWith(dir.path_ci + '/') && !path.startsWith(dir.path + '/')))
   )
 }
 
+/**
+ * The path a file comes back from the trash at: its own, or the next free name beside it. Only
+ * a path that is taken needs the whole list of names to look for another.
+ */
+export async function freePath(ctx: Ctx, path: string): Promise<string> {
+  const taken = (await liveFileAt(ctx, caseKey(path), '')) || (await treeCollision(ctx, path, null))
+  return taken ? nextFreeName(path, await takenPredicate(ctx, path)) : path
+}
+
 /** A `nextFreeName` predicate including implicit folders as well as file paths. */
-export async function takenPredicate(ctx: Ctx, path: string): Promise<(key: string) => boolean> {
+async function takenPredicate(ctx: Ctx, path: string): Promise<(key: string) => boolean> {
   const rows = await ctx.trx
     .selectFrom('files')
     .select('path_ci')
@@ -267,19 +326,14 @@ export async function takenPredicate(ctx: Ctx, path: string): Promise<(key: stri
     .where('deleted_at', 'is', null)
     .execute()
   const keys = rows.map((row) => row.path_ci)
-  const dirs = await ctx.trx
-    .selectFrom('directories')
-    .select('path')
-    .where('space_id', '=', ctx.vaultId)
-    .where('deleted_at', 'is', null)
-    .execute()
-  const directoryKeys = dirs.filter((dir) => dir.path !== '/').map((dir) => caseKey(dir.path))
+  const dirs = await liveDirectories(ctx)
+  const directoryKeys = dirs.filter((dir) => dir.path !== '/').map((dir) => dir.path_ci)
   // Sibling-name generation cannot repair the spelling of a parent directory.
   if (
     dirs.some(
       (dir) =>
         dir.path !== '/' &&
-        caseKey(path).startsWith(caseKey(dir.path) + '/') &&
+        caseKey(path).startsWith(dir.path_ci + '/') &&
         !path.startsWith(dir.path + '/')
     )
   )
