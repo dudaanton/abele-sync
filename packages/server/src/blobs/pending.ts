@@ -203,7 +203,13 @@ export async function collectUnreferenced(deps: CollectDeps, cutoff: Date): Prom
   await deps.db.deleteFrom('blob_uploads').where('created_at', '<', cutoff.toISOString()).execute()
   let removed = 0
   for await (const sha of storedShas(deps.store)) {
-    if (await removeIfUnclaimed(deps, sha, cutoff)) removed += 1
+    try {
+      if (await removeIfUnclaimed(deps, sha, cutoff)) removed += 1
+    } catch (error) {
+      // The claim rolled back, so the blob is as it was and the next run finds it again. On SQLite
+      // a live server committing between the claim's look and its write is enough to end up here.
+      console.error(`retention could not claim unreferenced blob ${sha}:`, error)
+    }
   }
   return removed
 }

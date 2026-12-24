@@ -1,9 +1,11 @@
 import { readFile, stat, writeFile } from 'node:fs/promises'
+import SqliteDatabase from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUser } from '../../src/access/tokens.js'
 import { runAdmin } from '../../src/admin-cli/index.js'
+import { BlobStore } from '../../src/blobs/store.js'
 import { createUploadManager } from '../../src/blobs/uploads.js'
-import type { Dialect } from '../../src/db/connect.js'
+import { createDb, type Dialect } from '../../src/db/connect.js'
 import { runRetention, type RetentionDeps } from '../../src/history/retention.js'
 import { generationPath } from '../../src/restoreGeneration.js'
 import { PG_TEST_URL } from '../helpers/tempDb.js'
@@ -205,6 +207,67 @@ function gcSteps(dialect: Dialect): void {
     expect(await heads()).not.toContain('purged-vault')
     expect(String(logged.mock.calls)).toContain('uploads would not be swept')
   })
+
+  it('steps over an unreferenced blob it cannot claim, and goes on', async () => {
+    const shas = []
+    for (const text of ['one', 'two', 'three'])
+      shas.push((await server.store.put(Buffer.from(text))).sha)
+    await leftovers()
+    const all = deps()
+    const stuck = shas[0]!
+    all.store = new (class extends BlobStore {
+      override async delete(sha: string) {
+        return super.delete(sha)
+      }
+      override pathFor(sha: string) {
+        if (sha === stuck) throw new Error('this one is stuck')
+        return super.pathFor(sha)
+      }
+    })(server.config.blobDir, server.config.masterKey)
+    const report = await runRetention(all)
+    expect(report).toMatchObject({ unreferenced_removed: 2, uploads_swept: 1, failed: [] })
+    expect(await server.store.has(stuck)).toBe(true)
+    expect(String(logged.mock.calls)).toContain(stuck)
+  })
+
+  it.skipIf(dialect === 'pg')(
+    'goes on when the live server commits between the look and the claim',
+    async () => {
+      for (const text of ['one', 'two', 'three']) await server.store.put(Buffer.from(text))
+      await leftovers()
+      const file = server.databaseUrl.slice('sqlite://'.length)
+      // The server's own connection stands beside the one the command opens.
+      const live = new SqliteDatabase(file)
+      const own = createDb(server.databaseUrl)
+      let raced = false
+      const store = new (class extends BlobStore {
+        override pathFor(sha: string) {
+          // Asked for between the read and the write of the claim.
+          if (!raced) {
+            raced = true
+            live.prepare("update idempotency set response = '{ }'").run()
+          }
+          return super.pathFor(sha)
+        }
+      })(server.config.blobDir, server.config.masterKey)
+      try {
+        const report = await runRetention({ ...deps(), db: own.db, store })
+        expect(raced).toBe(true)
+        expect(String(logged.mock.calls)).toMatch(/SQLITE_BUSY|database is locked/)
+        expect(report).toMatchObject({
+          unreferenced_removed: 2,
+          uploads_swept: 1,
+          idempotency_swept: 1,
+          failed: [],
+        })
+        // Nothing was lost: the next run takes the one it stepped over.
+        expect((await runRetention(deps())).unreferenced_removed).toBe(1)
+      } finally {
+        live.close()
+        await own.close()
+      }
+    }
+  )
 }
 
 describe('gc steps (sqlite)', () => gcSteps('sqlite'))

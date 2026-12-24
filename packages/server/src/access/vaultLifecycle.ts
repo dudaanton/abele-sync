@@ -10,23 +10,28 @@ import type { BlobStore } from '../blobs/store.js'
 export async function collectPurgedBlobs(db: Kysely<Database>, store: BlobStore, shas: string[]) {
   let removed = 0
   for (const sha of [...new Set(shas)].sort()) {
-    const collected = await db.transaction().execute(async (trx) => {
-      const claim = await trx
-        .updateTable('blobs')
-        .set({ refs: TOMBSTONE })
-        .where('sha', '=', sha)
-        .where('refs', '=', 0)
-        .executeTakeFirst()
-      if (Number(claim.numUpdatedRows) === 0) return false
-      if (await hasWaitingEntitlement(trx, sha, new Date())) {
-        await trx.updateTable('blobs').set({ refs: 0 }).where('sha', '=', sha).execute()
-        return false
-      }
-      await store.delete(sha)
-      await trx.deleteFrom('blobs').where('sha', '=', sha).execute()
-      return true
-    })
-    if (collected) removed++
+    try {
+      const collected = await db.transaction().execute(async (trx) => {
+        const claim = await trx
+          .updateTable('blobs')
+          .set({ refs: TOMBSTONE })
+          .where('sha', '=', sha)
+          .where('refs', '=', 0)
+          .executeTakeFirst()
+        if (Number(claim.numUpdatedRows) === 0) return false
+        if (await hasWaitingEntitlement(trx, sha, new Date())) {
+          await trx.updateTable('blobs').set({ refs: 0 }).where('sha', '=', sha).execute()
+          return false
+        }
+        await store.delete(sha)
+        await trx.deleteFrom('blobs').where('sha', '=', sha).execute()
+        return true
+      })
+      if (collected) removed++
+    } catch (error) {
+      // The vault is gone already; this blob stays unreferenced, and the next gc collects it.
+      console.error(`purge could not remove the bytes of blob ${sha}:`, error)
+    }
   }
   return removed
 }
