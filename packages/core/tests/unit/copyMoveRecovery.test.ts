@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { noteCopyMove, recoverCopyMoves } from '../../src/conflictCopy.js'
+import { giveUpCopyMoves, noteCopyMove, recoverCopyMoves } from '../../src/conflictCopy.js'
 import { FileRetries, fileErrors } from '../../src/fileRetry.js'
 import { MemoryFileSystem, MemoryStateStore, type StateEntry } from '../../src/index.js'
 
@@ -121,4 +121,170 @@ it('does not take a broken database for a file that cannot be read', async () =>
     throw new Error('database gone')
   }
   await expect(recover()).rejects.toThrow('database gone')
+})
+
+/** The same, on a disk whose folders can be listed, with a person who removed the copies. */
+async function removedByHand(...names: string[]) {
+  const made = await moved(...names)
+  const { disk, state } = made
+  for (const name of names) await disk.remove(copyOf(name))
+  /** The folders that are there, empty or not, and those that cannot be listed. */
+  const folders = new Set(names)
+  const unlisted = new Set<string>()
+  const others = new Set(['Other.md'])
+  Object.assign(disk, {
+    listChildren: async (parent: string) => {
+      if (unlisted.has(parent)) throw Object.assign(new Error('closed'), { code: 'EACCES' })
+      const children = new Map<string, 'file' | 'directory'>()
+      if (parent === '') {
+        for (const name of others) children.set(name, 'file')
+        for (const name of folders) children.set(name, 'directory')
+      }
+      for await (const { path } of disk.list())
+        if (path.slice(0, Math.max(0, path.lastIndexOf('/'))) === parent) children.set(path, 'file')
+      return [...children].map(([path, kind]) => ({ path, kind }))
+    },
+  })
+  let now = 0
+  let retries: FileRetries
+  const restart = () => {
+    retries = new FileRetries(
+      state,
+      () => now,
+      () => {}
+    )
+  }
+  restart()
+  for (const name of names) await noteCopyMove(state, entry(name), copyOf(name), retries!)
+  let rewound = 0
+  /** One sync; answers the files still waiting. */
+  const sync = async (again = false) => {
+    await retries.load()
+    const gone = await recoverCopyMoves(fileErrors(disk), state, retries, () => {}, again)
+    await giveUpCopyMoves(
+      state,
+      gone,
+      retries,
+      () => {},
+      async (tx) => {
+        rewound++
+        await tx.setCursor(0)
+      }
+    )
+    return names.filter((name) => retries.copying(name))
+  }
+  return {
+    ...made,
+    folders,
+    unlisted,
+    others,
+    restart,
+    sync,
+    pass: (ms: number) => (now += ms),
+    rewound: () => rewound,
+    current: () => retries,
+  }
+}
+const MINUTE = 60_000
+
+it('gives a copy up when both names are gone at two syncs, the second after a restart', async () => {
+  const { state, sync, restart, current, rewound } = await removedByHand('A')
+  await state.setCursor(7)
+  expect(await sync()).toEqual(['A'])
+  expect((await state.get('A/N.md'))?.fileId).toBe('A')
+  restart()
+  expect(await sync()).toEqual([])
+  expect(await state.get('A/N.md')).toBeNull()
+  expect(await state.metadataKeys('conflict-copy-move')).toEqual([])
+  expect(current().list()).toEqual([])
+  for (const path of ['A/N.md', copyOf('A')]) expect(current().ready(path, 'pull')).toBe(true)
+  // The vault is walked again, once, for the version it holds.
+  expect(await state.getCursor()).toBe(0)
+  expect(await sync()).toEqual([])
+  expect(rewound()).toBe(1)
+})
+
+it('gives a copy up at two syncs after the restart that cut its move off', async () => {
+  const { sync, restart } = await removedByHand('A')
+  restart()
+  expect(await sync()).toEqual(['A'])
+  expect(await sync()).toEqual([])
+})
+
+it('gives a copy up without a restart only once ten minutes have passed', async () => {
+  const { sync, pass } = await removedByHand('A')
+  for (let n = 0; n < 5; n++) {
+    expect(await sync()).toEqual(['A'])
+    pass(MINUTE)
+  }
+  pass(5 * MINUTE - 1)
+  expect(await sync()).toEqual(['A'])
+  pass(1)
+  expect(await sync()).toEqual([])
+})
+
+it('does not count two looks of one sync as two syncs', async () => {
+  const { sync, restart } = await removedByHand('A')
+  restart()
+  expect(await sync()).toEqual(['A'])
+  expect(await sync(true)).toEqual(['A'])
+  expect(await sync()).toEqual([])
+})
+
+it.each(['unlisted', 'unreadable', 'folder gone with all else'] as const)(
+  'counts from the start again after a sync that could not tell: %s',
+  async (how) => {
+    const { sync, restart, unlisted, closed, folders, others } = await removedByHand('A')
+    restart()
+    expect(await sync()).toEqual(['A'])
+    for (let n = 0; n < 3; n++) {
+      if (how === 'unlisted') unlisted.add('A')
+      else if (how === 'unreadable') closed.add('A')
+      else for (const names of [folders, others]) names.clear()
+      restart()
+      expect(await sync()).toEqual(['A'])
+    }
+    unlisted.clear()
+    closed.clear()
+    folders.add('A')
+    others.add('Other.md')
+    expect(await sync()).toEqual(['A'])
+    expect(await sync()).toEqual([])
+  }
+)
+
+it('takes a folder that is gone for removed only when the one above it still holds something', async () => {
+  const { sync, restart, folders, others } = await removedByHand('A')
+  restart()
+  folders.clear()
+  others.clear()
+  for (let n = 0; n < 3; n++) expect(await sync()).toEqual(['A'])
+  others.add('Other.md')
+  expect(await sync()).toEqual(['A'])
+  expect(await sync()).toEqual([])
+})
+
+it('waits on while a folder lists a name that cannot be looked at', async () => {
+  const { disk, sync, restart } = await removedByHand('A')
+  await disk.writeAtomic(copyOf('A'), new Uint8Array([1]), 1)
+  disk.stat = async () => null
+  restart()
+  for (let n = 0; n < 3; n++) expect(await sync()).toEqual(['A'])
+})
+
+it('gives up wholly or not at all', async () => {
+  const { state, sync, restart } = await removedByHand('A')
+  restart()
+  await sync()
+  const transaction = state.transaction.bind(state)
+  state.transaction = (async (work: (tx: typeof state) => Promise<unknown>) =>
+    transaction(async (tx) => {
+      await work(tx as typeof state)
+      if ((await state.getMeta('conflict-copy-move:A')) !== null) throw new Error('the app closed')
+    })) as typeof state.transaction
+  await expect(sync()).rejects.toThrow('the app closed')
+  expect((await state.get('A/N.md'))?.fileId).toBe('A')
+  expect(await state.metadataKeys('conflict-copy-move')).toHaveLength(1)
+  state.transaction = transaction
+  expect(await sync()).toEqual([])
 })

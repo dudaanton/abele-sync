@@ -1080,7 +1080,7 @@ class Pusher {
         tell(`is now ${end.copy}`)
         return 'moved'
       }
-      return end === 'waiting' ? end : null
+      return end === 'waiting' || end === 'missing' ? 'waiting' : null
     }
     // One a stop cut off comes first: while it is not settled, neither name is touched.
     const before = await moved()

@@ -223,6 +223,14 @@ old entry is let go, or it shows the original, which keeps its entry. A disk tha
 answer, or shows the file at neither name, ends nothing: both names are listed among the waiting
 files, and each sync looks again.
 
+Somebody may remove or rename the copy by hand before that, and then neither name comes back. The
+move is given up when two syncs in a row begin with the folder of each name listed and neither
+name in it, once the engine has been started again or ten minutes have passed since the move was
+filed. No delete is sent: the entry is dropped, and the vault's version comes as for a file this
+device does not have. A folder that cannot be listed does not count, nor does one that is gone
+itself while the nearest folder above it is empty, as its volume may be away. A host without
+`listChildren` cannot show any of this and goes on waiting.
+
 ## Scope, removals and deletion
 
 `prepare()` is called by the engine, not by the plugin. It validates current token

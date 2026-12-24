@@ -435,6 +435,46 @@ it('leaves a copy that waits alone, whatever else is asked for meanwhile', async
   await quiet()
 })
 
+it.each([
+  ['removed', 'after a stop'],
+  ['removed with its folder', 'after a stop'],
+  ['renamed', 'after a stop'],
+  ['renamed', 'in one run'],
+] as const)(
+  'gives up a copy somebody %s before its move was settled, and takes the version of the vault, %s',
+  async (how, when) => {
+    const path = 'F/N.md'
+    await beforeTheCopy(path, () => a.write('other.md', 'other\n'))
+    if (when === 'after a stop') await stoppedAfterTheMove(path)
+    else (await unansweredByTheMove(path, 'no answer'))()
+    const copy = Object.keys(await files(a)).find((name) => name.includes('(Conflicted copy'))!
+    if (how === 'removed') await a.delete(copy)
+    else if (how === 'renamed') await a.move(copy, 'F/Mine.md')
+    else await rm(join(a.root, 'F'), { recursive: true })
+    const own = how === 'renamed' ? { 'F/Mine.md': 'mine\n' } : {}
+
+    await a.sync(S)
+    // Changed elsewhere meanwhile, to something this device syncs.
+    await b.write(path, 'theirs\n')
+    await b.sync(S)
+    expect(await onServer()).toContain(path)
+    if (when === 'in one run') {
+      await a.sync(S)
+      expect((await files(a))[path]).toBeUndefined()
+      expect((await a.connection(S).binding.engine.waitingFiles()).length).toBeGreaterThan(0)
+      vi.setSystemTime(Date.now() + 600_000)
+    }
+    await a.sync(S)
+    expect(await a.connection(S).binding.engine.waitingFiles()).toEqual([])
+    for (const d of [a, b, a, b]) await d.sync(S)
+    const all = { 'other.md': 'other\n', [path]: 'theirs\n', ...own }
+    expect(await files(a)).toEqual(all)
+    expect(await files(b)).toEqual(all)
+    expect((await onServer()).sort()).toEqual(Object.keys(all).sort())
+    await quiet()
+  }
+)
+
 /** A small seeded generator: the same seed makes the same run. */
 function random(seed: number): (below: number) => number {
   return (below) => {

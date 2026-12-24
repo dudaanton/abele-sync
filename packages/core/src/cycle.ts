@@ -38,7 +38,7 @@ import { recoverPendingPullWrites } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
-import { recoverCopyMoves } from './conflictCopy.js'
+import { giveUpCopyMoves, recoverCopyMoves } from './conflictCopy.js'
 import { sentWithFolder } from './v2Directories.js'
 import { FINAL_REFUSALS } from './pushRecord.js'
 import { GENERATION_KEY, MEMBERS_KEY, RECONCILING_KEY } from './restoreGeneration.js'
@@ -278,8 +278,10 @@ export class SyncCycle {
    * said, every synced file whose size or mtime no longer match its entry. The scan then
    * reads the disk; a held change to a path it found clean is applied straight away, before
    * the push, and the pull after the push brings back what the server made of it all.
+   *
+   * `again` when one sync starts over.
    */
-  async cycle(): Promise<SyncReport> {
+  async cycle(again = false): Promise<SyncReport> {
     this.localDecisions.clear()
     this.scopedDecisions.clear()
     const { client, fs, state } = this.ctx.opts
@@ -326,7 +328,7 @@ export class SyncCycle {
     }
     if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
     await fs.recoverConditionalFiles?.()
-    await recoverCopyMoves(fs, state, this.retries, log)
+    const goneCopies = await recoverCopyMoves(fs, state, this.retries, log, again)
     await recoverPullEvictions(fs, state, this.ctx.signal?.(), this.retries, client)
     await recoverRemovals(fs, state, {
       ...this.ctx.opts.removalRetention,
@@ -394,6 +396,8 @@ export class SyncCycle {
     // that came back into scope is settled by a manifest walk, so a widening always walks it,
     // whether or not the host asked for the rescan.
     await importLegacyPullHolds(state, client)
+    if (goneCopies.length > 0)
+      await giveUpCopyMoves(state, goneCopies, this.retries, log, (tx) => this.rewindFeed(tx))
     await this.recordScope(this.ctx.signal?.())
     const scope = await this.scope.review(scanningFs, this.filter, {
       signal: this.ctx.signal?.(),
@@ -516,7 +520,7 @@ export class SyncCycle {
       ...common,
       onCommitted: (ops, tx) => this.gate.tallySent(ops, exempt, tx),
     })
-    if (replayed?.reconciliationRequired) return this.cycle()
+    if (replayed?.reconciliationRequired) return this.cycle(true)
     // Receipt settlement may replace bytes before the resumed pull. Inventory
     // and persisted-hint validation must use those installed source stamps.
     if (replayed !== null) invalidateInventory()
@@ -833,40 +837,41 @@ export class SyncCycle {
   private async rewindPull(): Promise<void> {
     const { client, state } = this.ctx.opts
     this.rewind = false
-    await transact(state, async (tx) => {
-      const cursor = await tx.getCursor()
-      const generation = (await tx.getMeta?.(GENERATION_KEY)) ?? null
-      const prior = JSON.parse((await tx.getMeta?.('pull-rewind-frontier')) ?? 'null')
-      let since: number | null =
-        cursor > 0
-          ? cursor
-          : prior?.generation === generation &&
-              Number.isSafeInteger(prior.since) &&
-              prior.since >= 0
-            ? prior.since
-            : null
-      if (since === null) {
-        for await (const _entry of tx.all()) {
-          since = 0
-          break
-        }
-      }
-      // A live manifest omits tombstones. Keep the old feed frontier until
-      // its tail is consumed, including deletions racing with this inventory.
-      await tx.setMeta?.(
-        'pull-rewind-frontier',
-        since === null ? null : JSON.stringify({ since, generation })
-      )
-      await tx.setCursor(0)
-      await tx.setMeta?.('pull-manifest-progress', null)
-      await tx.setMeta?.('pull-manifest-page', null)
-    })
+    await transact(state, (tx) => this.rewindFeed(tx))
     // After a crash, either the refusal remains visible or the durable cursor
     // forces a fresh manifest. Never retire the obligation before its rewind.
     if (this.retryRefusedDirectories) {
       await client.retryRefusedDirectories?.()
       this.retryRefusedDirectories = false
     }
+  }
+
+  /** The next pull walks the manifest from the start; the caller owns the transaction. */
+  private async rewindFeed(tx: StateStore): Promise<void> {
+    const cursor = await tx.getCursor()
+    const generation = (await tx.getMeta?.(GENERATION_KEY)) ?? null
+    const prior = JSON.parse((await tx.getMeta?.('pull-rewind-frontier')) ?? 'null')
+    let since: number | null =
+      cursor > 0
+        ? cursor
+        : prior?.generation === generation && Number.isSafeInteger(prior.since) && prior.since >= 0
+          ? prior.since
+          : null
+    if (since === null) {
+      for await (const _entry of tx.all()) {
+        since = 0
+        break
+      }
+    }
+    // A live manifest omits tombstones. Keep the old feed frontier until
+    // its tail is consumed, including deletions racing with this inventory.
+    await tx.setMeta?.(
+      'pull-rewind-frontier',
+      since === null ? null : JSON.stringify({ since, generation })
+    )
+    await tx.setCursor(0)
+    await tx.setMeta?.('pull-manifest-progress', null)
+    await tx.setMeta?.('pull-manifest-page', null)
   }
 
   private async scanWork<T>(work: () => Promise<T>): Promise<T> {

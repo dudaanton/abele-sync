@@ -147,8 +147,9 @@ export async function moveToCopy(
  * From before the record is written until it is gone, both its names are held
  * (`FileRetries.holdCopy`): no pull, scan or push touches either, as a scan would send the file
  * as deleted and its copy as a new one. The record goes when the disk shows how the move ended,
- * and for nothing else: a disk that does not answer, or shows the file at neither name, may
- * still be putting it back.
+ * or when somebody has clearly taken the file away since (`isAway`, `giveUpCopyMoves`): a disk
+ * that does not answer, or shows the file at neither name for a moment, may still be putting it
+ * back.
  */
 export const COPY_MOVE_PREFIX = 'conflict-copy-move:'
 const copyMoveKey = (fileId: string) => COPY_MOVE_PREFIX + fileId
@@ -156,7 +157,14 @@ interface CopyMove {
   fileId: string
   path: string
   copy: string
+  /** When it was filed, and in which run of the engine (`FileRetries.run`). */
+  at?: number
+  run?: string
+  /** The last sync began with the file clearly at neither name. */
+  away?: true
 }
+/** How long a disk is given to put a file back, when the engine was not started again. */
+const AWAY_MS = 600_000
 const namesOf = ({ path, copy }: CopyMove) => [normalisePath(path), normalisePath(copy)]
 
 /** File the move of a synced file to its copy, before it is made; see `settleCopyMove`. */
@@ -166,15 +174,18 @@ export async function noteCopyMove(
   copy: string,
   retries?: FileRetries
 ): Promise<void> {
-  const move: CopyMove = { fileId, path, copy }
+  const move: CopyMove = { fileId, path, copy, at: retries?.now(), run: retries?.run }
   retries?.holdCopy(fileId, namesOf(move))
   await state.setMeta?.(copyMoveKey(fileId), JSON.stringify(move))
 }
 
 class AtNeitherName extends Error {}
 
-/** `waiting` until the disk shows how the move ended; `none` when no move is on record. */
-export type CopyMoveEnd = 'none' | 'waiting' | 'stayed' | { copy: string }
+/**
+ * `waiting` until the disk shows how the move ended, `missing` while it shows the file at neither
+ * name, which settles nothing either; `none` when no move is on record.
+ */
+export type CopyMoveEnd = 'none' | 'waiting' | 'missing' | 'stayed' | { copy: string }
 
 /**
  * Let go of the entry of a file that became its own copy, once the disk shows that it did. A
@@ -204,7 +215,7 @@ export async function settleCopyMove(
     // The person is told. The hold does not depend on it: a store may be unable to file it.
     if (state.metadataKeys)
       for (const name of names) await retries?.failed(name, 'recovery', error, true, state, key)
-    return 'waiting'
+    return error instanceof AtNeitherName ? 'missing' : 'waiting'
   }
   await transact(state, async (tx) => {
     if (!stayed && (await tx.byFileId(fileId))?.path === path) await tx.delete(path)
@@ -216,15 +227,64 @@ export async function settleCopyMove(
 }
 
 /**
+ * Whether the disk lists the folder of a name, and the name is not in it. A folder that is gone
+ * itself says so only when the nearest one still there holds something: an empty one may be where
+ * a volume belongs that is away now. A host that lists no folder cannot say.
+ */
+async function isAway(fs: FileSystem, path: string): Promise<boolean> {
+  if (!fs.listChildren) return false
+  const parts = path.normalize('NFC').split('/')
+  let folder = ''
+  try {
+    for (let depth = 1; ; depth++) {
+      const children = await fs.listChildren(folder)
+      const next = parts.slice(0, depth).join('/')
+      const found = children.find((child) => child.path.normalize('NFC') === next)
+      const last = depth === parts.length
+      if (found && last) return false
+      if (found?.kind === 'directory') folder = found.path
+      else return children.length > 0 || (last && folder !== '')
+    }
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Note whether a sync began with the file clearly at neither name. True when the one before did
+ * too, and the engine was started again or `AWAY_MS` passed since the move was filed.
+ */
+async function awayAgain(
+  fs: FileSystem,
+  state: StateStore,
+  fileId: string,
+  retries: FileRetries,
+  missing: boolean
+): Promise<boolean> {
+  const key = copyMoveKey(fileId)
+  const raw = await state.getMeta?.(key)
+  if (raw == null) return false
+  const { away: before, ...move } = JSON.parse(raw) as CopyMove
+  const away = missing && (await isAway(fs, move.path)) && (await isAway(fs, move.copy))
+  if (away !== (before === true))
+    await state.setMeta?.(key, JSON.stringify(away ? { ...move, away } : move))
+  const late = move.run !== retries.run || retries.now() - (move.at ?? 0) >= AWAY_MS
+  return away && before === true && late
+}
+
+/**
  * Finish every move to a copy that a stop cut off. One the disk cannot answer for yet is looked
- * at again by every sync, whatever its retry says.
+ * at again by every sync, whatever its retry says. Answers the files somebody has taken away from
+ * both names since, which are held until `giveUpCopyMoves`. `again` is for a second look within
+ * one sync, which tells nothing about them.
  */
 export async function recoverCopyMoves(
   fs: FileSystem,
   state: StateStore,
   retries: FileRetries,
-  log: (line: string) => void
-): Promise<void> {
+  log: (line: string) => void,
+  again = false
+): Promise<string[]> {
   const ids = ((await state.metadataKeys?.(COPY_MOVE_PREFIX)) ?? []).map((key) =>
     key.slice(COPY_MOVE_PREFIX.length)
   )
@@ -232,9 +292,51 @@ export async function recoverCopyMoves(
   if (!state.metadataKeys) for await (const entry of state.all()) ids.push(entry.fileId)
   // The records alone say what is held from here on.
   retries.releaseCopies()
+  const gone: string[] = []
   for (const fileId of ids) {
     const end = await settleCopyMove(fs, state, fileId, retries)
     if (typeof end === 'object') log(`push: finished moving a file to its copy ${end.copy}`)
+    else if (
+      !again &&
+      (end === 'waiting' || end === 'missing') &&
+      (await awayAgain(fs, state, fileId, retries, end === 'missing'))
+    )
+      gone.push(fileId)
+  }
+  return gone
+}
+
+/**
+ * Let go of files `recoverCopyMoves` found gone from both names. Nothing is deleted anywhere: the
+ * entry goes with the record, as if the file had never been here, and the vault is walked again
+ * for the version it holds.
+ */
+export async function giveUpCopyMoves(
+  state: StateStore,
+  fileIds: readonly string[],
+  retries: FileRetries,
+  log: (line: string) => void,
+  /** Start the walk over, within the transaction that lets the entries go. */
+  rewind: (tx: StateStore) => Promise<void>
+): Promise<void> {
+  const given: CopyMove[] = []
+  await transact(state, async (tx) => {
+    for (const fileId of fileIds) {
+      const key = copyMoveKey(fileId)
+      const raw = await tx.getMeta?.(key)
+      if (raw == null) continue
+      const move = JSON.parse(raw) as CopyMove
+      if (given.push(move) === 1) await rewind(tx)
+      if ((await tx.byFileId(fileId))?.path === move.path) await tx.delete(move.path)
+      await tx.setMeta?.(key, null)
+      for (const name of namesOf(move)) await retries.succeeded(name, 'recovery', tx, key)
+    }
+  })
+  for (const { fileId, path, copy } of given) {
+    retries.releaseCopy(fileId)
+    log(
+      `sync: ${path}: neither it nor its copy ${copy} is here any more; taking the vault's version`
+    )
   }
 }
 

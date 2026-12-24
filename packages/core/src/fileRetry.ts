@@ -54,9 +54,11 @@ export class FileRetries {
   private readonly askedAgain = new Set<string>()
   /** By file, the two names of a conflict copy whose making is not settled (`conflictCopy.ts`). */
   private readonly copies = new Map<string, readonly string[]>()
+  /** Names this run of the engine, to tell what an earlier one filed. */
+  readonly run = crypto.randomUUID()
   constructor(
     private readonly state: StateStore,
-    private readonly now: () => number,
+    readonly now: () => number,
     private readonly log: (line: string) => void
   ) {}
   /**
