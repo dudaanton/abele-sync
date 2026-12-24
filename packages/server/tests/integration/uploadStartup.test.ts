@@ -458,6 +458,42 @@ function uploadStartup(dialect: Dialect): void {
     expect(await entitled()).toEqual([{ sha: shaOf(bytes), size: bytes.length }])
   })
 
+  it.each([
+    ['removes', 1],
+    ['hands back', 0],
+  ])('%s no upload claimed after begin looked at it', async (_name, extra) => {
+    const bytes = Buffer.alloc(2 * PART, 27)
+    const id = await interrupted(bytes, [0, 1])
+    const claimed = await uploads()
+    const { vault_id, device_id } = await server.db
+      .selectFrom('uploads')
+      .select(['vault_id', 'device_id'])
+      .executeTakeFirstOrThrow()
+    // Begin's look answers with what was there before the claim.
+    let looked = false
+    const db = server.db.withPlugin({
+      transformQuery: ({ node }) => node,
+      transformResult: async ({ result }) => {
+        const rows = result.rows.map((row) => {
+          if (looked || row.id !== id || !row.completing_at) return row
+          looked = true
+          return { ...row, completing_at: null }
+        })
+        return { ...result, rows }
+      },
+    })
+    const manager = createUploadManager({ config: server.config, db, store: server.store, dialect })
+    const owned = { vaultId: vault_id!, deviceId: device_id! }
+    await expect(
+      manager.begin(shaOf(bytes), bytes.length + extra, owned, PART)
+    ).rejects.toMatchObject({ code: 'quota_waiting' })
+    expect(looked).toBe(true)
+    expect(await uploads()).toEqual(claimed)
+    // The parts are still there as well: once let go, it is handed back whole.
+    await server.db.updateTable('uploads').set({ completing_at: null }).execute()
+    expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0, 1] })
+  })
+
   // One connection serves all of SQLite here, so nothing can happen inside another's transaction.
   it.skipIf(dialect !== 'pg')(
     'opens no second upload when recovery hands the first one back as begin looks',

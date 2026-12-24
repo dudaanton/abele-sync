@@ -121,13 +121,8 @@ export class UploadManager {
           .where('sha', '=', sha)
           .execute()
         for (const upload of own) {
-          // Its bytes are here and about to be this device's, or its parts to be asked for again.
-          // Of the codes every released client knows, this is the one it asks again after.
           if (upload.completing_at !== null && !(await this.takeBack(trx, upload)))
-            throw new AbeleError(
-              'quota_waiting',
-              'the server is still finishing an upload of this file; ask again shortly'
-            )
+            throw stillFinishing()
         }
         // Re-open the same upload after a client restart rather than discarding the bytes it
         // already sent. An upload of another size is replaced under the same vault lock.
@@ -135,16 +130,31 @@ export class UploadManager {
         if (same !== undefined && same.part_size !== partBytes)
           throw new AbeleError('conflict', 'cannot resume an upload with a different part layout')
         if (same !== undefined) {
-          if (this.needsRenewal(same))
-            await trx
-              .updateTable('uploads')
-              .set({ last_active_at: this.now().toISOString() })
-              .where('id', '=', same.id)
-              .execute()
+          // Written even when there is nothing to renew: a completion does not ask for the vault to
+          // claim an upload, so only the row can say that it is still unclaimed, and stay so.
+          const kept = await trx
+            .updateTable('uploads')
+            .set({
+              last_active_at: this.needsRenewal(same)
+                ? this.now().toISOString()
+                : same.last_active_at,
+            })
+            .where('id', '=', same.id)
+            .where('completing_at', 'is', null)
+            .executeTakeFirst()
+          if (Number(kept.numUpdatedRows) === 0) throw stillFinishing()
           return { same, replaced: [] as string[] }
         }
         const ids = own.map((upload) => upload.id)
-        if (ids.length > 0) await trx.deleteFrom('uploads').where('id', 'in', ids).execute()
+        if (ids.length > 0) {
+          const dropped = await trx
+            .deleteFrom('uploads')
+            .where('id', 'in', ids)
+            .where('completing_at', 'is', null)
+            .executeTakeFirst()
+          // One was claimed since it was read. Thrown, this gives back any other it did remove.
+          if (Number(dropped.numDeletedRows) < ids.length) throw stillFinishing()
+        }
         await hasRoom(trx, owner.vaultId, sha, size, this.authorizeOwner === undefined)
         await trx.insertInto('uploads').values(row).execute()
         return { same: null, replaced: ids }
@@ -615,6 +625,16 @@ export class UploadManager {
     )
   }
 }
+
+/**
+ * The bytes are here and about to be the device's, or its parts to be asked for again. Of the codes
+ * every released client knows, this is the one it asks again after.
+ */
+const stillFinishing = (): AbeleError =>
+  new AbeleError(
+    'quota_waiting',
+    'the server is still finishing an upload of this file; ask again shortly'
+  )
 
 /** Build an upload manager outside the app: retention sweeps expired uploads without an HTTP request. */
 export function createUploadManager(deps: {
