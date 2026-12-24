@@ -478,6 +478,7 @@ A server that stopped while completing an upload finishes it after it starts aga
 while it already answers requests. Until it has, `begin` for the same bytes from the
 same token returns 409 `quota_waiting`: ask again later, starting with HEAD. If the
 upload could not be finished, `begin` then returns it with the parts it still has.
+The same answer meets a `begin` that arrives while an earlier `complete` is running.
 
 A commit may name bytes uploaded by its own token or a version currently readable
 through its scope. Knowing another file's digest cannot authorize content or a

@@ -88,6 +88,25 @@ function uploadStartup(dialect: Dialect): void {
       await started
     }
   }
+  /** The database lets no claim go until it is allowed to again. */
+  const refuseRelease = async () => {
+    if (dialect === 'sqlite') {
+      await sql`create trigger no_release before update of completing_at on uploads
+        when new.completing_at is null
+        begin select raise(abort, 'no release today'); end`.execute(server.db)
+      return
+    }
+    await sql`create function no_release() returns trigger language plpgsql as
+      $$ begin raise exception 'no release today'; end $$`.execute(server.db)
+    await sql`create trigger no_release before update of completing_at on uploads
+      for each row when (new.completing_at is null)
+      execute function no_release()`.execute(server.db)
+  }
+  const allowRelease = () =>
+    (dialect === 'sqlite'
+      ? sql`drop trigger no_release`
+      : sql`drop trigger no_release on uploads`
+    ).execute(server.db)
   /** The database takes no new `blob_uploads` row until it is allowed to again. */
   const refuseEntry = async () => {
     if (dialect === 'sqlite') {
@@ -255,6 +274,91 @@ function uploadStartup(dialect: Dialect): void {
     expect(await entitled()).toEqual([{ sha, size: bytes.length }])
     expect((await owner.request(`/uploads/${sha}`, 'HEAD')).status).toBe(200)
   })
+
+  it('asks a device to wait for its own completion instead of opening a second upload', async () => {
+    const bytes = Buffer.alloc(2 * PART, 18)
+    const { upload_id } = await begin(bytes)
+    for (const part of [0, 1])
+      await owner.request(
+        `/uploads/${shaOf(bytes)}/${upload_id}/${part}`,
+        'PUT',
+        bytes.subarray(part * PART, (part + 1) * PART)
+      )
+    let letGo = () => {}
+    const held = new Promise<void>((resolve) => (letGo = resolve))
+    const put = server.store.putChunks.bind(server.store)
+    const storing = vi.spyOn(server.store, 'putChunks').mockImplementation(async (sha, source) => {
+      await held
+      return put(sha, source)
+    })
+    const done = owner.request(`/uploads/${shaOf(bytes)}/${upload_id}/complete`, 'POST', {})
+    try {
+      await vi.waitFor(() => expect(storing).toHaveBeenCalled(), { timeout: 5000 })
+      await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+      expect(await uploads()).toHaveLength(1)
+    } finally {
+      letGo()
+    }
+    expect((await done).status).toBe(201)
+    expect(await uploads()).toEqual([])
+  })
+
+  it('hands back an upload whose claim nobody works on, without a restart', async () => {
+    const bytes = Buffer.alloc(2 * PART, 19)
+    const id = await interrupted(bytes, [0, 1])
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await refuseEntry()
+    await refuseRelease()
+    await server.restart()
+    await vi.waitFor(() => expect(String(logged.mock.calls)).toContain('could not be released'), {
+      timeout: 15_000,
+      interval: 20,
+    })
+    expect(await uploads()).toEqual([{ id, completing_at: expect.any(String) }])
+    await allowEntry()
+    await allowRelease()
+    // The log line comes just before recovery is through with it; until then the answer is to wait.
+    const resumed = await vi.waitFor(() => begin(bytes), { timeout: 15_000, interval: 20 })
+    expect(resumed).toMatchObject({ upload_id: id, received: [0, 1] })
+    const done = await owner.request(`/uploads/${shaOf(bytes)}/${id}/complete`, 'POST', {})
+    expect(done.status).toBe(201)
+    expect(await uploads()).toEqual([])
+  })
+
+  // One connection serves all of SQLite here, so nothing can happen inside another's transaction.
+  it.skipIf(dialect !== 'pg')(
+    'opens no second upload when recovery hands the first one back as begin looks',
+    async () => {
+      const bytes = Buffer.alloc(2 * PART, 20)
+      const id = await interrupted(bytes, [0])
+      const { vault_id, device_id } = await server.db
+        .selectFrom('uploads')
+        .select(['vault_id', 'device_id'])
+        .executeTakeFirstOrThrow()
+      const recovery = createUploadManager({ ...server, dialect })
+      const ids = await recovery.interruptedCompletions()
+      let released = false
+      // Between the answer to begin's look and begin itself, all of recovery takes place.
+      const db = server.db.withPlugin({
+        transformQuery: ({ node }) => node,
+        transformResult: async ({ result }) => {
+          if (!released && result.rows.some((row) => row.id === id && row.completing_at)) {
+            released = true
+            await recovery.recoverCompletions(ids)
+          }
+          return result
+        },
+      })
+      const owned = { vaultId: vault_id!, deviceId: device_id! }
+      const asked = createUploadManager({ config: server.config, db, store: server.store, dialect })
+      await expect(asked.begin(shaOf(bytes), bytes.length, owned, PART)).rejects.toMatchObject({
+        code: 'quota_waiting',
+      })
+      expect(released).toBe(true)
+      expect(await uploads()).toEqual([{ id, completing_at: null }])
+      expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0] })
+    }
+  )
 
   it.skipIf(dialect !== 'pg')(
     'hands an upload back when its vault stays locked, and serves the rest meanwhile',

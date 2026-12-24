@@ -1,7 +1,7 @@
 import { mkdir, opendir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError, type UploadBeginResponse } from '@abele/sync-protocol'
-import { sql, type Kysely, type Transaction } from 'kysely'
+import { sql, type Kysely, type Selectable, type Transaction } from 'kysely'
 import type { Config } from '../config.js'
 import type { Dialect } from '../db/connect.js'
 import { readJson, writeJson } from '../db/json.js'
@@ -13,10 +13,11 @@ import { hasRoom, waitOn, type UploadOwner } from './pending.js'
 import { SEAL_OVERHEAD, type BlobStore } from './store.js'
 
 /**
- * Uploads the last process died completing that this one has yet to finish or hand back. Shared
- * by every manager of the process, as the vault locks are: one is made per request.
+ * Uploads this process is completing, or has yet to recover: each from before it is claimed until
+ * its claim is gone, or could not be let go. A claim of any other upload is nobody's. Shared by
+ * every manager of the process, as the vault locks are: one is made per request.
  */
-const recovering = new Set<string>()
+const completing = new Set<string>()
 
 /** How long recovery, or letting a claim go, waits for a lock on Postgres before it gives up. */
 const LOCK_TIMEOUT = '5s'
@@ -60,7 +61,7 @@ export class UploadManager {
   /**
    * Open an upload of a known size, and say how it is to be cut into parts. With an owner the
    * upload is counted against its vault, under the vault's lock, and replaces any upload of the
-   * same bytes that device has open and is not completing.
+   * same bytes that device has open. One of them being completed is waited for, not doubled.
    */
   async begin(
     sha: string,
@@ -113,17 +114,18 @@ export class UploadManager {
           .where('device_id', '=', owner.deviceId)
           .where('sha', '=', sha)
           .execute()
-        // Its bytes are here and about to be this device's, or its parts to be asked for again.
-        // Of the codes every released client knows, this is the one it asks again after.
-        if (own.some((upload) => recovering.has(upload.id)))
-          throw new AbeleError(
-            'quota_waiting',
-            'the server is still finishing an interrupted upload of this file; ask again shortly'
-          )
-        const earlier = own.filter((upload) => upload.completing_at === null)
+        for (const upload of own) {
+          // Its bytes are here and about to be this device's, or its parts to be asked for again.
+          // Of the codes every released client knows, this is the one it asks again after.
+          if (upload.completing_at !== null && !(await this.takeBack(trx, upload)))
+            throw new AbeleError(
+              'quota_waiting',
+              'the server is still finishing an upload of this file; ask again shortly'
+            )
+        }
         // Re-open the same upload after a client restart rather than discarding the bytes it
         // already sent. An upload of another size is replaced under the same vault lock.
-        const same = earlier.find((upload) => Number(upload.size) === size)
+        const same = own.find((upload) => Number(upload.size) === size)
         if (same !== undefined && same.part_size !== partBytes)
           throw new AbeleError('conflict', 'cannot resume an upload with a different part layout')
         if (same !== undefined) {
@@ -135,7 +137,7 @@ export class UploadManager {
               .execute()
           return { same, replaced: [] as string[] }
         }
-        const ids = earlier.map((upload) => upload.id)
+        const ids = own.map((upload) => upload.id)
         if (ids.length > 0) await trx.deleteFrom('uploads').where('id', 'in', ids).execute()
         await hasRoom(trx, owner.vaultId, sha, size, this.authorizeOwner === undefined)
         await trx.insertInto('uploads').values(row).execute()
@@ -162,6 +164,25 @@ export class UploadManager {
       parts: partCount(size, partBytes),
       received: [],
     }
+  }
+
+  /**
+   * Let go of a claim nobody works on any more: the completion failed, and so did letting it go.
+   * Only the very claim that was read is let go. What was read may be old by now, and an upload
+   * handed back or claimed again since is left alone, for the device to ask about again.
+   */
+  private async takeBack(
+    trx: Transaction<Database>,
+    upload: { id: string; completing_at: string | null }
+  ): Promise<boolean> {
+    if (completing.has(upload.id)) return false
+    const released = await trx
+      .updateTable('uploads')
+      .set({ completing_at: null })
+      .where('id', '=', upload.id)
+      .where('completing_at', '=', upload.completing_at)
+      .executeTakeFirst()
+    return Number(released.numUpdatedRows) > 0
   }
 
   /**
@@ -223,6 +244,21 @@ export class UploadManager {
    */
   async complete(uploadId: string, owner?: UploadOwner): Promise<{ sha: string; size: number }> {
     const upload = await this.row(uploadId, owner)
+    if (completing.has(uploadId))
+      throw new AbeleError('conflict', 'this upload is already being completed')
+    completing.add(uploadId)
+    try {
+      return await this.completeClaimed(upload, owner)
+    } finally {
+      completing.delete(uploadId)
+    }
+  }
+
+  private async completeClaimed(
+    upload: Selectable<Database['uploads']>,
+    owner?: UploadOwner
+  ): Promise<{ sha: string; size: number }> {
+    const uploadId = upload.id
     const claimed = await this.db
       .updateTable('uploads')
       .set({ completing_at: this.now().toISOString() })
@@ -273,7 +309,7 @@ export class UploadManager {
             .execute()
         })
       } catch (unreleased) {
-        // The first failure is what went wrong; the claim waits for the next start.
+        // The first failure is what went wrong; the claim waits for `begin`, or the next start.
         console.error(`upload ${uploadId} could not be released:`, unreleased)
       }
       throw error
@@ -297,7 +333,7 @@ export class UploadManager {
       .select('id')
       .where('completing_at', 'is not', null)
       .execute()
-    for (const { id } of claimed) recovering.add(id)
+    for (const { id } of claimed) completing.add(id)
     return claimed.map(({ id }) => id)
   }
 
@@ -327,7 +363,7 @@ export class UploadManager {
         )
           console.error(`upload ${id} could not be recovered:`, error)
       } finally {
-        recovering.delete(id)
+        completing.delete(id)
       }
     }
   }
