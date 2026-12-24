@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { MemoryFileSystem } from '../../src/fs.js'
+import { sha256 } from '../../src/hash.js'
 import { MemoryStateStore } from '../../src/state.js'
 import { scan } from '../../src/scanner.js'
 import { ScopeMarks } from '../../src/scope.js'
@@ -63,29 +64,36 @@ it('drains an issued scheduler task before reporting cancellation', async () => 
   release()
   await rejected
 })
+/** What a sync reads of an unchanged vault: a few files of the rolling content check. */
+const SWEPT = 16
+const CONTENT = new Uint8Array([1])
+function expectSwept(fs: MemoryFileSystem) {
+  const paths = vi.mocked(fs.read).mock.calls.map(([path]) => path)
+  expect(paths).toHaveLength(SWEPT)
+  expect(new Set(paths).size).toBe(SWEPT)
+}
 async function fixture(count: number) {
+  const sha = await sha256(CONTENT)
   const fs = new MemoryFileSystem(),
     state = new MemoryStateStore()
   for (let n = 0; n < count; n++) {
     const path = `folder/file${n}.bin`
-    await fs.writeAtomic(path, new Uint8Array([1]), 1)
+    await fs.writeAtomic(path, CONTENT, 1)
     await state.put({
       path,
       wirePath: path,
       fileId: path,
       versionId: 'v1',
-      sha: 'a'.repeat(64),
+      sha,
       size: 1,
       mtime: 1,
     })
   }
   await state.setMeta('marked-scope', JSON.stringify(scope))
-  fs.read = vi.fn(async () => {
-    throw new Error('unchanged inventory must not read content')
-  })
+  fs.read = vi.fn(fs.read.bind(fs))
   const fingerprint = vi.fn(async (path: string) => ({
     ...(await fs.stat(path))!,
-    sha: 'a'.repeat(64),
+    sha,
     generation: 'cached',
   }))
   Object.assign(fs, { fingerprint })
@@ -286,7 +294,7 @@ it('33k full cached startup gives every baseline pass a task checkpoint', async 
   try {
     await engine.sync()
     expect(passes.filter((p) => p.count >= 256 && !p.checkpoint)).toEqual([])
-    expect(fs.read).not.toHaveBeenCalled()
+    expectSwept(fs)
   } finally {
     await engine.stop()
   }
@@ -343,7 +351,7 @@ it('counts async host reads and row passes in a 33k unchanged cycle', async () =
     expect(batch.mock.calls.length).toBeLessThanOrEqual(130)
     expect(includes.mock.calls.length).toBeLessThanOrEqual(33100)
     expect(passes.filter((rows) => rows === 33000)).toHaveLength(7)
-    expect(fs.read).not.toHaveBeenCalled()
+    expectSwept(fs)
   } finally {
     await engine.stop()
   }
@@ -499,7 +507,7 @@ it.each(['scope', 'scan', 'reconciliation'] as const)(
   }
 )
 
-it('33k unchanged entries yield with calibrated CPU gaps without content reads or outgoing operations', async () => {
+it('33k unchanged entries yield with calibrated CPU gaps, read only the swept files and send nothing', async () => {
   const { fs, state, fingerprint } = await fixture(33000)
   const calibrationStart = process.cpuUsage()
   await refreshLocalPaths(fs, state)
@@ -533,7 +541,10 @@ it('33k unchanged entries yield with calibrated CPU gaps without content reads o
     phase = 'reconciliation'
     const inspected = await reconciliationScan(fs, state, filter, 1)
     expect(inspected.found.ops).toEqual([])
-    expect(fingerprint).toHaveBeenCalledTimes(16)
+    // The check is by the bytes: the host's index is no proof of them.
+    expectSwept(fs)
+    expect(fingerprint).not.toHaveBeenCalled()
+    vi.mocked(fs.read).mockClear()
     phase = 'scan'
     const result = await scan(fs, state, filter)
     expect(result.ops).toEqual([])

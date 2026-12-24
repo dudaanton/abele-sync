@@ -138,7 +138,11 @@ it('decides exclusion once per tracked path in a 33k reconciliation scan', async
   expect(found.found.ops).toEqual([])
   expect(excluded).toHaveBeenCalledTimes(count)
   expect(read).toHaveBeenCalledTimes(16)
-  expect(stat).toHaveBeenCalledTimes(16)
+  // On a host that cannot open a file for reading in parts, once before each read, so that a
+  // file grown since the listing is not read whole, and once after it.
+  const swept = read.mock.calls.map(([path]) => path)
+  expect(new Set(swept).size).toBe(16)
+  expect(stat.mock.calls.map(([path]) => path)).toEqual(swept.flatMap((path) => [path, path]))
 })
 
 it('makes zero per-file probes when trusted indexed identities match 33k verified entries', async () => {
