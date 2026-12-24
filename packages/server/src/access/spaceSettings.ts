@@ -13,5 +13,9 @@ export async function getVaultSettings(
     .where('id', '=', id)
     .executeTakeFirst()
   if (!row) throw new AbeleError('not_found', 'no such space')
-  return VaultSettingsSchema.parse(JSON.parse(row.settings))
+  return parseVaultSettings(row.settings)
 }
+
+/** Settings as `spaces` stores them. */
+export const parseVaultSettings = (settings: string): VaultSettings =>
+  VaultSettingsSchema.parse(JSON.parse(settings))

@@ -1,8 +1,8 @@
-import type { FileKind, Usage } from '@abele/sync-protocol'
+import { AbeleError, type FileKind, type Usage } from '@abele/sync-protocol'
 import { sql, type Kysely, type Transaction } from 'kysely'
 import { readJson, writeJson } from '../db/json.js'
 import type { Database } from '../db/schema.js'
-import { getVaultSettings } from '../access/spaceSettings.js'
+import { parseVaultSettings } from '../access/spaceSettings.js'
 import { lastWithContent } from './trash.js'
 
 /**
@@ -35,59 +35,73 @@ export interface UsageDelta {
   countDelta: number
 }
 
+/** One line of the count: the live files of one kind, every version, or the trash. */
+interface UsageRow {
+  place: 'live' | 'all' | 'trash'
+  kind: FileKind | null
+  files: number | string
+  bytes: number | string | null
+  /** The vault's settings as stored, on the `all` line alone; null there when it has no row. */
+  settings: string | null
+}
+
 /** What the vault holds now: its bytes by place and by kind, against its quota. */
 export async function usage(db: Kysely<Database>, vaultId: string): Promise<Usage> {
-  const kinds = await db
-    .selectFrom('files as f')
-    .innerJoin('versions as h', 'h.id', 'f.head_version_id')
-    .select((eb) => [
-      'f.kind as kind',
-      eb.fn.sum<number>('h.size').as('live_bytes'),
-      eb.fn.count<number>('f.id').as('count'),
-    ])
-    .where('f.vault_id', '=', vaultId)
-    .where('f.deleted_at', 'is', null)
-    .groupBy('f.kind')
-    .execute()
-
-  const all = await db
-    .selectFrom('versions')
-    .select((eb) => eb.fn.coalesce(eb.fn.sum<number>('size'), sql<number>`0`).as('total'))
-    .where('vault_id', '=', vaultId)
-    .executeTakeFirst()
-
-  const trashed = await db
-    .selectFrom('versions as v')
-    .innerJoin('files as f', 'f.id', 'v.file_id')
-    .select((eb) => eb.fn.coalesce(eb.fn.sum<number>('v.size'), sql<number>`0`).as('total'))
-    .where('f.vault_id', '=', vaultId)
-    .where('f.deleted_at', 'is not', null)
-    .where('v.blob_sha', 'is not', null)
-    .where(lastWithContent())
-    .executeTakeFirst()
+  // One statement, so all three are counted at one moment, and the quota is that moment's too:
+  // read one after another, a delete landing between them would put a file in both the live
+  // bytes and the trash.
+  const { rows } = await sql<UsageRow>`
+    select 'live' as place, f.kind as kind, count(f.id) as files, sum(h.size) as bytes,
+           cast(null as text) as settings
+    from files as f
+    join versions as h on h.id = f.head_version_id
+    where f.vault_id = ${vaultId} and f.deleted_at is null
+    group by f.kind
+    union all
+    select 'all' as place, null as kind, 0 as files, sum(size) as bytes,
+           (select settings from spaces where id = ${vaultId}) as settings
+    from versions
+    where vault_id = ${vaultId}
+    union all
+    select 'trash' as place, null as kind, 0 as files, sum(v.size) as bytes,
+           cast(null as text) as settings
+    from versions as v
+    join files as f on f.id = v.file_id
+    where f.vault_id = ${vaultId} and f.deleted_at is not null
+      and v.blob_sha is not null and ${lastWithContent()}
+  `.execute(db)
 
   const byKind: Usage['by_kind'] = {}
   let live = 0
-  for (const row of kinds) {
-    const bytes = num(row.live_bytes)
-    live += bytes
-    byKind[row.kind] = { live_bytes: bytes, count: num(row.count) }
+  let trash = 0
+  let total = 0
+  let settings: string | null = null
+  for (const row of rows) {
+    const bytes = num(row.bytes)
+    if (row.place === 'all') {
+      total = bytes
+      settings = row.settings
+    } else if (row.place === 'trash') trash = bytes
+    else if (row.kind !== null) {
+      live += bytes
+      byKind[row.kind] = { live_bytes: bytes, count: num(row.files) }
+    }
   }
-  const trash = num(trashed?.total)
+  if (settings === null) throw new AbeleError('not_found', 'no such space')
   // What is left over once the live and the trashed versions are set aside.
-  const history = num(all?.total) - live - trash
+  const history = total - live - trash
   if (history < 0) {
     // Rows that do not add up are the server's own doing, not the caller's: a
     // plain error, so the client is told `internal` and only the log is told why.
     throw new Error(
-      `vault ${vaultId} counts ${live} live and ${trash} trashed bytes out of ${num(all?.total)}`
+      `vault ${vaultId} counts ${live} live and ${trash} trashed bytes out of ${total}`
     )
   }
   return {
     live_bytes: live,
     history_bytes: history,
     trash_bytes: trash,
-    quota_bytes: (await getVaultSettings({ db }, vaultId)).quota_bytes,
+    quota_bytes: parseVaultSettings(settings).quota_bytes,
     by_kind: byKind,
   }
 }
