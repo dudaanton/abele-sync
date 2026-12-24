@@ -1,4 +1,5 @@
-import { mkdir, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
@@ -12,6 +13,25 @@ import { acceptanceFixture, type AcceptanceDevice, type AcceptanceFixture } from
  */
 
 const S = 'server-1'
+
+/**
+ * A name of more bytes than the wire takes, though of few enough letters. A disk that counts
+ * letters holds it (APFS, NTFS); one that counts bytes (most on Linux) refuses it at the rename,
+ * so there nobody can have such a file, and the cases of it are shown as skipped.
+ */
+const LONG = 'ж'.repeat(130)
+const holdsLong = await (async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'long-name-'))
+  try {
+    await mkdir(join(dir, LONG))
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENAMETOOLONG') throw error
+    return false
+  } finally {
+    await rm(dir, { recursive: true })
+  }
+})()
 let f: AcceptanceFixture
 let a: AcceptanceDevice
 let b: AcceptanceDevice
@@ -68,22 +88,26 @@ it.each(['note?.md', 'note.md.', 'con.md'])('sends a rename to %s as a rename', 
   expect(told(a)).toEqual([])
 })
 
-it.each([
+for (const [to, reason] of [
   [' note.md', 'leading space'],
   ['no\\te.md', 'forbidden character'],
-  ['ж'.repeat(130) + '.md', 'segment too long'],
-])('keeps a file renamed to %s everywhere else and says so', async (to, reason) => {
-  await mv(a, 'note.md', to)
-  await settle()
-  await a.restart()
-  await settle()
+  [LONG + '.md', 'segment too long'],
+] as const)
+  it.skipIf(to.startsWith(LONG) && !holdsLong)(
+    `keeps a file renamed to ${to} everywhere else and says so`,
+    async () => {
+      await mv(a, 'note.md', to)
+      await settle()
+      await a.restart()
+      await settle()
 
-  expect(await onServer()).toEqual(ALL)
-  expect(await onDisk(b)).toEqual(FILES)
-  expect(await onDisk(a)).toContain(to)
-  expect(told(a)).toEqual([[to, expect.stringContaining(reason)]])
-  expect(told(a)[0]![1]).toContain('note.md')
-})
+      expect(await onServer()).toEqual(ALL)
+      expect(await onDisk(b)).toEqual(FILES)
+      expect(await onDisk(a)).toContain(to)
+      expect(told(a)).toEqual([[to, expect.stringContaining(reason)]])
+      expect(told(a)[0]![1]).toContain('note.md')
+    }
+  )
 
 it('keeps a file renamed and edited, before a sync and after one', async () => {
   await mv(a, 'note.md', ' note.md')
@@ -149,27 +173,31 @@ it('keeps an edit made elsewhere while the file has such a name', async () => {
   expect(await b.text('note.md')).toBe('one\ntwo\nthree\nfrom b\n')
 })
 
-it.each([
+for (const [to, reason] of [
   [' Folder', 'leading space'],
   ['Fol\\der', 'forbidden character'],
-  ['ж'.repeat(130), 'segment too long'],
-])('keeps a folder renamed to %s, and goes on syncing', async (to, reason) => {
-  await mv(a, 'Folder', to)
-  await writeFile(at(a, 'note.md'), 'edited meanwhile\n')
-  await settle()
-  await a.restart()
-  await settle()
-  expect(await onServer()).toEqual(ALL)
-  expect(await onDisk(b)).toEqual(FILES)
-  expect(await b.text('note.md')).toBe('edited meanwhile\n')
-  // One line for the folder, not one for each file in it.
-  expect(told(a)).toEqual([[to, expect.stringContaining(reason)]])
+  [LONG, 'segment too long'],
+] as const)
+  it.skipIf(to === LONG && !holdsLong)(
+    `keeps a folder renamed to ${to}, and goes on syncing`,
+    async () => {
+      await mv(a, 'Folder', to)
+      await writeFile(at(a, 'note.md'), 'edited meanwhile\n')
+      await settle()
+      await a.restart()
+      await settle()
+      expect(await onServer()).toEqual(ALL)
+      expect(await onDisk(b)).toEqual(FILES)
+      expect(await b.text('note.md')).toBe('edited meanwhile\n')
+      // One line for the folder, not one for each file in it.
+      expect(told(a)).toEqual([[to, expect.stringContaining(reason)]])
 
-  await mv(a, to, 'Folder')
-  await settle()
-  expect(await onServer()).toEqual(ALL)
-  expect(told(a)).toEqual([])
-})
+      await mv(a, to, 'Folder')
+      await settle()
+      expect(await onServer()).toEqual(ALL)
+      expect(told(a)).toEqual([])
+    }
+  )
 
 it('keeps a folder renamed with an edit in it, and sends a later valid name as a rename', async () => {
   await mv(a, 'Folder', ' Folder')
