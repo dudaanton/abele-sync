@@ -71,7 +71,9 @@ export class VerdictRecorder {
     op: CommitOp,
     result: CommitOpResult | undefined,
     at: number,
-    verdicts: Verdicts
+    verdicts: Verdicts,
+    /** What may cut short the reading of a file the server took as it was sent. */
+    signal: AbortSignal | null | undefined = this.opts.signal
   ): Promise<void> {
     if (result === undefined) throw new EngineError('protocol', 'an op came back without a result')
     const problem = verdicts.bad.get(at)
@@ -189,7 +191,7 @@ export class VerdictRecorder {
       if (sent === null) {
         throw new EngineError('protocol', `nothing on this disk to record for ${result.path}`)
       }
-      const observed = await this.acceptedObservation(target, sent)
+      const observed = await this.acceptedObservation(target, sent, signal ?? undefined)
       if (observed === null) await this.keepBase(op, result, previous, target)
       else
         await this.remember(
@@ -259,14 +261,18 @@ export class VerdictRecorder {
   /** Acceptance is later than the scan/upload; only a proof obtained now can
    * authorize recording its current metadata. Keep this observation through ctime
    * certification instead of reading the file a second time. */
-  private async acceptedObservation(target: string, expected: Content): Promise<FileInfo | null> {
+  private async acceptedObservation(
+    target: string,
+    expected: Content,
+    signal: AbortSignal | undefined
+  ): Promise<FileInfo | null> {
     const before = await this.fs.stat(target)
     if (before === null) return null
-    let proof = await this.fs.fingerprintAfterAcceptance?.(target, expected, this.opts.signal)
+    let proof = await this.fs.fingerprintAfterAcceptance?.(target, expected, signal)
     if (proof == null) {
       const content = (await this.fs.verifiedInstallation?.(target, expected))
         ? { sha: expected.sha, size: expected.size }
-        : await freshFingerprintFile(this.fs, target, this.hash, this.opts.signal)
+        : await freshFingerprintFile(this.fs, target, this.hash, signal)
       proof = { ...before, ...content, path: target }
     }
     if (

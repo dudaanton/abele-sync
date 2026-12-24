@@ -959,7 +959,15 @@ class Pusher {
               try {
                 if (verdicts.failures?.has(at)) throw verdicts.failures.get(at)
                 await savepoint(tx, (sub) =>
-                  recorder.withState(sub).take(op, results[at], at, verdicts)
+                  recorder.withState(sub).take(
+                    op,
+                    results[at],
+                    at,
+                    verdicts,
+                    // A stop waits for what the server has taken to be recorded: the first
+                    // answer is settled whatever comes, and the rest are left to a replay.
+                    recorded === 0 ? null : this.opts.signal
+                  )
                 )
               } catch (error) {
                 // The savepoint undid only this receipt. Commit earlier receipts,
