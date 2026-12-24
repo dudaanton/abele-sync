@@ -205,4 +205,41 @@ describe('old feed pages read again', () => {
     expect(await a.text(APP)).toBe('{"a":1}')
     await converge(a, b)
   })
+
+  it('fetch nothing deleted since when the walk itself was cut off between two pages', async () => {
+    const { vaultId, a, b, settled } = await history('replay-cut-walk')
+    const next = await takenBack(vaultId, a)
+    for (const key of next.state.metadataKeys('pull-applied:')) await next.state.setMeta(key, null)
+    const shortWalk = (device: Device, onPage: (page: number) => void = () => {}) => {
+      const manifest = device.client.manifest.bind(device.client)
+      let pages = 0
+      device.client.manifest = async (cursor) => {
+        onPage(++pages)
+        return manifest(cursor, 2)
+      }
+    }
+    shortWalk(next, (page) => {
+      if (page === 3) throw new Error('the connection went')
+    })
+    shortPages(next)
+    await next.engine.recordScope()
+    await expect(next.sync()).rejects.toThrow('the connection went')
+    expect(await next.cursor()).toBe(0)
+    await next.engine.stop()
+
+    const last = new Device(h, vaultId, a.deviceToken, 'a', { fs: a.fs, state: a.state })
+    const { touched, fetched } = watched(last)
+    const skipped = await shaOf('x\n')
+    const pages: number[] = []
+    shortWalk(last)
+    shortPages(last, (since) => pages.push(since))
+    await last.engine.recordScope()
+    await last.sync()
+    expect(pages).toContain(0)
+    expect(touched.filter((one) => !one.endsWith('Skipped/x.md'))).toEqual([])
+    expect(fetched.filter((sha) => sha !== skipped)).toEqual([])
+    expect(last.has('gone.md')).toBe(false)
+    expect(last.paths()).toEqual(settled)
+    await converge(last, b)
+  })
 })

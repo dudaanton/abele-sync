@@ -68,6 +68,9 @@ interface ManifestProgress {
   firstHeld: number | null
   heldChanges?: ChangeItem[]
   coverageComplete?: boolean
+  /** Whether a page of this walk passed over a change nothing else has on file. An earlier build
+   * did not say, and then it may have. */
+  passed?: boolean
 }
 type CachedManifestPage = ManifestResponse &
   Pick<ManifestProgress, 'heldChanges' | 'seen' | 'recheck'>
@@ -479,8 +482,8 @@ export class Puller {
     let restarts = 0,
       handledAtRestart = 0
     let rewindSince: number | null = null
-    /** Every page was read by this run; what an earlier one passed over it cannot know. */
-    let whole = true
+    /** Whether a page an earlier run read passed over a change, or may have. */
+    let passed = false
     this.walking = true
     try {
       const generation = (await this.state.getMeta?.(GENERATION_KEY)) ?? null
@@ -529,7 +532,8 @@ export class Puller {
         progress = null
       }
       if (progress !== null) {
-        whole = false
+        // Under another scope an earlier page may have left out what is wanted now.
+        passed = progress.passed !== false || progress.scope !== scope
         progress.recheck = recheck
         await this.client.rememberManifest?.([
           ...progress.page.items,
@@ -581,6 +585,7 @@ export class Puller {
         this.bootstrapContext = checkpoint
         const saveProgress = (tx: StateStore) => {
           checkpoint.firstHeld = null
+          checkpoint.passed = passed || !!this.report.noted
           return tx.setMeta?.(MANIFEST_PROGRESS, progressHeader(checkpoint))
         }
         await this.commit(async (tx) => {
@@ -690,6 +695,7 @@ export class Puller {
             seen: checkpoint.seen,
             firstHeld: this.firstHeld,
             heldChanges: [],
+            passed: passed || !!this.report.noted,
           }
           await transact(this.state, async (tx) => {
             await tx.setMeta?.(MANIFEST_PAGE_DATA, progressPage(progress!, next))
@@ -706,7 +712,7 @@ export class Puller {
     this.reached = this.heldHead !== null ? Math.min(head ?? 0, this.heldHead) : (head ?? 0)
     if (rewindSince !== null) this.reached = Math.min(this.reached, rewindSince)
     // A change passed over for a held delete is on file nowhere yet: the feed has to bring it.
-    const answered = whole && !this.report.noted
+    const answered = !passed && !this.report.noted
     const walked = answered && head !== null && this.reached < head ? head : null
     if (walked !== null || this.walked !== null) {
       this.walked = walked
