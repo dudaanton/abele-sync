@@ -232,8 +232,9 @@ export async function push(
     // has passed. Do not submit its proven leftover source as a new create.
     // The receipt check requires an untracked source (any ledger owner holds it).
     if (op.op === 'create') {
+      // One that waits is judged below with the rest: a refusal behind it is still reported.
       if (opts.retries && !opts.retries.ready(op.path, 'push', retryAttempt(op))) {
-        report.kept.push(op.path)
+        fresh.push(op)
         continue
       }
       try {
