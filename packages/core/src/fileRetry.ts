@@ -22,6 +22,8 @@ export interface WaitingFile {
   /** Durable recovery obligation; scheduling alone is never an owner. */
   owner?: string
   attempt?: string
+  /** The server will not take these bytes whatever else changes; only a new cap or an edit helps. */
+  final?: boolean
 }
 /** Bind backoff to an immutable outgoing intent, not future files at its pathname. */
 export const retryAttempt = (op: object): string => JSON.stringify(op, Object.keys(op).sort())
@@ -219,7 +221,8 @@ export class FileRetries {
     quarantine = false,
     state = this.state,
     owner?: string,
-    attempt?: string
+    attempt?: string,
+    final = false
   ): Promise<void> {
     // Multiple phases can see the same failed path in one cycle; count one attempt.
     const prior = this.rows.get(path)
@@ -242,6 +245,7 @@ export class FileRetries {
       local: error instanceof FileOperationError,
       ...((owner ?? prior?.owner) ? { owner: owner ?? prior?.owner } : {}),
       ...(attempt === undefined ? {} : { attempt }),
+      ...(final ? { final } : {}),
     }
     if (!state.setMeta || !state.metadataKeys) throw error
     const persist = async (tx: StateStore) => {

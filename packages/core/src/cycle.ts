@@ -38,6 +38,7 @@ import { recoverPendingPullWrites } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
+import { FINAL_REFUSALS } from './pushRecord.js'
 import { GENERATION_KEY, MEMBERS_KEY, RECONCILING_KEY } from './restoreGeneration.js'
 import {
   reconciliationScan,
@@ -721,7 +722,9 @@ export class SyncCycle {
           false,
           state,
           undefined,
-          retryAttempt(op)
+          retryAttempt(op),
+          // Refused for these bytes, not for a batch that was too long to read.
+          'sha' in op && code === this.refused.get(op.sha)?.code && FINAL_REFUSALS.has(code)
         )
     }
     const rejectedOps = new Set<object>()
@@ -730,6 +733,11 @@ export class SyncCycle {
       if (checkpoint) await checkpoint
       rejectedOps.add(refusal.op)
     }
+    const finals = new Map<string, string | undefined>()
+    for (const row of await this.retries.list(work))
+      if (row.final) finals.set(row.path, row.attempt)
+    /** Paths with nothing left to settle: the server has said no to the bytes they still hold. */
+    const settledNo = new Set<string>()
     for (const op of judged) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
@@ -741,15 +749,20 @@ export class SyncCycle {
             : (await state.byFileId(op.file_id))?.wirePath
       if (path !== undefined && !this.kept.has(path) && !rejectedOps.has(op))
         await this.retries.succeeded(path, 'push')
+      if (path !== undefined && finals.has(path) && finals.get(path) === retryAttempt(op))
+        settledNo.add(path)
     }
     if (reconciliation && reconciliation.phase !== 'complete') {
+      // A file over the cap is reported and stays as it is. It would keep the check open for
+      // ever, and with it every folder change and every delete of this device.
+      const open = (path: string | undefined): boolean => path === undefined || !settledNo.has(path)
       const unresolved =
-        this.retries.list().length > 0 ||
+        (await work.collect(this.retries.list(), (row) => open(row.path))).length > 0 ||
         (await this.holds.list()).length > 0 ||
-        sent.rejected.length > 0 ||
-        sent.kept.length > 0 ||
-        this.kept.size > 0 ||
-        (secondPull ?? before).held.length > 0 ||
+        (await work.collect(sent.rejected, (one) => open(one.path))).length > 0 ||
+        (await work.collect(sent.kept, open)).length > 0 ||
+        (await work.collect(this.kept, open)).length > 0 ||
+        (await work.collect((secondPull ?? before).held, (one) => open(one.path))).length > 0 ||
         this.ctx.stopping()
       reconciliation.phase = unresolved ? 'review' : 'complete'
       await transact(state, async (tx) => {
