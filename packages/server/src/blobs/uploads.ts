@@ -228,31 +228,47 @@ export class UploadManager {
     if (Number(claimed.numUpdatedRows ?? 0n) === 0) {
       throw new AbeleError('conflict', 'this upload is already being completed')
     }
-    let stored: { sha: string; size: number }
+    return this.orRelease(uploadId, async () => {
+      const stored = await this.join(uploadId, upload.sha, Number(upload.size), upload.part_size)
+      const vaultId = upload.vault_id ?? owner?.vaultId
+      const deviceId = upload.device_id ?? owner?.deviceId
+      if (vaultId === undefined || deviceId === undefined) {
+        await this.db.deleteFrom('uploads').where('id', '=', uploadId).execute()
+      } else {
+        await withVaultLock(this.db, this.dialect, vaultId, async (trx) => {
+          await this.authorizeOwner?.(trx, { vaultId, deviceId, sha: stored.sha })
+          await waitOn(trx, {
+            vaultId,
+            deviceId,
+            sha: stored.sha,
+            size: stored.size,
+            at: this.now(),
+          })
+          await trx.deleteFrom('uploads').where('id', '=', uploadId).execute()
+        })
+      }
+      await rm(this.dirFor(uploadId), { recursive: true, force: true })
+      return stored
+    })
+  }
+
+  /** Run what a claimed completion still has to do; whatever fails of it lets the claim go. */
+  private async orRelease<T>(uploadId: string, run: () => Promise<T>): Promise<T> {
     try {
-      stored = await this.join(uploadId, upload.sha, Number(upload.size), upload.part_size)
+      return await run()
     } catch (error) {
-      await this.db
-        .updateTable('uploads')
-        .set({ completing_at: null })
-        .where('id', '=', uploadId)
-        .execute()
+      try {
+        await this.db
+          .updateTable('uploads')
+          .set({ completing_at: null })
+          .where('id', '=', uploadId)
+          .execute()
+      } catch (unreleased) {
+        // The first failure is what went wrong; the claim waits for the next start.
+        console.error(`upload ${uploadId} could not be released:`, unreleased)
+      }
       throw error
     }
-
-    const vaultId = upload.vault_id ?? owner?.vaultId
-    const deviceId = upload.device_id ?? owner?.deviceId
-    if (vaultId === undefined || deviceId === undefined) {
-      await this.db.deleteFrom('uploads').where('id', '=', uploadId).execute()
-    } else {
-      await withVaultLock(this.db, this.dialect, vaultId, async (trx) => {
-        await this.authorizeOwner?.(trx, { vaultId, deviceId, sha: stored.sha })
-        await waitOn(trx, { vaultId, deviceId, sha: stored.sha, size: stored.size, at: this.now() })
-        await trx.deleteFrom('uploads').where('id', '=', uploadId).execute()
-      })
-    }
-    await rm(this.dirFor(uploadId), { recursive: true, force: true })
-    return stored
   }
 
   /**
@@ -286,9 +302,14 @@ export class UploadManager {
     const ids = interrupted ?? (await this.interruptedCompletions())
     for (const id of ids) {
       try {
-        if (!stopping()) await this.recoverCompletion(id)
+        if (!stopping()) await this.orRelease(id, () => this.recoverCompletion(id))
       } catch (error) {
-        console.error(`upload ${id} could not be recovered:`, error)
+        // Parts missing or wrong are the device's to send again, and nothing for the log.
+        if (
+          !(error instanceof AbeleError) ||
+          (error.code !== 'invalid_request' && error.code !== 'hash_mismatch')
+        )
+          console.error(`upload ${id} could not be recovered:`, error)
       } finally {
         recovering.delete(id)
       }
@@ -306,22 +327,7 @@ export class UploadManager {
     if (upload === undefined) return
     // The claim precedes hashing the parts. A shared blob from another vault
     // cannot stand in for proof that this upload supplied its own bytes.
-    try {
-      await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size, 1)
-    } catch (error) {
-      await this.db
-        .updateTable('uploads')
-        .set({ completing_at: null })
-        .where('id', '=', upload.id)
-        .execute()
-      // Parts missing or wrong are the device's to send again, and nothing for the log.
-      if (
-        error instanceof AbeleError &&
-        (error.code === 'invalid_request' || error.code === 'hash_mismatch')
-      )
-        return
-      throw error
-    }
+    await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size, 1)
     if (upload.vault_id !== null && upload.device_id !== null) {
       const { vault_id: vaultId, device_id: deviceId } = upload
       await withVaultLock(

@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises'
+import { sql } from 'kysely'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUser } from '../../src/access/tokens.js'
 import { createDb, type Dialect } from '../../src/db/connect.js'
@@ -84,6 +85,23 @@ function uploadStartup(dialect: Dialect): void {
       await started
     }
   }
+  /** The database takes no new `blob_uploads` row until it is allowed to again. */
+  const refuseEntry = async () => {
+    if (dialect === 'sqlite') {
+      await sql`create trigger no_entry before insert on blob_uploads
+        begin select raise(abort, 'no entry today'); end`.execute(server.db)
+      return
+    }
+    await sql`create function no_entry() returns trigger language plpgsql as
+      $$ begin raise exception 'no entry today'; end $$`.execute(server.db)
+    await sql`create trigger no_entry before insert on blob_uploads
+      for each row execute function no_entry()`.execute(server.db)
+  }
+  const allowEntry = () =>
+    (dialect === 'sqlite'
+      ? sql`drop trigger no_entry`
+      : sql`drop trigger no_entry on blob_uploads`
+    ).execute(server.db)
   const entitled = () => server.db.selectFrom('blob_uploads').select(['sha', 'size']).execute()
 
   it('hands the same upload back after a restart, with the parts it has', async () => {
@@ -185,6 +203,26 @@ function uploadStartup(dialect: Dialect): void {
     const again = await owner.json(`/uploads/${sha}/begin`, 'POST', { size, max_part_bytes: 1 })
     expect(again).toMatchObject({ upload_id, received: [2] })
     expect(looked.mock.calls.filter(([path]) => String(path).includes(upload_id))).toHaveLength(1)
+  })
+
+  it('hands an upload back when its bytes cannot be entered for its device', async () => {
+    const bytes = Buffer.alloc(2 * PART, 14)
+    const id = await interrupted(bytes, [0, 1])
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await refuseEntry()
+    await server.restart()
+    await vi.waitFor(() => expect(String(logged.mock.calls)).toContain('no entry today'))
+    await recovered()
+    expect(await uploads()).toEqual([{ id, completing_at: null }])
+    // The same when the device asks itself: what failed may be asked for again.
+    const complete = () =>
+      owner.request(`/uploads/${shaOf(bytes)}/${id}/complete`, 'POST', {}).then((r) => r.status)
+    expect(await complete()).toBe(500)
+    expect(await uploads()).toEqual([{ id, completing_at: null }])
+    await allowEntry()
+    expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0, 1] })
+    expect(await complete()).toBe(201)
+    expect(await uploads()).toEqual([])
   })
 
   it.skipIf(dialect !== 'pg')(
