@@ -120,3 +120,42 @@ it('waits for a collector once the completion is claimed, and holds no lock whil
   expect(said.slice(claim + 1, wait)).toEqual(['begin'])
   expect(said.slice(wait + 1, wait + 3)).toEqual(['commit', 'LOOKED FOR'])
 })
+
+it.each([true, false])(
+  'asks for no lock without a limit while recovering, parts complete=%s',
+  async (complete) => {
+    const bytes = Buffer.from('four')
+    const { sha } = await store.put(bytes)
+    const manager = uploads()
+    const { upload_id: id } = await manager.begin(sha, bytes.length)
+    const row = {
+      id,
+      sha,
+      size: 4,
+      part_size: 4,
+      completing_at: null,
+      vault_id: 'v',
+      device_id: 'd',
+    }
+    answers = (text) =>
+      /^select \* from "uploads"/.test(text)
+        ? [{ ...row, parts_received: '[]', created_at: new Date().toISOString() }]
+        : /returning/.test(text) || /^select .* from "uploads" where "completing_at"/.test(text)
+          ? [row]
+          : []
+    if (complete) await manager.putPart(id, 0, bytes)
+    const interrupted = await manager.interruptedCompletions()
+    said = []
+    await manager.recoverCompletions(interrupted)
+    const locking = said.flatMap((text, at) =>
+      /^(update|delete|insert)|advisory/.test(text) ? [at] : []
+    )
+    // Taken up, gc waited for, and then entered for its device or handed back.
+    expect(locking.length).toBeGreaterThan(2)
+    for (const at of locking) {
+      const begun = said.slice(said.lastIndexOf('begin', at), at)
+      expect(begun, said[at]).toContain("set local lock_timeout = '5s'")
+      expect(begun, said[at]).not.toContain('commit')
+    }
+  }
+)

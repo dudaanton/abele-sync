@@ -18,8 +18,8 @@ import { SEAL_OVERHEAD, type BlobStore } from './store.js'
  */
 const recovering = new Set<string>()
 
-/** How long recovery waits for a lock on Postgres before it hands the upload back instead. */
-const RECOVERY_LOCK_TIMEOUT = '5s'
+/** How long recovery, or letting a claim go, waits for a lock on Postgres before it gives up. */
+const LOCK_TIMEOUT = '5s'
 
 /**
  * Resumable uploads. A client that loses its connection halfway through a large
@@ -264,17 +264,26 @@ export class UploadManager {
       return await run()
     } catch (error) {
       try {
-        await this.db
-          .updateTable('uploads')
-          .set({ completing_at: null })
-          .where('id', '=', uploadId)
-          .execute()
+        await this.db.transaction().execute(async (trx) => {
+          await this.boundLocks(trx)
+          await trx
+            .updateTable('uploads')
+            .set({ completing_at: null })
+            .where('id', '=', uploadId)
+            .execute()
+        })
       } catch (unreleased) {
         // The first failure is what went wrong; the claim waits for the next start.
         console.error(`upload ${uploadId} could not be released:`, unreleased)
       }
       throw error
     }
+  }
+
+  /** Wait only so long for any lock this transaction asks for. SQLite's busy timeout does it there. */
+  private async boundLocks(trx: Transaction<Database>): Promise<void> {
+    if (this.dialect === 'pg')
+      await sql`set local lock_timeout = ${sql.lit(LOCK_TIMEOUT)}`.execute(trx)
   }
 
   /**
@@ -299,7 +308,8 @@ export class UploadManager {
    *
    * An upload that cannot be finished for a reason of the server's own, a full disk say, is
    * logged and released as well: its parts stay, its device can ask again, and the other uploads
-   * do not wait on it.
+   * do not wait on it. Nor do they, or a shutdown, wait on a lock somebody else keeps: every
+   * lock recovery asks for is given up on after a while.
    */
   async recoverCompletions(
     interrupted?: readonly string[],
@@ -324,17 +334,23 @@ export class UploadManager {
 
   private async recoverCompletion(id: string): Promise<void> {
     // Active from here on: the server may have been down for longer than gc lets an upload lie.
-    const upload = await this.db
-      .updateTable('uploads')
-      .set({ last_active_at: this.now().toISOString() })
-      .where('id', '=', id)
-      .where('completing_at', 'is not', null)
-      .returning(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
-      .executeTakeFirst()
+    const upload = await this.db.transaction().execute(async (trx) => {
+      await this.boundLocks(trx)
+      return trx
+        .updateTable('uploads')
+        .set({ last_active_at: this.now().toISOString() })
+        .where('id', '=', id)
+        .where('completing_at', 'is not', null)
+        .returning(['id', 'sha', 'size', 'part_size', 'vault_id', 'device_id'])
+        .executeTakeFirst()
+    })
     // Its token was revoked, or gc gave it up, while it waited its turn.
     if (upload === undefined) return
     // As in `complete`: a gc that looked before the claim is done before the bytes are looked for.
-    await this.db.transaction().execute((trx) => keepBlob(trx, upload.sha))
+    await this.db.transaction().execute(async (trx) => {
+      await this.boundLocks(trx)
+      await keepBlob(trx, upload.sha)
+    })
     // The claim precedes hashing the parts. A shared blob from another vault
     // cannot stand in for proof that this upload supplied its own bytes.
     await this.join(upload.id, upload.sha, Number(upload.size), upload.part_size, 1)
@@ -354,13 +370,13 @@ export class UploadManager {
             at: this.now(),
           })
         },
-        async (trx) => {
-          if (this.dialect === 'pg')
-            await sql`set local lock_timeout = ${sql.lit(RECOVERY_LOCK_TIMEOUT)}`.execute(trx)
-        }
+        (trx) => this.boundLocks(trx)
       )
     } else {
-      await this.db.deleteFrom('uploads').where('id', '=', upload.id).execute()
+      await this.db.transaction().execute(async (trx) => {
+        await this.boundLocks(trx)
+        await this.close(trx, upload.id)
+      })
     }
     await rm(this.dirFor(upload.id), { recursive: true, force: true })
   }

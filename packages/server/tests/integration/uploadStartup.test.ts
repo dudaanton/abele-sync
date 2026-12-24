@@ -286,6 +286,54 @@ function uploadStartup(dialect: Dialect): void {
       }
     }
   )
+
+  it.skipIf(dialect !== 'pg')(
+    'recovers the other uploads and shuts down while one of them stays locked',
+    { timeout: 90_000 },
+    async () => {
+      const stuck = Buffer.alloc(2 * PART, 16)
+      const fine = Buffer.alloc(2 * PART, 17)
+      const id = await interrupted(stuck, [0, 1])
+      const other = await interrupted(fine, [0, 1])
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const elsewhere = createDb(server.databaseUrl)
+      let letGo = () => {}
+      const held = new Promise<void>((resolve) => (letGo = resolve))
+      let locked = () => {}
+      const taken = new Promise<void>((resolve) => (locked = resolve))
+      const holding = elsewhere.db.transaction().execute(async (trx) => {
+        await sql`select id from uploads where id = ${id} for update`.execute(trx)
+        locked()
+        await held
+      })
+      try {
+        await taken
+        await server.restart()
+        await vi.waitFor(
+          async () => {
+            expect((await uploads()).map((row) => row.id)).not.toContain(other)
+            expect(String(logged.mock.calls)).toContain(`${id} could not be released`)
+          },
+          { timeout: 40_000, interval: 50 }
+        )
+        expect(String(logged.mock.calls)).toContain('lock timeout')
+        expect(await entitled()).toEqual([{ sha: shaOf(fine), size: fine.length }])
+        // It could be neither finished nor handed back, so it is still there to be recovered.
+        expect(await uploads()).toEqual([{ id, completing_at: expect.any(String) }])
+        // Stops with the lock still held, with the next recovery of it under way or not.
+        await server.restart()
+        await server.stop()
+      } finally {
+        letGo()
+        await holding
+        await elsewhere.close()
+      }
+      await server.restart()
+      await recovered()
+      expect(await uploads()).toEqual([])
+      expect((await owner.request(`/uploads/${shaOf(stuck)}`, 'HEAD')).status).toBe(200)
+    }
+  )
 }
 
 describe('upload recovery at start (sqlite)', () => uploadStartup('sqlite'))
