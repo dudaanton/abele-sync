@@ -1,4 +1,4 @@
-import { opendir } from 'node:fs/promises'
+import { opendir, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError } from '@abele/sync-protocol'
 import { sql, type Kysely, type Transaction } from 'kysely'
@@ -300,23 +300,52 @@ export async function hasWaitingEntitlement(
   return false
 }
 
+/**
+ * Remove what a write that never finished left in the store: a temporary file is renamed into
+ * place or removed by the write that made it, unless the power went first. One last written to
+ * before `cutoff` has no writer any more; a younger one may be an upload arriving now.
+ */
+export async function collectTemporaries(store: BlobStore, cutoff: Date): Promise<number> {
+  let removed = 0
+  for await (const { folder, name } of storedFiles(store)) {
+    if (TEMPORARY.test(name) && (await removeStale(join(folder, name), cutoff))) removed += 1
+  }
+  return removed
+}
+
+/** Remove a file nothing has written to since `cutoff`. False when it is younger, or gone. */
+export async function removeStale(path: string, cutoff: Date): Promise<boolean> {
+  try {
+    if ((await stat(path)).mtimeMs >= cutoff.getTime()) return false
+    await unlink(path)
+    return true
+  } catch (error) {
+    // Its write finished or gave up between the listing and here.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
 const HEX2 = /^[0-9a-f]{2}$/
 const SHA256_HEX = /^[0-9a-f]{64}$/
+/** What `BlobStore` writes a blob under before it has its name. */
+const TEMPORARY = /^[0-9a-f]{64}\.tmp-[0-9a-f]+$/
 
-/** Every sha the store holds bytes for, from its `aa/bb/<sha>` fan-out; nothing else in it. */
+/** Every sha the store holds bytes for; nothing else in it. */
 async function* storedShas(store: BlobStore): AsyncIterable<string> {
+  for await (const { name } of storedFiles(store)) if (SHA256_HEX.test(name)) yield name
+}
+
+/** Every file in the store's `aa/bb/<sha>` fan-out that is named for the folder it is in. */
+async function* storedFiles(store: BlobStore): AsyncIterable<{ folder: string; name: string }> {
   for await (const first of folders(store.dir)) {
     for await (const second of folders(join(store.dir, first))) {
-      const dir = await opendir(join(store.dir, first, second)).catch(() => null)
+      const folder = join(store.dir, first, second)
+      const dir = await opendir(folder).catch(() => null)
       if (dir === null) continue
       for await (const entry of dir) {
-        if (
-          entry.isFile() &&
-          SHA256_HEX.test(entry.name) &&
-          entry.name.startsWith(first + second)
-        ) {
-          yield entry.name
-        }
+        if (entry.isFile() && entry.name.startsWith(first + second))
+          yield { folder, name: entry.name }
       }
     }
   }

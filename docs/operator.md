@@ -109,6 +109,9 @@ server entry point does not schedule retention automatically. GC purges eligible
 vault metadata and releases blob references. Ordinary per-file trash behavior
 is unchanged.
 
+`gc` also removes temporary blob and checkpoint files that a power cut left behind,
+once nothing has written to them for a day.
+
 The steps of `gc` are independent: one that fails is logged, named in `failed`,
 and the others still run. The restore checkpoint is pruned last, so a full blob
 disk does not keep `gc` from freeing blobs. The report is printed either way, and
@@ -279,7 +282,7 @@ the equivalent objects/arrays without truncation.
 | `folders delete Work Projects/Client --yes --json`                           | `{"cursor":42,"files":3,"revoked_tokens":["c2"],"preview":{"vault":"v1","path":"Projects/Client","file_count":3}}`                                                                                                                                                     |
 | `activity --vault Work --limit 1 --json`                                     | `{"events":[{"action":"folder.delete","result":"applied","details":{"files":3,"revoked_tokens":["c2"]}}],"event_counts":{"folder.delete:applied":1},"not_recorded":["daily transfer counters record successful responses, not individual transfer event timestamps"]}` |
 | `user create --label Owner --address https://sync.example`                   | `<new encoded root token>`                                                                                                                                                                                                                                             |
-| `gc --json`                                                                  | `{"versions_removed":4,"blobs_removed":2,"unreferenced_removed":0,"uploads_swept":0,"idempotency_swept":0,"failed":[]}`                                                                                                                                                |
+| `gc --json`                                                                  | `{"versions_removed":4,"blobs_removed":2,"unreferenced_removed":0,"uploads_swept":0,"idempotency_swept":0,"temporaries_removed":0,"failed":[]}`                                                                                                                        |
 | `backup --to /backups/new-snapshot --json`                                   | `{"database":"/backups/new-snapshot/abele.db","blobs":"/backups/new-snapshot/blobs","verified":true}`                                                                                                                                                                  |
 
 An ambiguous name fails with a diagnostic such as

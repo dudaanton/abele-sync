@@ -149,6 +149,7 @@ function buildProgram(out: AdminOutput, chosen: { command: AdminCommand | null }
           out.log(`unreferenced blobs removed: ${report.unreferenced_removed}`)
           out.log(`uploads swept: ${report.uploads_swept}`)
           out.log(`idempotency keys swept: ${report.idempotency_swept}`)
+          out.log(`temporary files removed: ${report.temporaries_removed}`)
         }
         // The report is of what did come off; a scheduler still has to hear that not all of it did.
         if (report.failed.length > 0)

@@ -1,9 +1,13 @@
 import { VaultSettingsSchema, type VaultSettings } from '@abele/sync-protocol'
 import type { Kysely, Transaction } from 'kysely'
 import { purgeAfter, purgeVault } from '../access/vaultLifecycle.js'
-import { generationPath, pruneRestoreCheckpoint } from '../restoreGeneration.js'
+import {
+  collectCheckpointTemporaries,
+  generationPath,
+  pruneRestoreCheckpoint,
+} from '../restoreGeneration.js'
 import { sweepIdempotency } from './receipts.js'
-import { collectUnreferenced, hasWaitingEntitlement } from '../blobs/pending.js'
+import { collectTemporaries, collectUnreferenced, hasWaitingEntitlement } from '../blobs/pending.js'
 import { releaseRef, TOMBSTONE } from '../blobs/refs.js'
 import type { BlobStore } from '../blobs/store.js'
 import type { UploadManager } from '../blobs/uploads.js'
@@ -40,6 +44,8 @@ export interface RetentionReport {
   unreferenced_removed: number
   uploads_swept: number
   idempotency_swept: number
+  /** Temporary files a power cut or a full disk left behind. */
+  temporaries_removed: number
   /** The steps that did not finish, by name; the log has why. Empty when all of them did. */
   failed: string[]
 }
@@ -80,12 +86,15 @@ const DAY_MS = 24 * HOUR_MS
 const BLOB_GRACE_MS = HOUR_MS
 /** How long an upload nobody finished waits before its parts go. */
 const UPLOAD_GRACE_MS = 24 * HOUR_MS
+/** How long nothing may have written to a temporary file before it goes. */
+const TEMPORARY_GRACE_MS = DAY_MS
 /** `delete ... in (?)` is a bind parameter per id; large sweeps go in batches. */
 const DELETE_BATCH = 500
 
 /**
  * Sweep every vault, then the blobs that fell out of them, then the stale
- * uploads, then the idempotency keys no retry can use any more.
+ * uploads, then the idempotency keys no retry can use any more. Temporary files
+ * go before any of it: on a full disk they are room the rest may need.
  *
  * Each step stands on its own: one that fails is logged and named in the report,
  * and the rest still run, because what a later step frees may be the very thing
@@ -106,6 +115,12 @@ export async function runRetention(deps: RetentionDeps): Promise<RetentionReport
     }
   }
 
+  const temporaryCutoff = new Date(now.getTime() - TEMPORARY_GRACE_MS)
+  const temporaries_removed =
+    (await step('temporary files', () => collectTemporaries(deps.store, temporaryCutoff))) +
+    (await step('temporary checkpoints', () =>
+      collectCheckpointTemporaries(generationPath(deps.store.dir), temporaryCutoff)
+    ))
   const versions_removed = await step('history', () => sweepHistory(deps, now))
   const blobs_removed = await step('blobs', () =>
     collectBlobs(deps, new Date(now.getTime() - BLOB_GRACE_MS))
@@ -131,6 +146,7 @@ export async function runRetention(deps: RetentionDeps): Promise<RetentionReport
     unreferenced_removed,
     uploads_swept,
     idempotency_swept,
+    temporaries_removed,
     failed,
   }
 }

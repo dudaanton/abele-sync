@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, open, rename } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { mkdir, readdir, readFile, open, rename, rm } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { Mutex } from 'async-mutex'
 import type { Kysely } from 'kysely'
+import { removeStale } from './blobs/pending.js'
 import type { Database } from './db/schema.js'
 import { z } from 'zod'
 
@@ -22,20 +23,39 @@ function checkpointMutex(path: string): Mutex {
 async function saveCheckpoint(path: string, value: Checkpoint) {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.${randomUUID()}.tmp`
-  const file = await open(temporary, 'wx', 0o600)
   try {
-    await file.writeFile(JSON.stringify(value))
-    await file.sync()
-  } finally {
-    await file.close()
+    const file = await open(temporary, 'wx', 0o600)
+    try {
+      await file.writeFile(JSON.stringify(value))
+      await file.sync()
+    } finally {
+      await file.close()
+    }
+    await rename(temporary, path)
+  } catch (error) {
+    // The write is what went wrong; a temporary file that will not go must not say otherwise.
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
   }
-  await rename(temporary, path)
   const directory = await open(dirname(path), 'r')
   try {
     await directory.sync()
   } finally {
     await directory.close()
   }
+}
+
+const TEMPORARY = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/
+
+/** Remove the temporary checkpoints a power cut left beside it, last written before `cutoff`. */
+export async function collectCheckpointTemporaries(path: string, cutoff: Date): Promise<number> {
+  const prefix = `${basename(path)}.`
+  let removed = 0
+  for (const name of await readdir(dirname(path))) {
+    if (!name.startsWith(prefix) || !TEMPORARY.test(name.slice(prefix.length))) continue
+    if (await removeStale(join(dirname(path), name), cutoff)) removed += 1
+  }
+  return removed
 }
 
 /** After a legitimate removal commits, forget only missing vaults. Never advance other

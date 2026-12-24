@@ -1,4 +1,6 @@
-import { readFile, stat, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import SqliteDatabase from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createUser } from '../../src/access/tokens.js'
@@ -216,9 +218,6 @@ function gcSteps(dialect: Dialect): void {
     const all = deps()
     const stuck = shas[0]!
     all.store = new (class extends BlobStore {
-      override async delete(sha: string) {
-        return super.delete(sha)
-      }
       override pathFor(sha: string) {
         if (sha === stuck) throw new Error('this one is stuck')
         return super.pathFor(sha)
@@ -268,6 +267,58 @@ function gcSteps(dialect: Dialect): void {
       }
     }
   )
+
+  it('removes temporary files a power cut left, and only those', async () => {
+    const { sha } = await server.store.put(Buffer.from('kept'))
+    await server.db
+      .insertInto('blobs')
+      .values({
+        sha,
+        size: 4,
+        refs: 1,
+        storage_ref: server.store.pathFor(sha),
+        created_at: LONG_AGO,
+        last_referenced_at: LONG_AGO,
+      })
+      .execute()
+    const blob = server.store.pathFor(sha)
+    const old = new Date(Date.now() - 2 * DAY_MS)
+    const place = async (path: string, stale: boolean) => {
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, 'half')
+      if (stale) await utimes(path, old, old)
+      return path
+    }
+    const gone = [
+      await place(`${blob}.tmp-abcd`, true),
+      await place(`${checkpoint()}.${randomUUID()}.tmp`, true),
+    ]
+    const kept = [
+      await place(`${blob}.tmp-ef01`, false),
+      await place(`${checkpoint()}.${randomUUID()}.tmp`, false),
+      await place(join(dirname(blob), 'notes.tmp-abcd'), true),
+      await place(`${checkpoint()}.saved.tmp`, true),
+    ]
+    await utimes(blob, old, old)
+
+    const report = await runRetention(deps())
+    expect(report).toMatchObject({ temporaries_removed: 2, failed: [] })
+    const there = (path: string) =>
+      stat(path).then(
+        () => true,
+        () => false
+      )
+    for (const path of gone) expect(await there(path), path).toBe(false)
+    for (const path of [...kept, blob, checkpoint()]) expect(await there(path), path).toBe(true)
+  })
+
+  it('leaves no temporary checkpoint behind when its write fails', async () => {
+    await outdatedCheckpoint()
+    disk.full = true
+    await runRetention(deps())
+    const beside = await readdir(dirname(checkpoint()))
+    expect(beside.filter((name) => name.startsWith(`${basename(checkpoint())}.`))).toEqual([])
+  })
 }
 
 describe('gc steps (sqlite)', () => gcSteps('sqlite'))
