@@ -259,6 +259,7 @@ export function guarded<T extends { client: EngineClient; fs: FileSystem; state:
     ...opts,
     client: checking(opts.client, check, {
       commitRaw: 'commit',
+      settleDirectory: 'commit',
       syncDirectories: 'commit',
       finishPull: 'write',
       retryRefusedDirectories: 'record',
@@ -346,6 +347,7 @@ export function stoppableClient(
             )) ||
           [
             'commitRaw',
+            'settleDirectory',
             'syncDirectories',
             'finishPull',
             'settleDeparture',

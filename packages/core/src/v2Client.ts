@@ -548,6 +548,9 @@ export class V2EngineClient implements EngineClient {
       next_since: page.cursor,
     }
   }
+  settleDirectory(): Promise<void> {
+    return this.directories?.settle() ?? Promise.resolve()
+  }
   syncDirectories(): Promise<ReadonlySet<string> | undefined> {
     return this.directories?.scan() ?? Promise.resolve(undefined)
   }

@@ -88,5 +88,5 @@ leave preparation to the sync cycle.
 
 Directory journals remain separate from file publication journals.
 Directory publication is deferred during file reconciliation so a recursive operation
-cannot bypass file holds. An unresolved destructive directory journal against an advanced
-server stops with a manual-review error, preserving its protocol document unchanged.
+cannot bypass file holds. An unresolved destructive directory journal of another ledger, or of
+a version that did not record which ledger it was of, against an advanced server stops with a manual-review error, preserving its protocol document unchanged.

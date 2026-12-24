@@ -189,6 +189,8 @@ journal/checkpoint. Missing metadata methods fail explicitly.
 
 Directory commits are journaled before HTTP. An uncertain response is replayed
 with the same key and body; explicit stale-base replies allow a feed refresh.
+`v2-directory-origin` names the ledger that filed the operation, so an answer lost
+while other devices went on is asked for again before the next pull.
 A folder deleted here is never sent as a recursive delete. Its known files go as
 ordinary deletes naming the versions this device had, then the folders inside it
 and the folder itself go with `empty_only`. What another device edited or added

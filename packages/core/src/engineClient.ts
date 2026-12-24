@@ -98,6 +98,8 @@ export interface EngineClient {
     deferLocalScan?: boolean
   ): Promise<void>
   scanLocal?(fs: FileSystem, signal?: AbortSignal, changed?: ReadonlySet<string>): Promise<void>
+  /** Send this ledger's own folder operation again if its answer was lost. */
+  settleDirectory?(): Promise<void>
   /** Publish folder changes. Answers the ids of the files that went with a folder deleted here:
    * their deletes are the folder's, and it follows them on the next call. */
   syncDirectories?(): Promise<ReadonlySet<string> | undefined>

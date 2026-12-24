@@ -369,6 +369,7 @@ export class SyncCycle {
       log,
     }
     await resumeReceipts(client, fs, state, common)
+    await client.settleDirectory?.()
 
     // Read before a rescan winds the cursor back: only a device that has not joined yet joins.
     // A join a process started and did not finish is marked in the state, so a restart after

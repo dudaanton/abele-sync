@@ -14,7 +14,7 @@ import { refusedName } from './unsyncable.js'
 import { StagedChanges } from './defer.js'
 import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
-import { authoredJournal } from './journalOrigin.js'
+import { authoredDirectory, authoredJournal } from './journalOrigin.js'
 import { wentWithFolder } from './v2Directories.js'
 import { scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
 import { retentionSnapshot } from './removalRetention.js'
@@ -759,12 +759,14 @@ export async function reconciliationScan(
   let active = reconciliation !== null && reconciliation.phase !== 'complete'
   const directoryDocument = await state.getMeta?.('v2-directories')
   const pendingDirectory = directoryDocument
-    ? (JSON.parse(directoryDocument) as { pending?: { op?: { op?: string } } }).pending
+    ? (JSON.parse(directoryDocument) as { pending?: { key?: string; op?: { op?: string } } })
+        .pending
     : undefined
   if (
     pendingDirectory &&
     ['delete_directory', 'move_directory'].includes(pendingDirectory.op?.op ?? '') &&
-    (active || head > comparisonCursor)
+    (active || head > comparisonCursor) &&
+    !(await authoredDirectory(state, pendingDirectory.key, comparisonCursor))
   ) {
     if (!active)
       await requestReconciliation(state, 'possible restored destructive directory journal')

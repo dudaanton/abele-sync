@@ -2,6 +2,7 @@ import { hostPathRefusal, assertHostPath, HostPathAdmissionError } from './pathA
 import { ScanWork, parents, scanScheduling, type ScanScheduling } from './scanWork.js'
 import { replayAuthority } from './replayAuthority.js'
 import { transact } from './stateTransaction.js'
+import { authoredDirectory, markDirectoryOrigin } from './journalOrigin.js'
 import { GENERATION_KEY } from './restoreGeneration.js'
 import { PUSH_BATCH_LIMITS } from './pushBatches.js'
 import { checkCancellation } from './cancellation.js'
@@ -641,6 +642,166 @@ export class V2Directories {
     return leaving.size > 0 ? leaving : undefined
   }
 
+  /** Whether the refusal says that a folder sent as empty is not, which is then dealt with. */
+  private async emptyRefusal(
+    doc: Document,
+    pending: NonNullable<Document['pending']>,
+    error: Refusal
+  ): Promise<boolean> {
+    const op = pending.op
+    if (!('empty_only' in op) || !op.empty_only || error.code !== 'conflict') return false
+    const source = doc.directories.find((dir) => dir.file_id === op.file_id)
+    if (op.op === 'delete_directory' && source && this.fs.mkdir) {
+      delete doc.pending
+      await this.save(doc)
+      await this.putBack([source])
+      return true
+    }
+    for (const path of [source?.path, op.op === 'move_directory' ? op.to_path : undefined]) {
+      if (path === undefined) continue
+      this.refuse(doc, path, error, 'push')
+      doc.refused!.find((row) => row.path === path)!.evidence = true
+      doc.refused!.find((row) => row.path === path)!.source = source?.path
+    }
+    delete doc.pending
+    await this.save(doc)
+    return true
+  }
+
+  /** Send the pending operation and record what the server made of it; false when it is not in. */
+  private async record(doc: Document, pending: NonNullable<Document['pending']>): Promise<boolean> {
+    this.signal?.throwIfAborted()
+    let result: CommitOpResult
+    try {
+      result = (await this.commit([pending.op], pending.key))[0]!
+    } catch (error) {
+      if (error instanceof AbeleError && (await this.emptyRefusal(doc, pending, error)))
+        return false
+      // Only a definitive validator rejection retires the immutable request.
+      // Network failures and uncertain outcomes keep the original key and bytes.
+      if (pending.op.op === 'mkdir' && itemRefusal(error) && error.code !== 'forbidden') {
+        this.refuse(doc, pending.op.path, error, 'push')
+        delete doc.pending
+        await this.save(doc)
+        return false
+      }
+      if (!(error instanceof AbeleError) || error.code !== 'invalid_path') throw error
+      delete doc.pending
+      await this.save(doc)
+      return false
+    }
+    // The server answer resolves the immutable request, not a newer local
+    // directory baseline received while that request was awaiting settlement.
+    const latest = await this.read()
+    if (latest.pending?.key !== pending.key) return false
+    Object.assign(doc, latest)
+    if (result.status === 'rejected') {
+      if (await this.emptyRefusal(doc, pending, result)) return false
+      if (pending.op.op === 'mkdir' && refusalCodes.has(result.code)) {
+        this.refuse(doc, pending.op.path, result, 'push')
+        delete doc.pending
+        await this.save(doc)
+        return false
+      }
+      delete doc.pending
+      await this.save(doc)
+      if (
+        result.code === 'not_found' ||
+        result.code === 'invalid_request' ||
+        result.code === 'invalid_path'
+      )
+        return false
+      throw new AbeleError(result.code, `${result.message}: ${JSON.stringify(pending.op)}`)
+    }
+    const current = doc.directories.find((directory) => directory.file_id === result.file_id)
+    const identity = (d: typeof current) =>
+      d ? { fileId: d.file_id, versionId: d.version_id } : null
+    const expected =
+      pending.op.op === 'mkdir'
+        ? null
+        : 'base_version_id' in pending.op
+          ? { fileId: result.file_id, versionId: pending.op.base_version_id }
+          : null
+    const sameBase = replayAuthority(
+      result.file_id,
+      expected,
+      identity(current),
+      identity(
+        doc.directories.find(
+          (d) =>
+            d.file_id !== result.file_id &&
+            (this.fs.pathKey?.(d.path) ?? caseKey(d.path)) ===
+              (this.fs.pathKey?.(result.path) ?? caseKey(result.path))
+        ) ?? current
+      )
+    )
+    if (
+      current?.version_id === result.version_id ||
+      !sameBase ||
+      (current === undefined && (await this.state.getCursor()) > result.seq)
+    ) {
+      delete doc.pending
+      await this.save(doc)
+      return false
+    }
+    if (pending.op.op === 'delete_directory') {
+      doc.directories = doc.directories.filter((d) => d.file_id !== result.file_id)
+    } else {
+      doc.directories = doc.directories.filter((d) => d.file_id !== result.file_id)
+      // Descendant versions are supplied by the following feed; don't send stale bases.
+      if (pending.op.op === 'move_directory' && current)
+        for (const child of doc.directories)
+          if (child.path.startsWith(current.path + '/'))
+            child.path = result.path + child.path.slice(current.path.length)
+      doc.directories.push({
+        file_id: result.file_id,
+        version_id: result.version_id,
+        path: result.path,
+        kind: 'directory',
+        mtime: result.mtime,
+        identity: pending.identity,
+        localPath: pending.localPath ?? result.path,
+      })
+    }
+    delete doc.pending
+    await this.save(doc)
+    return true
+  }
+
+  /**
+   * Put a folder rename or delete whose answer was lost through before anything else: under its
+   * own key, so the server answers what it answered or does it now. Left pending, it would look
+   * like one of a restored profile as soon as the server has moved on.
+   */
+  async settle(): Promise<void> {
+    if (!this.fs.listDirectories) return
+    const doc = await this.read()
+    const { pending } = doc
+    if (!pending || pending.op.op === 'mkdir') return
+    if (!(await authoredDirectory(this.state, pending.key, await this.state.getCursor()))) return
+    const path = this.pendingPath(doc)
+    if (path && (await LocalPaths.forPath(this.fs, path, this.state)).blocked(path)) return
+    await this.record(doc, pending)
+  }
+
+  /** Where on this disk the pending operation is about, if that is known. */
+  private pendingPath(doc: Document): string | undefined {
+    const op = doc.pending?.op
+    if (op?.op === 'mkdir') return op.path
+    if (op?.op === 'move_directory') return op.to_path
+    if (!op || !('file_id' in op)) return undefined
+    return doc.directories.find((d) => d.file_id === op.file_id)?.path
+  }
+
+  /** File an operation before it is sent, with which ledger it is of. */
+  private async begin(doc: Document, pending: NonNullable<Document['pending']>) {
+    doc.pending = pending
+    await transact(this.state, async (tx) => {
+      await markDirectoryOrigin(tx, pending.key)
+      await this.save(doc, tx)
+    })
+  }
+
   private async publish(leaving: Set<string>): Promise<void> {
     if (!this.fs.listDirectories) return
     let doc = await this.read()
@@ -656,14 +817,7 @@ export class V2Directories {
     const beforeReplay = await LocalPaths.read(this.fs, this.state)
     if (doc.pending) {
       const op = doc.pending.op
-      const path =
-        op.op === 'mkdir'
-          ? op.path
-          : op.op === 'move_directory'
-            ? op.to_path
-            : 'file_id' in op
-              ? doc.directories.find((d) => d.file_id === op.file_id)?.path
-              : undefined
+      const path = this.pendingPath(doc)
       if (path && beforeReplay.blocked(path)) return
       if (
         path &&
@@ -676,122 +830,10 @@ export class V2Directories {
         return
       }
     }
-    const emptyRefusal = async (pending: NonNullable<Document['pending']>, error: Refusal) => {
-      const op = pending.op
-      if (!('empty_only' in op) || !op.empty_only || error.code !== 'conflict') return false
-      const source = doc.directories.find((dir) => dir.file_id === op.file_id)
-      if (op.op === 'delete_directory' && source && this.fs.mkdir) {
-        delete doc.pending
-        await this.save(doc)
-        await this.putBack([source])
-        return true
-      }
-      for (const path of [source?.path, op.op === 'move_directory' ? op.to_path : undefined]) {
-        if (path === undefined) continue
-        this.refuse(doc, path, error, 'push')
-        doc.refused!.find((row) => row.path === path)!.evidence = true
-        doc.refused!.find((row) => row.path === path)!.source = source?.path
-      }
-      delete doc.pending
-      await this.save(doc)
-      return true
-    }
-    const record = async (pending: NonNullable<Document['pending']>) => {
-      this.signal?.throwIfAborted()
-      let result: CommitOpResult
-      try {
-        result = (await this.commit([pending.op], pending.key))[0]!
-      } catch (error) {
-        if (error instanceof AbeleError && (await emptyRefusal(pending, error))) return false
-        // Only a definitive validator rejection retires the immutable request.
-        // Network failures and uncertain outcomes keep the original key and bytes.
-        if (pending.op.op === 'mkdir' && itemRefusal(error) && error.code !== 'forbidden') {
-          this.refuse(doc, pending.op.path, error, 'push')
-          delete doc.pending
-          await this.save(doc)
-          return false
-        }
-        if (!(error instanceof AbeleError) || error.code !== 'invalid_path') throw error
-        delete doc.pending
-        await this.save(doc)
-        return false
-      }
-      // The server answer resolves the immutable request, not a newer local
-      // directory baseline received while that request was awaiting settlement.
-      const latest = await this.read()
-      if (latest.pending?.key !== pending.key) return false
-      Object.assign(doc, latest)
-      if (result.status === 'rejected') {
-        if (await emptyRefusal(pending, result)) return false
-        if (pending.op.op === 'mkdir' && refusalCodes.has(result.code)) {
-          this.refuse(doc, pending.op.path, result, 'push')
-          delete doc.pending
-          await this.save(doc)
-          return false
-        }
-        delete doc.pending
-        await this.save(doc)
-        if (
-          result.code === 'not_found' ||
-          result.code === 'invalid_request' ||
-          result.code === 'invalid_path'
-        )
-          return false
-        throw new AbeleError(result.code, `${result.message}: ${JSON.stringify(pending.op)}`)
-      }
-      const current = doc.directories.find((directory) => directory.file_id === result.file_id)
-      const identity = (d: typeof current) =>
-        d ? { fileId: d.file_id, versionId: d.version_id } : null
-      const expected =
-        pending.op.op === 'mkdir'
-          ? null
-          : 'base_version_id' in pending.op
-            ? { fileId: result.file_id, versionId: pending.op.base_version_id }
-            : null
-      const sameBase = replayAuthority(
-        result.file_id,
-        expected,
-        identity(current),
-        identity(
-          doc.directories.find(
-            (d) =>
-              d.file_id !== result.file_id &&
-              (this.fs.pathKey?.(d.path) ?? caseKey(d.path)) ===
-                (this.fs.pathKey?.(result.path) ?? caseKey(result.path))
-          ) ?? current
-        )
-      )
-      if (
-        current?.version_id === result.version_id ||
-        !sameBase ||
-        (current === undefined && (await this.state.getCursor()) > result.seq)
-      ) {
-        delete doc.pending
-        await this.save(doc)
-        return false
-      }
-      if (pending.op.op === 'delete_directory') {
-        doc.directories = doc.directories.filter((d) => d.file_id !== result.file_id)
-      } else {
-        doc.directories = doc.directories.filter((d) => d.file_id !== result.file_id)
-        doc.directories.push({
-          file_id: result.file_id,
-          version_id: result.version_id,
-          path: result.path,
-          kind: 'directory',
-          mtime: result.mtime,
-          identity: pending.identity,
-          localPath: pending.localPath ?? result.path,
-        })
-      }
-      delete doc.pending
-      await this.save(doc)
-      return true
-    }
     const pending = doc.pending
     if (
       pending &&
-      !(await record(pending)) &&
+      !(await this.record(doc, pending)) &&
       !(pending.op.op === 'mkdir' && this.refusalFor(pending.op.path))
     )
       return
@@ -1117,22 +1159,16 @@ export class V2Directories {
             base_version_id: old.version_id,
             empty_only: true as const,
           }
-      doc.pending = {
+      const pending = {
         key: crypto.randomUUID(),
         op,
         identity: moved?.identity ?? old.identity,
         localPath: moved?.path ?? old.localPath ?? old.path,
       }
-      await this.save(doc)
-      if (!(await record(doc.pending))) return
-      // Descendant versions are supplied by the following feed; don't send stale bases.
-      if (moved) {
-        for (const child of doc.directories) {
-          await work.step()
-          if (child.path.startsWith(old.path + '/'))
-            child.path = wirePath(moved.path) + child.path.slice(old.path.length)
-        }
-      } else doc.directories = doc.directories.filter((d) => !d.path.startsWith(old.path + '/'))
+      await this.begin(doc, pending)
+      if (!(await this.record(doc, pending))) return
+      if (moved) continue
+      doc.directories = doc.directories.filter((d) => !d.path.startsWith(old.path + '/'))
       await this.save(doc)
     }
     const published = new Set(doc.directories.map((dir) => dir.path))
@@ -1148,7 +1184,7 @@ export class V2Directories {
         localPath: dir.path,
       }
       await this.save(doc)
-      await record(doc.pending)
+      await this.record(doc, doc.pending)
       if (doc.directories.some((entry) => entry.path === path)) published.add(path)
     }
   }
