@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Kysely, PostgresDialect, type PostgresPool } from 'kysely'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { collectPurgedBlobs } from '../../src/access/vaultLifecycle.js'
 import { collectUnreferenced } from '../../src/blobs/pending.js'
 import { BlobStore } from '../../src/blobs/store.js'
@@ -159,3 +159,73 @@ it.each([true, false])(
     }
   }
 )
+
+/** An upload of a device as Postgres would answer with it, whoever asks, claimed at `claim`. */
+const owned = (id: string, sha: string, claim: () => string | null) => (text: string) => {
+  const row = {
+    id,
+    sha,
+    size: 4,
+    part_size: 4,
+    parts_received: '[]',
+    created_at: new Date().toISOString(),
+    last_active_at: null,
+    vault_id: 'v',
+    device_id: 'd',
+  }
+  if (text.includes('from "spaces"')) return [{ settings: '{}' }]
+  return /^select .* from "uploads"/.test(text) ? [{ ...row, completing_at: claim() }] : []
+}
+const lockTimeout = () =>
+  Object.assign(new Error('canceling statement due to lock timeout'), { code: '55P03' })
+/** What the transaction around the statement at `at` had said before it. */
+const before = (at: number) => said.slice(said.lastIndexOf('begin', at), at)
+const VAULT_LOCK = 'select pg_advisory_xact_lock(hashtext($1))'
+
+it('holds no vault while it tries again to let go of a claim, and gives up on a locked one', async () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const at = new Date()
+  const manager = new UploadManager(db, store, join(dir, 'uploads'), 4, 100, () => at, 'pg')
+  const sha = 'a'.repeat(64)
+  const owner = { vaultId: 'v', deviceId: 'd' }
+  let claim: string | null = null
+  const isRelease = (text: string) =>
+    /^update "uploads" set "completing_at" = \$1 where "id" = \$2 and "completing_at" = /.test(text)
+  const row = owned('held', sha, () => claim)
+  answers = (text) => {
+    if (isRelease(text)) throw lockTimeout()
+    return row(text)
+  }
+  // No part was sent, so it fails; and what it claimed is locked by somebody else.
+  await expect(manager.complete('held', owner)).rejects.toMatchObject({ code: 'invalid_request' })
+  claim = at.toISOString()
+  said = []
+  await expect(manager.begin(sha, 4, owner)).rejects.toMatchObject({ code: 'quota_waiting' })
+  const tries = said.flatMap((text, index) => (isRelease(text) ? [index] : []))
+  expect(tries).toHaveLength(1)
+  expect(before(tries[0]!)).toContain("set local lock_timeout = '5s'")
+  expect(before(tries[0]!)).not.toContain(VAULT_LOCK)
+  expect(said[tries[0]! + 1]).toBe('rollback')
+  expect(String(logged.mock.calls)).toContain('held could still not be released')
+  logged.mockRestore()
+})
+
+it.each([
+  ['hand back', 4],
+  ['replace', 3],
+])('gives up on an upload it is to %s when somebody keeps it locked', async (_name, size) => {
+  const sha = 'b'.repeat(64)
+  const row = owned('locked', sha, () => null)
+  answers = (text) => {
+    if (/^(update|delete from) "uploads"/.test(text)) throw lockTimeout()
+    return row(text)
+  }
+  await expect(uploads().begin(sha, size, { vaultId: 'v', deviceId: 'd' })).rejects.toMatchObject({
+    code: 'quota_waiting',
+  })
+  const locking = said.findIndex((text) => /^(update|delete from) "uploads"/.test(text))
+  // The wait for the vault itself is a queue of requests, and is not cut short.
+  const steps = before(locking)
+  expect(steps.indexOf(VAULT_LOCK)).toBeGreaterThan(-1)
+  expect(steps.indexOf("set local lock_timeout = '5s'")).toBeGreaterThan(steps.indexOf(VAULT_LOCK))
+})

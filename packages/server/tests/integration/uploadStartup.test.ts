@@ -444,18 +444,27 @@ function uploadStartup(dialect: Dialect): void {
     await refuseRelease()
     expect((await complete(bytes, id)).status).toBe(500)
     await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
-    const own = (await uploads())[0]!.completing_at
-    expect(own).not.toBeNull()
+    expect(await uploads()).toEqual([{ id, completing_at: expect.any(String) }])
     await allowEntry()
     await allowRelease()
-    // Claimed by another since: not the claim that is remembered.
-    await server.db.updateTable('uploads').set({ completing_at: LONG_AGO }).execute()
-    await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
-    expect(await uploads()).toEqual([{ id, completing_at: LONG_AGO }])
-    await server.db.updateTable('uploads').set({ completing_at: own }).execute()
     expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0, 1] })
     expect((await complete(bytes, id)).status).toBe(201)
     expect(await entitled()).toEqual([{ sha: shaOf(bytes), size: bytes.length }])
+  })
+
+  it('lets go of no claim made after the one it could not release', async () => {
+    const bytes = Buffer.alloc(2 * PART, 30)
+    const id = await sent(bytes)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await refuseEntry()
+    await refuseRelease()
+    expect((await complete(bytes, id)).status).toBe(500)
+    await allowEntry()
+    await allowRelease()
+    await server.db.updateTable('uploads').set({ completing_at: LONG_AGO }).execute()
+    for (let asked = 0; asked < 2; asked++)
+      await expect(begin(bytes)).rejects.toMatchObject({ status: 409, code: 'quota_waiting' })
+    expect(await uploads()).toEqual([{ id, completing_at: LONG_AGO }])
   })
 
   it.each([
@@ -605,6 +614,57 @@ function uploadStartup(dialect: Dialect): void {
       await recovered()
       expect(await uploads()).toEqual([])
       expect((await owner.request(`/uploads/${shaOf(stuck)}`, 'HEAD')).status).toBe(200)
+    }
+  )
+
+  it.skipIf(dialect !== 'pg')(
+    'serves the rest of the vault while a claim it could not release stays locked',
+    { timeout: 90_000 },
+    async () => {
+      const bytes = Buffer.alloc(2 * PART, 28)
+      const id = await sent(bytes)
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      await refuseEntry()
+      await refuseRelease()
+      expect((await complete(bytes, id)).status).toBe(500)
+      await allowEntry()
+      await allowRelease()
+      const elsewhere = createDb(server.databaseUrl)
+      let letGo = () => {}
+      const held = new Promise<void>((resolve) => (letGo = resolve))
+      let locked = () => {}
+      const taken = new Promise<void>((resolve) => (locked = resolve))
+      const holding = elsewhere.db.transaction().execute(async (trx) => {
+        await sql`select id from uploads where id = ${id} for update`.execute(trx)
+        locked()
+        await held
+      })
+      try {
+        await taken
+        let answered = false
+        const asked = expect(begin(bytes).finally(() => (answered = true))).rejects.toMatchObject({
+          status: 409,
+          code: 'quota_waiting',
+        })
+        // It is waiting for the row by now, and another upload into the same vault is let in.
+        await vi.waitFor(
+          async () => {
+            const waiting = await sql`select 1 from pg_stat_activity
+              where datname = current_database() and wait_event_type = 'Lock'`.execute(server.db)
+            expect(waiting.rows).toHaveLength(1)
+          },
+          { timeout: 4000, interval: 20 }
+        )
+        expect(await begin(Buffer.alloc(2 * PART, 29))).toMatchObject({ received: [] })
+        expect(answered).toBe(false)
+        await asked
+        expect(String(logged.mock.calls)).toContain('lock timeout')
+      } finally {
+        letGo()
+        await holding
+        await elsewhere.close()
+      }
+      expect(await begin(bytes)).toMatchObject({ upload_id: id, received: [0, 1] })
     }
   )
 }

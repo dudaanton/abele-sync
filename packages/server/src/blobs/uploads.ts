@@ -25,8 +25,10 @@ export interface Claim {
  */
 const unreleased = new Map<string, string>()
 
-/** How long recovery, or letting a claim go, waits for a lock on Postgres before it gives up. */
+/** How long an upload somebody keeps locked is waited for on Postgres, and any lock of recovery. */
 const LOCK_TIMEOUT = '5s'
+/** What Postgres says when that time is up. */
+const LOCK_NOT_AVAILABLE = '55P03'
 
 /**
  * Resumable uploads. A client that loses its connection halfway through a large
@@ -108,7 +110,10 @@ export class UploadManager {
     if (owner === undefined) {
       await this.db.insertInto('uploads').values(row).execute()
     } else {
+      await this.retryReleases(owner, sha)
       const result = await withVaultLock(this.db, this.dialect, owner.vaultId, async (trx) => {
+        // The vault is had by now. An upload somebody keeps locked is not waited for with it.
+        await this.boundLocks(trx)
         await this.authorizeOwner?.(trx, owner)
         const settings = await getVaultSettings({ db: trx }, owner.vaultId)
         if (size > settings.max_file_bytes)
@@ -121,8 +126,7 @@ export class UploadManager {
           .where('sha', '=', sha)
           .execute()
         for (const upload of own) {
-          if (upload.completing_at !== null && !(await this.takeBack(trx, upload)))
-            throw stillFinishing()
+          if (upload.completing_at !== null) throw stillFinishing()
         }
         // Re-open the same upload after a client restart rather than discarding the bytes it
         // already sent. An upload of another size is replaced under the same vault lock.
@@ -158,6 +162,10 @@ export class UploadManager {
         await hasRoom(trx, owner.vaultId, sha, size, this.authorizeOwner === undefined)
         await trx.insertInto('uploads').values(row).execute()
         return { same: null, replaced: ids }
+      }).catch((error: unknown) => {
+        throw (error as { code?: unknown } | null)?.code === LOCK_NOT_AVAILABLE
+          ? stillFinishing()
+          : error
       })
       if (result.same !== null) {
         const existing = result.same
@@ -182,30 +190,47 @@ export class UploadManager {
     }
   }
 
-  /** Try again to let go of a claim this process could not release. Any other claim is not ours. */
-  private async takeBack(
-    trx: Transaction<Database>,
-    upload: { id: string; completing_at: string | null }
-  ): Promise<boolean> {
-    const at = unreleased.get(upload.id)
-    if (at === undefined || at !== upload.completing_at) return false
-    try {
-      return await this.release(trx, { id: upload.id, at })
-    } catch (error) {
-      console.error(`upload ${upload.id} could still not be released:`, error)
-      return false
+  /**
+   * Try again to let go of the claims this process could not release on a device's uploads of
+   * `sha`. On its own, before the vault is asked for: whoever keeps such an upload locked is
+   * waited for by its own device, and by nobody else in the vault.
+   */
+  private async retryReleases(owner: UploadOwner, sha: string): Promise<void> {
+    if (unreleased.size === 0) return
+    const own = await this.db
+      .selectFrom('uploads')
+      .select('id')
+      .where('vault_id', '=', owner.vaultId)
+      .where('device_id', '=', owner.deviceId)
+      .where('sha', '=', sha)
+      .execute()
+    for (const { id } of own) {
+      const at = unreleased.get(id)
+      if (at === undefined) continue
+      try {
+        await this.release({ id, at })
+      } catch (error) {
+        // Still claimed, so `begin` answers to ask again; the next one tries once more.
+        console.error(`upload ${id} could still not be released:`, error)
+      }
     }
   }
 
-  /** Let go of this very claim. False when it is gone, or the upload is claimed by another now. */
-  private async release(trx: Transaction<Database>, claim: Claim): Promise<boolean> {
-    const released = await trx
-      .updateTable('uploads')
-      .set({ completing_at: null })
-      .where('id', '=', claim.id)
-      .where('completing_at', '=', claim.at)
-      .executeTakeFirst()
-    return Number(released.numUpdatedRows) > 0
+  /**
+   * Let go of this very claim, and of no other the upload may have by now. Remembered as not
+   * released until the database has said that it is.
+   */
+  private async release(claim: Claim): Promise<void> {
+    await this.db.transaction().execute(async (trx) => {
+      await this.boundLocks(trx)
+      await trx
+        .updateTable('uploads')
+        .set({ completing_at: null })
+        .where('id', '=', claim.id)
+        .where('completing_at', '=', claim.at)
+        .execute()
+    })
+    if (unreleased.get(claim.id) === claim.at) unreleased.delete(claim.id)
   }
 
   /**
@@ -312,10 +337,7 @@ export class UploadManager {
       return await run()
     } catch (error) {
       try {
-        await this.db.transaction().execute(async (trx) => {
-          await this.boundLocks(trx)
-          await this.release(trx, claim)
-        })
+        await this.release(claim)
       } catch (failure) {
         // The first failure is what went wrong; the claim waits for `begin`, or the next start.
         unreleased.set(claim.id, claim.at)
@@ -404,6 +426,8 @@ export class UploadManager {
         vaultId,
         async (trx) => {
           // Revoked meanwhile, its token is owed nothing; still good, it can complete this itself.
+          // Asked of the token's first item, not the one it was sent for: no column says which.
+          // With several items the wrong one may answer, and at worst the device completes it.
           await this.authorizeOwner?.(trx, { vaultId, deviceId, sha: upload.sha })
           await this.close(trx, claim)
           await waitOn(trx, {
