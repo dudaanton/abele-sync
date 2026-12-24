@@ -11,6 +11,9 @@ interface Applied {
   absent: boolean
 }
 
+export const generationOf = async (state: StateStore): Promise<string | null> =>
+  (await state.getMeta?.(GENERATION_KEY)) ?? null
+
 /** Baseline evidence, not another cursor or work queue. A pinned cursor can replay
  * old pages after a later version landed. Opaque version ids alone cannot order them. */
 export async function olderPull(
@@ -30,10 +33,12 @@ export async function olderPull(
     typeof applied.absent !== 'boolean'
   )
     throw new EngineError('io', 'invalid pull application evidence')
+  // The generation is asked for last: most events are of what is on record already, and a first
+  // upload gets every one of its own files back this way.
   return (
-    applied.generation === ((await state.getMeta?.(GENERATION_KEY)) ?? null) &&
     change.seq < applied.seq &&
-    (applied.absent ? entry === null : entry?.versionId === applied.version)
+    (applied.absent ? entry === null : entry?.versionId === applied.version) &&
+    applied.generation === (await generationOf(state))
   )
 }
 
@@ -61,7 +66,9 @@ export async function recordWalk(state: StateStore, head: number | null): Promis
 /** The ledger already names this version: no older event of the file may undo it. */
 export async function recordKnown(
   state: StateStore,
-  item: Pick<ChangeItem, 'file_id' | 'version_id' | 'seq'>
+  item: Pick<ChangeItem, 'file_id' | 'version_id' | 'seq'>,
+  /** The server generation, from a caller that read it once for a whole batch. */
+  generation?: string | null
 ): Promise<void> {
   if ((await state.byFileId(item.file_id))?.versionId !== item.version_id) return
   const raw = await state.getMeta?.(pullHistoryKey(item.file_id))
@@ -71,23 +78,25 @@ export async function recordKnown(
       applied.version === item.version_id &&
       applied.seq >= item.seq &&
       !applied.absent &&
-      applied.generation === ((await state.getMeta?.(GENERATION_KEY)) ?? null)
+      applied.generation === (generation === undefined ? await generationOf(state) : generation)
     )
       return
   }
-  await recordPull(state, item)
+  await recordPull(state, item, false, generation)
 }
 
 /** Publish only in the same transaction as its ledger outcome. */
 export async function recordPull(
   state: StateStore,
   change: Pick<ChangeItem, 'file_id' | 'version_id' | 'seq'>,
-  absent = false
+  absent = false,
+  /** As in `recordKnown`. */
+  generation?: string | null
 ): Promise<void> {
   await state.setMeta?.(
     pullHistoryKey(change.file_id),
     JSON.stringify({
-      generation: (await state.getMeta?.(GENERATION_KEY)) ?? null,
+      generation: generation === undefined ? await generationOf(state) : generation,
       seq: change.seq,
       version: change.version_id,
       absent,

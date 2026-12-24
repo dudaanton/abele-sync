@@ -15,7 +15,7 @@ import { inTheWay, sentBy, type Content, type PushDisk } from './pushDisk.js'
 import type { PushReport, Refusal, ResumeOptions } from './pusher.js'
 import type { Aside, Verdicts } from './pushVerdicts.js'
 import type { StateEntry, StateStore } from './state.js'
-import { recordKnown, recordPull } from './pullHistory.js'
+import { generationOf, recordKnown, recordPull } from './pullHistory.js'
 import { rejectedOp } from './pushRefusal.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
 
@@ -40,9 +40,12 @@ export class VerdictRecorder {
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly refused: Map<string, Refusal>,
     private readonly disk: PushDisk,
-    private readonly scan?: ScanResult
+    private readonly scan?: ScanResult,
+    /** What is read once for all the answers recorded in one transaction. */
+    private readonly batch?: { generation?: string | null }
   ) {}
 
+  /** For one transaction, or for a savepoint inside the one this recorder is already for. */
   withState(state: StateStore): VerdictRecorder {
     return new VerdictRecorder(
       this.fs,
@@ -52,7 +55,8 @@ export class VerdictRecorder {
       this.hash,
       this.refused,
       this.disk.withState(state),
-      this.scan
+      this.scan,
+      this.batch ?? {}
     )
   }
 
@@ -80,9 +84,17 @@ export class VerdictRecorder {
     if (result === undefined || result.status === 'rejected') return
     // The feed can hand out what this answer replaced after it: a position kept back by a held
     // change, or put back to 0, reads the old events again.
-    if (await this.state.byFileId(result.file_id)) await recordKnown(this.state, result)
+    if (await this.state.byFileId(result.file_id))
+      await recordKnown(this.state, result, await this.generation())
     else if (op.op === 'delete' && result.status === 'applied')
-      await recordPull(this.state, result, true)
+      await recordPull(this.state, result, true, await this.generation())
+  }
+
+  /** The server generation: it does not change within the transaction a batch is recorded in. */
+  private async generation(): Promise<string | null> {
+    if (this.batch === undefined) return generationOf(this.state)
+    if (this.batch.generation === undefined) this.batch.generation = await generationOf(this.state)
+    return this.batch.generation
   }
 
   private async carry(
