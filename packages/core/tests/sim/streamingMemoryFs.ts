@@ -155,7 +155,8 @@ export class MemoryStreamingFS {
       assertUnchanged: async () => {
         await this.point('source.assertUnchanged')
         if ((await sha256(await this.read(path))) !== (await sha256(bytes)))
-          throw new Error('source changed')
+          // As a real disk's adapter says it.
+          throw new EngineError('conflict', 'source changed')
       },
       close: async () => {
         await this.point('source.close')

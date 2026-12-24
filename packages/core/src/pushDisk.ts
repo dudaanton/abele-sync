@@ -5,7 +5,13 @@ import { pathOccupant } from './pathOccupant.js'
 import { EngineError } from './errors.js'
 import { assertHostPath } from './pathAdmission.js'
 import { touchesDeferred } from './defer.js'
-import { freshFingerprintFile, type FileSystem, type ConditionalFileOperation } from './fs.js'
+import {
+  changedUnderRead,
+  freshFingerprintFile,
+  proveAgain,
+  type FileSystem,
+  type ConditionalFileOperation,
+} from './fs.js'
 import type { ResumeOptions } from './pusher.js'
 import type { StateEntry, StateStore } from './state.js'
 import { resolveLocalFile } from './localPaths.js'
@@ -87,8 +93,9 @@ export class PushDisk {
     if (sent === null || have.size !== sent.size || have.mtime !== sent.mtime) return false
     // A negative holds() read is not replacement authority. Preserved/rounded
     // metadata cannot prove that the bytes still match the submitted operation.
-    const fingerprint = await freshFingerprintFile(this.fs, file, this.hash)
-    if (fingerprint.size !== sent.size || fingerprint.sha !== sent.sha) return false
+    const fingerprint = await this.proof(file)
+    if (fingerprint === null || fingerprint.size !== sent.size || fingerprint.sha !== sent.sha)
+      return false
     const after = await this.fs.stat(file)
     return after !== null && after.size === have.size && after.mtime === have.mtime
   }
@@ -192,9 +199,9 @@ export class PushDisk {
     expected: Content
   ): Promise<boolean> {
     if (old.size !== there.size || old.mtime !== there.mtime) return false
-    const a = await freshFingerprintFile(this.fs, from, this.hash)
-    const b = await freshFingerprintFile(this.fs, to, this.hash)
-    if (a.size !== b.size || a.sha !== b.sha) return false
+    const a = await this.proof(from)
+    const b = await this.proof(to)
+    if (a === null || b === null || a.size !== b.size || a.sha !== b.sha) return false
     try {
       return await this.effect({ path: from, expected, effect: { kind: 'move', to } })
     } catch (error) {
@@ -269,6 +276,16 @@ export class PushDisk {
   /** Whether the file at `path` is already the bytes named. */
   async holds(path: string, sha: string): Promise<boolean> {
     if ((await this.fs.stat(path)) === null) return false
-    return (await freshFingerprintFile(this.fs, path, this.hash)).sha === sha
+    return (await this.proof(path))?.sha === sha
+  }
+
+  /** The file's bytes, read now; null while somebody is saving it, which proves nothing. */
+  private async proof(path: string): Promise<{ size: number; sha: string } | null> {
+    try {
+      return await proveAgain(() => freshFingerprintFile(this.fs, path, this.hash))
+    } catch (error) {
+      if (changedUnderRead(error)) return null
+      throw error
+    }
   }
 }

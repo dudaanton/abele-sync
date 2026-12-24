@@ -255,6 +255,23 @@ export async function freshFingerprintFile(
   return { size: bytes.length, sha: await hash(bytes) }
 }
 
+/** Whether a proof failed because the file was written to while it was read. */
+export const changedUnderRead = (error: unknown): boolean =>
+  error instanceof EngineError && error.code === 'conflict'
+
+/**
+ * A proof of a file somebody may be saving at this moment. One change under the read says only
+ * that the bytes may differ, so it is read once more; a file still changing then throws.
+ */
+export async function proveAgain<T>(prove: () => Promise<T>): Promise<T> {
+  try {
+    return await prove()
+  } catch (error) {
+    if (!changedUnderRead(error)) throw error
+    return prove()
+  }
+}
+
 /** Exact installed bytes can retain their proof through a pull without readback. */
 export async function pullFingerprintFile(
   fs: FileSystem,

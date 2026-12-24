@@ -12,7 +12,7 @@ import { bytesFor, ctimeOfVerifiedIdentity, localContentSource } from './apply.j
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
-import { pullFingerprintFile } from './fs.js'
+import { changedUnderRead, proveAgain, pullFingerprintFile } from './fs.js'
 import {
   chunks,
   MAX_CHUNK_BYTES,
@@ -129,12 +129,14 @@ export class PullPlacer {
     // Metadata can be preserved by an editor (or rounded by a filesystem).
     // Never overwrite a target on that evidence alone.
     try {
-      if ((await pullFingerprintFile(this.fs, path, entry, this.hash)).sha !== entry.sha)
-        return true
+      const found = await proveAgain(() => pullFingerprintFile(this.fs, path, entry, this.hash))
+      if (found.sha !== entry.sha) return true
     } catch (error) {
       // An unproven large file without a bounded reader is local work to hold,
       // never permission to fall back to a whole-file read or overwrite it.
-      if (!(error instanceof EngineError && error.code === 'io')) throw error
+      // So is a file being saved right now.
+      if (!changedUnderRead(error) && !(error instanceof EngineError && error.code === 'io'))
+        throw error
       return true
     }
     if (path !== entry.path && (await this.fs.stat(entry.path)) !== null) {
@@ -149,9 +151,10 @@ export class PullPlacer {
 
   private async proof(path: string, expected: { sha: string; size: number }) {
     try {
-      return await pullFingerprintFile(this.fs, path, expected, this.hash)
+      return await proveAgain(() => pullFingerprintFile(this.fs, path, expected, this.hash))
     } catch (error) {
-      if (error instanceof EngineError && error.code === 'io') return null
+      if (changedUnderRead(error) || (error instanceof EngineError && error.code === 'io'))
+        return null
       throw error
     }
   }
