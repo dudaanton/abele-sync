@@ -11,7 +11,7 @@ import { pathOccupant } from './pathOccupant.js'
 import { hasStoredDirectoryRefusals } from './v2Directories.js'
 import { placementRefusal } from './placementRefusal.js'
 import { hostPathRefusal } from './pathAdmission.js'
-import { olderPull, recordPull } from './pullHistory.js'
+import { olderPull, recordKnown, recordPull, recordWalk, walkedHead } from './pullHistory.js'
 import { transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { captureDepartures, dispatchDepartures } from './departureSettlement.js'
@@ -235,6 +235,8 @@ export class Puller {
    * it, and the scan has that to send.
    */
   private readonly confirm: Set<string>
+  /** Where the last finished walk stood, while the feed is still read from before it. */
+  private walked: number | null = null
   private bootstrapContext: ManifestProgress | null = null
   /** Set while the manifest is walked. */
   private walking = false
@@ -312,6 +314,11 @@ export class Puller {
             mtime: change.mtime ?? 0,
           }))
       )
+    }
+    this.walked = await walkedHead(this.state)
+    if (this.walked !== null && this.report.cursor >= this.walked) {
+      this.walked = null
+      await recordWalk(this.state, null)
     }
     const checkpoint = await this.state.getMeta?.(MANIFEST_PROGRESS)
     if (this.report.cursor === 0 && this.opts.protectMissing) {
@@ -469,6 +476,8 @@ export class Puller {
     let restarts = 0,
       handledAtRestart = 0
     let rewindSince: number | null = null
+    /** Every page was read by this run; what an earlier one passed over it cannot know. */
+    let whole = true
     this.walking = true
     try {
       const generation = (await this.state.getMeta?.(GENERATION_KEY)) ?? null
@@ -517,6 +526,7 @@ export class Puller {
         progress = null
       }
       if (progress !== null) {
+        whole = false
         progress.recheck = recheck
         await this.client.rememberManifest?.([
           ...progress.page.items,
@@ -612,7 +622,18 @@ export class Puller {
         for (const item of page.items) handled.add(identity(item))
         checkpoint.heldChanges = []
         checkpoint.seen = [...this.seen].filter((id) => this.confirm.has(id))
+        // The feed will be read again from before this walk: whatever is here as the server has
+        // it is put on record, or an old event would take its place until a later page.
+        const replayed = rewindSince !== null || this.heldHead !== null
         await this.commit(async (tx) => {
+          if (replayed) {
+            const work = new ScanWork(scanScheduling(this.state))
+            for (const item of page.items) {
+              const pause = work.step()
+              if (pause) await pause
+              await recordKnown(tx, item)
+            }
+          }
           await tx.setMeta?.(MANIFEST_PAGE_DATA, progressPage(checkpoint, page))
           await saveProgress(tx)
         })
@@ -681,6 +702,13 @@ export class Puller {
     // have been resolved (notably by a deletion absent from the live manifest).
     this.reached = this.heldHead !== null ? Math.min(head ?? 0, this.heldHead) : (head ?? 0)
     if (rewindSince !== null) this.reached = Math.min(this.reached, rewindSince)
+    // A change passed over for a held delete is on file nowhere yet: the feed has to bring it.
+    const answered = whole && !this.report.noted
+    const walked = answered && head !== null && this.reached < head ? head : null
+    if (walked !== null || this.walked !== null) {
+      this.walked = walked
+      await transact(this.state, (tx) => recordWalk(tx, walked))
+    }
     await this.save()
   }
 
@@ -692,7 +720,7 @@ export class Puller {
       this.feedCache = null
       this.latestSnapshot = page.complete
       this.coverage = page.firsts
-      await this.page(page.items, async (change) => {
+      await this.page(await this.unwalked(page.items), async (change) => {
         this.reached = Math.max(this.reached, change.seq)
         await this.save()
       })
@@ -701,6 +729,34 @@ export class Puller {
       await this.save()
       if (page.complete) return
     }
+  }
+
+  /**
+   * Without the old events of files that are not here and that a finished walk did not bring:
+   * they were deleted since, and would be fetched only to go again on a later page.
+   */
+  private async unwalked(changes: ChangeItem[]): Promise<ChangeItem[]> {
+    const walked = this.walked
+    if (walked === null) return changes
+    const news: ChangeItem[] = []
+    const work = new ScanWork(scanScheduling(this.state))
+    for (const change of changes) {
+      const pause = work.step()
+      if (pause) await pause
+      if (
+        change.seq > walked ||
+        change.op === 'delete' ||
+        change.sha === null ||
+        this.isNoted(change, null) ||
+        (await this.state.byFileId(change.file_id)) !== null
+      )
+        news.push(change)
+      else {
+        this.seen.add(change.file_id)
+        this.report.skipped++
+      }
+    }
+    return news
   }
 
   private async readFeed(since: number): Promise<{
@@ -1366,6 +1422,7 @@ export class Puller {
         if (this.passedOver(change)) continue
         const entry = await this.state.byFileId(change.file_id)
         if (entry?.versionId === change.version_id || entry?.sha === sha) continue
+        if (await olderPull(this.state, change, entry)) continue
         if (this.isDirty(change, entry)) continue
         if (entry !== null && (await this.placer.edited(entry))) continue
         if (

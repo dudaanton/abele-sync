@@ -15,6 +15,7 @@ import { inTheWay, sentBy, type Content, type PushDisk } from './pushDisk.js'
 import type { PushReport, Refusal, ResumeOptions } from './pusher.js'
 import type { Aside, Verdicts } from './pushVerdicts.js'
 import type { StateEntry, StateStore } from './state.js'
+import { recordKnown, recordPull } from './pullHistory.js'
 import { rejectedOp } from './pushRefusal.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
 
@@ -74,6 +75,22 @@ export class VerdictRecorder {
     verdicts: Verdicts,
     /** Record what the server took even when a stop cuts short the reading of the file. */
     evenStopped = false
+  ): Promise<void> {
+    await this.carry(op, result, at, verdicts, evenStopped)
+    if (result === undefined || result.status === 'rejected') return
+    // The feed can hand out what this answer replaced after it: a position kept back by a held
+    // change, or put back to 0, reads the old events again.
+    if (await this.state.byFileId(result.file_id)) await recordKnown(this.state, result)
+    else if (op.op === 'delete' && result.status === 'applied')
+      await recordPull(this.state, result, true)
+  }
+
+  private async carry(
+    op: CommitOp,
+    result: CommitOpResult | undefined,
+    at: number,
+    verdicts: Verdicts,
+    evenStopped: boolean
   ): Promise<void> {
     if (result === undefined) throw new EngineError('protocol', 'an op came back without a result')
     const problem = verdicts.bad.get(at)
