@@ -3,6 +3,7 @@ import { selectiveDefaults } from '../legacy/index.js'
 import { serverHarness, type Harness } from '../helpers/harness.js'
 import { Device, converge } from '../helpers/device.js'
 import { shaOf } from '../helpers/seed.js'
+import { APP, CONFIG } from '../helpers/deferPair.js'
 
 /**
  * The feed read again from an old position. The server hands out every event it ever had, a page
@@ -172,5 +173,36 @@ describe('old feed pages read again', () => {
     expect(await next.text('gone.md')).toBe('back again\n')
     expect(next.has('other 1.md')).toBe(false)
     await converge(next, b)
+  })
+
+  it('do not take a restored settings file out of what waits for the host', async () => {
+    const { vaultId } = await h.vault(account, 'replay-deferred')
+    const token = async (device: string) => (await h.device(account, vaultId, device)).deviceToken
+    const b = new Device(h, vaultId, await token('b'), 'b')
+    const a = new Device(h, vaultId, await token('a'), 'a', { defer: CONFIG })
+    await b.write(APP, '{"a":1}')
+    await b.write('note.md', 'one\n')
+    await b.sync()
+    const { items } = await b.client.manifest(null)
+    const { file_id: fileId } = items.find((item) => item.path === APP)!
+    await a.sync()
+    expect((await a.engine.deferred()).map(({ op, path }) => [op, path])).toEqual([['create', APP]])
+    await b.rm(APP)
+    await b.sync()
+    for (const n of [0, 1, 2]) {
+      await b.write(`other ${n}.md`, `other ${n}\n`)
+      await b.sync()
+    }
+    await b.client.restoreDeleted(fileId)
+    await b.sync()
+    expect(await b.text(APP)).toBe('{"a":1}')
+
+    const pages: number[] = []
+    shortPages(a, (since) => pages.push(since))
+    await a.rescan()
+    expect(pages.length).toBeGreaterThan(2)
+    await a.engine.applyDeferred()
+    expect(await a.text(APP)).toBe('{"a":1}')
+    await converge(a, b)
   })
 })

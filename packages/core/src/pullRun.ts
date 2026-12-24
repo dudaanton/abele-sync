@@ -34,7 +34,7 @@ import {
   shaIndex,
 } from './apply.js'
 import type { EngineClient } from './engineClient.js'
-import { deferredSource, stageFrom, touchesDeferred, type Staged } from './defer.js'
+import { deferredSource, readStaged, stageFrom, touchesDeferred, type Staged } from './defer.js'
 import type { FileSystem } from './fs.js'
 import { changedUnderRead, freshFingerprintFile, proveAgain } from './fs.js'
 import { sha256 } from './hash.js'
@@ -146,6 +146,9 @@ const DEFAULT_CONCURRENCY = 4
 const downloads = (change: ChangeItem): number =>
   change.op === 'delete' || change.sha === null ? 0 : (change.size ?? 0)
 
+/** What the version of a delete the feed never carried starts with. */
+const GONE = 'gone:'
+
 /**
  * A delete the feed never carried: a file back in scope that the manifest walk found gone from
  * the server (`PullOptions.recheck`), as a change to stage. Its version is none the server ever
@@ -161,7 +164,7 @@ function goneFrom(entry: StateEntry, seq: number): ChangeItem {
     sha: null,
     size: null,
     mtime: null,
-    version_id: `gone:${entry.versionId}`,
+    version_id: GONE + entry.versionId,
     kind: 'settings',
     actor: { kind: 'system', id: 'manifest', name: 'the server' },
     at: '',
@@ -720,7 +723,7 @@ export class Puller {
       this.feedCache = null
       this.latestSnapshot = page.complete
       this.coverage = page.firsts
-      await this.page(await this.unwalked(page.items), async (change) => {
+      await this.page(await this.unwalked(await this.undecided(page.items)), async (change) => {
         this.reached = Math.max(this.reached, change.seq)
         await this.save()
       })
@@ -729,6 +732,29 @@ export class Puller {
       await this.save()
       if (page.complete) return
     }
+  }
+
+  /**
+   * Without the events older than what already waits for the host about the same file: taken, one
+   * would replace it, and the walk that staged the newer one may be all that brings it. A delete
+   * a walk inferred is no event of the server's, and bars none.
+   */
+  private async undecided(changes: ChangeItem[]): Promise<ChangeItem[]> {
+    if (this.opts.defer === undefined) return changes
+    const work = new ScanWork(scanScheduling(this.state))
+    const waiting = new Map<string, number>()
+    for (const { file_id, seq, version_id } of await readStaged(this.state)) {
+      const pause = work.step()
+      if (pause) await pause
+      if (!version_id.startsWith(GONE)) waiting.set(file_id, seq)
+    }
+    if (waiting.size === 0) return changes
+    return work.collect(changes, (change) => {
+      if (change.seq >= (waiting.get(change.file_id) ?? 0)) return true
+      this.seen.add(change.file_id)
+      this.report.skipped++
+      return false
+    })
   }
 
   /**
