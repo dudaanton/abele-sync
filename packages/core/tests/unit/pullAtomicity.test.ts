@@ -289,7 +289,9 @@ it.each([1, 2])(
     // Saved once, it is read again and is the same file. Still being saved, it proves
     // nothing: the change waits for the host, and the disk is left alone.
     expect(opened).toBeGreaterThanOrEqual(2)
-    expect((await staged.list()).map((one) => one.path)).toEqual(saves === 1 ? [] : ['old.bin'])
+    expect((await staged.list()).map((one) => one.change.path)).toEqual(
+      saves === 1 ? [] : ['old.bin']
+    )
     expect(await f.state.getCursor()).toBe(2)
     expect(await fs.read('old.bin')).toEqual(f.b)
   }
