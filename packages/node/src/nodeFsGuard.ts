@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync, rmSync } from 'node:fs'
 import { lstat, mkdir } from 'node:fs/promises'
+import { platform } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { EngineError } from '@abele/sync-core'
 
@@ -25,8 +26,33 @@ import { EngineError } from '@abele/sync-core'
  * can still land outside.
  */
 export function absoluteIn(base: string, path: string): string {
+  return absolute(base, path, (name) => name.includes('\\'))
+}
+
+/**
+ * The same for a file that is only looked at: listed, asked for its stat or read.
+ *
+ * Off Windows a backslash is a letter of a name, and a file somebody gave such a name has to be
+ * told from the others, so there it is taken as it is spelled; the folders above it are looked
+ * at all the same. Nothing is written, moved or removed under such a name (`absoluteIn`), and
+ * one that also begins with a dot, like `..\escape.md`, stays refused: hidden names are no
+ * business of the engine's, and that spelling is a way out wherever a backslash divides.
+ */
+export function observedIn(base: string, path: string): string {
+  return absolute(base, path, isUnreadableName)
+}
+
+/** Whether `observedIn` refuses this name for the backslash in it. */
+export const isUnreadableName = (name: string): boolean =>
+  name.includes('\\') && (name.startsWith('.') || sep === '\\' || platform() === 'win32')
+
+function absolute(base: string, path: string, refused: (name: string) => boolean): string {
   const segments = path.split('/')
-  if (path === '' || path.startsWith('/') || segments.some(isTraversal)) {
+  if (
+    path === '' ||
+    path.startsWith('/') ||
+    segments.some((name) => isTraversal(name) || refused(name))
+  ) {
     throw new EngineError('io', `path outside the vault: ${path}`)
   }
   const target = join(base, ...segments)
@@ -50,8 +76,13 @@ export function absoluteIn(base: string, path: string): string {
  * The root itself may be a link (a vault opened through one is still that vault); only what
  * lies beneath it is checked.
  */
-export async function containedIn(base: string, path: string): Promise<string> {
-  const target = absoluteIn(base, path)
+export async function containedIn(
+  base: string,
+  path: string,
+  /** `observedIn` for a file that is only looked at. */
+  resolved: (base: string, path: string) => string = absoluteIn
+): Promise<string> {
+  const target = resolved(base, path)
   const folders = path.split('/').slice(0, -1)
   let current = base
   for (let i = 0; i < folders.length; i++) {
@@ -159,7 +190,7 @@ export function sweepTempFolder(folder: string | null, effectGuard: () => void =
 }
 
 const isTraversal = (segment: string): boolean =>
-  segment === '' || segment === '.' || segment === '..' || segment.includes('\\')
+  segment === '' || segment === '.' || segment === '..'
 
 export const isMissing = (cause: unknown): boolean =>
   typeof cause === 'object' &&

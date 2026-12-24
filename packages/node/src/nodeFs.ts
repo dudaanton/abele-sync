@@ -50,8 +50,10 @@ import {
 import type { ConditionalFileOperation } from '@abele/sync-core'
 import type { AtomicStage } from '@abele/sync-core'
 import {
+  absoluteIn,
   containedIn,
   isMissing,
+  observedIn,
   ownTempFolder,
   realTempFolder,
   sweepTempFolder,
@@ -127,6 +129,8 @@ export class NodeFileSystem implements FileSystem {
     if (operation.effect.kind === 'move') assertHostPath(this, operation.effect.to)
     if (operation.effect.kind === 'remove') {
       this.checkEffect()
+      // What follows looks at the file first, and more names can be looked at than removed.
+      absoluteIn(this.base, operation.path)
       if (operation.effect.retainAt) {
         assertHostPath(this, operation.effect.retainAt)
         return conditionalFile(
@@ -409,12 +413,12 @@ export class NodeFileSystem implements FileSystem {
    * reads nothing from where the link points.
    */
   async read(path: string): Promise<Uint8Array> {
-    const target = await this.contained(path)
+    const target = await this.observed(path)
     try {
       const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
       try {
         const opened = await handle.stat()
-        await this.contained(path)
+        await this.observed(path)
         const named = await lstat(target)
         if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
           throw new EngineError('conflict', `${path} changed under the read; nothing was read`)
@@ -431,7 +435,7 @@ export class NodeFileSystem implements FileSystem {
   }
 
   async openRead(path: string, expected?: SourceStamp): Promise<ChunkSource> {
-    const target = await this.contained(path)
+    const target = await this.observed(path)
     const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
     try {
       const initial = await handle.stat()
@@ -442,7 +446,7 @@ export class NodeFileSystem implements FileSystem {
         generation: `${initial.dev}:${initial.ino}:${initial.mtimeMs}:${initial.ctimeMs}`,
       }
       const assertUnchanged = async () => {
-        await this.contained(path)
+        await this.observed(path)
         const current = await lstat(target)
         const generation = `${current.dev}:${current.ino}:${current.mtimeMs}:${current.ctimeMs}`
         if (
@@ -659,7 +663,7 @@ export class NodeFileSystem implements FileSystem {
     if (!this[pathAdmission](path).allowed) return null
     let absolute
     try {
-      absolute = await this.contained(path)
+      absolute = await this.observed(path)
     } catch (cause) {
       // A file beneath a link is not one the vault holds, as the walk does not list it either.
       if (cause instanceof EngineError && cause.code === 'conflict') return null
@@ -750,6 +754,12 @@ export class NodeFileSystem implements FileSystem {
   private contained(path: string): Promise<string> {
     assertHostPath(this, path)
     return containedIn(this.base, path)
+  }
+
+  /** The same for a file that is only looked at, which may have a backslash in its name. */
+  private observed(path: string): Promise<string> {
+    assertHostPath(this, path)
+    return containedIn(this.base, path, observedIn)
   }
 
   private startWatch(cb: (paths: string[]) => void): () => void {

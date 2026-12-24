@@ -1,7 +1,7 @@
 import { appendFileSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { EngineError, type FileInfo, type FileSystem } from '@abele/sync-core'
 import { anyOf, SettlingFileSystem, type SettleableFileSystem } from '../../src/growing.js'
@@ -100,6 +100,20 @@ describe('a file that is still being written', () => {
     } finally {
       clearInterval(grow)
     }
+  })
+
+  it.skipIf(sep === '\\')('is not another one whose path its name looks like', async () => {
+    await mkdir(join(root, 'x'))
+    for (const path of ['x/y.bin', 'x\\y.bin', '..\\z.bin']) await writeFile(join(root, path), '1')
+    const disk = new NodeFileSystem(root)
+    const stable = disk.sizeStable.bind(disk)
+    disk.sizeStable = async (path) => (await stable(path)) && path !== 'x\\y.bin'
+    const fs = new SettlingFileSystem(disk)
+    await list(fs)
+    for (const path of ['x\\y.bin', '..\\z.bin']) appendFileSync(join(root, path), 'more')
+    expect(await list(fs)).toHaveLength(3)
+    expect([...fs.paths()]).toEqual(['x\\y.bin'])
+    expect(fs.ignores('x/y.bin')).toBe(false)
   })
 
   it('is forgotten once it is gone from the vault', async () => {

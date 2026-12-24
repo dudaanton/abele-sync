@@ -214,6 +214,17 @@ it('finishes a full content check with such a file on the disk', async () => {
   expect(await onDisk(b)).toEqual(FILES)
 })
 
+it('sends the delete of a file while another of its size has a backslash in its name', async () => {
+  await a.write('a.bin', 'abc')
+  await settle()
+  await writeFile(at(a, 'x\\y.bin'), 'xyz')
+  await unlink(at(a, 'a.bin'))
+  await settle()
+  expect(await onServer()).toEqual(ALL)
+  expect(await onDisk(b)).toEqual(FILES)
+  expect(told(a)).toEqual([['x\\y.bin', expect.stringContaining('forbidden character')]])
+})
+
 /**
  * Every read of a file's bytes on this device from now on, by path, but for the rolling content
  * check of tracked files: a host without an index of its own has a few of them read again at

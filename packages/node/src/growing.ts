@@ -1,6 +1,6 @@
-import { normalisePath } from '@abele/sync-protocol'
 import type { BusyPaths, FileInfo, FileSystem, PathMatcher } from '@abele/sync-core'
 import { pathAdmission } from '@abele/sync-core'
+import { isUnreadableName } from './nodeFsGuard.js'
 
 /** How many files are asked whether they have settled at once. */
 const POOL = 16
@@ -140,6 +140,8 @@ export class SettlingFileSystem implements FileSystem, BusyPaths {
     const seenWire = new Set<string>()
     const moved: Array<{ info: FileInfo; wirePath: string }> = []
     for (const info of infos) {
+      // One the disk will not even look at is never sent, finished or not.
+      if (info.path.split('/').some(isUnreadableName)) continue
       const wirePath = wireOf(info.path)
       seen.add(info.path)
       seenWire.add(wirePath)
@@ -221,11 +223,6 @@ export function anyOf(matchers: readonly PathMatcher[]): PathMatcher {
   return { ignores: (wirePath) => matchers.some((matcher) => matcher.ignores(wirePath)) }
 }
 
-/** The wire spelling of an on-disk path, or its own when the wire would not have it. */
-function wireOf(path: string): string {
-  try {
-    return normalisePath(path)
-  } catch {
-    return path
-  }
-}
+/** The wire spelling of an on-disk path. Nothing else in a listed name is put right: a backslash
+ * in one is no separator, and the file no other than the one it is. */
+const wireOf = (path: string): string => path.normalize('NFC')
