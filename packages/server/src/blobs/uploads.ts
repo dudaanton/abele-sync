@@ -442,7 +442,11 @@ export class UploadManager {
    * folder whose removal failed. Nothing can finish them, so they go.
    */
   private async sweepStrays(): Promise<void> {
-    const names = await readdir(this.tmpDir).catch(() => [] as string[])
+    const names = await readdir(this.tmpDir).catch((error: NodeJS.ErrnoException) => {
+      // Made by the first upload in parts; until then there is nothing to sweep.
+      if (error.code === 'ENOENT') return []
+      throw error
+    })
     if (names.length === 0) return
     const known = new Set(
       (await this.db.selectFrom('uploads').select('id').execute()).map((row) => row.id)

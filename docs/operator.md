@@ -116,6 +116,8 @@ The steps of `gc` are independent: one that fails is logged, named in `failed`,
 and the others still run. The restore checkpoint is pruned last, so a full blob
 disk does not keep `gc` from freeing blobs. The report is printed either way, and
 the exit code is 1 when any step did not finish; run it again once the cause is gone.
+A folder of the blob store that cannot be read counts as a step that did not finish: `gc`
+goes on with the other folders. Run it as the account the server runs as.
 
 Permanent deletion requires **both** `--now` and `--confirm-purge`, in addition
 to confirmation or `--yes`. It removes file versions, directories, tokens,

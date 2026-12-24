@@ -105,19 +105,28 @@ export async function runRetention(deps: RetentionDeps): Promise<RetentionReport
   const now = deps.now()
   const uploadCutoff = new Date(now.getTime() - UPLOAD_GRACE_MS)
   const failed: string[] = []
-  const step = async (name: string, run: () => Promise<number>): Promise<number> => {
-    try {
-      return await run()
-    } catch (error) {
+  const step = async (
+    name: string,
+    run: (incomplete: (error: unknown) => void) => Promise<number>
+  ): Promise<number> => {
+    // A step may also go on past what it could not do: what it did still counts, and it is named.
+    const incomplete = (error: unknown): void => {
       console.error(`retention could not finish with the ${name}:`, error)
-      failed.push(name)
+      if (!failed.includes(name)) failed.push(name)
+    }
+    try {
+      return await run(incomplete)
+    } catch (error) {
+      incomplete(error)
       return 0
     }
   }
 
   const temporaryCutoff = new Date(now.getTime() - TEMPORARY_GRACE_MS)
   const temporaries_removed =
-    (await step('temporary files', () => collectTemporaries(deps.store, temporaryCutoff))) +
+    (await step('temporary files', (incomplete) =>
+      collectTemporaries(deps.store, temporaryCutoff, incomplete)
+    )) +
     (await step('temporary checkpoints', () =>
       collectCheckpointTemporaries(generationPath(deps.store.dir), temporaryCutoff)
     ))
@@ -125,8 +134,8 @@ export async function runRetention(deps: RetentionDeps): Promise<RetentionReport
   const blobs_removed = await step('blobs', () =>
     collectBlobs(deps, new Date(now.getTime() - BLOB_GRACE_MS))
   )
-  const unreferenced_removed = await step('unreferenced blobs', () =>
-    collectUnreferenced(deps, uploadCutoff)
+  const unreferenced_removed = await step('unreferenced blobs', (incomplete) =>
+    collectUnreferenced(deps, uploadCutoff, incomplete)
   )
   const uploads_swept = await step('uploads', () => deps.uploads.sweep(uploadCutoff))
   const idempotency_swept = await step('idempotency keys', () =>

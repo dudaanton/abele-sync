@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import SqliteDatabase from 'better-sqlite3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -311,6 +311,33 @@ function gcSteps(dialect: Dialect): void {
     for (const path of gone) expect(await there(path), path).toBe(false)
     for (const path of [...kept, blob, checkpoint()]) expect(await there(path), path).toBe(true)
   })
+
+  it.skipIf(process.getuid?.() === 0)(
+    'names the steps that could not read a folder of the store, and frees the rest',
+    async () => {
+      const shas = []
+      for (const text of ['one', 'two', 'three'])
+        shas.push((await server.store.put(Buffer.from(text))).sha)
+      const [closed, ...open] = shas.sort()
+      const parts = join(server.config.blobDir, 'uploads')
+      await mkdir(parts, { recursive: true })
+      const folders = [dirname(server.store.pathFor(closed!)), parts]
+      try {
+        for (const folder of folders) await chmod(folder, 0o000)
+        const gc = await cli('gc', '--json')
+        expect(gc.code).toBe(1)
+        expect(JSON.parse(gc.lines.join(''))).toMatchObject({
+          unreferenced_removed: 2,
+          failed: ['temporary files', 'unreferenced blobs', 'uploads'],
+        })
+        expect(String(logged.mock.calls)).toContain('EACCES')
+        for (const sha of open) expect(await server.store.has(sha)).toBe(false)
+      } finally {
+        for (const folder of folders) await chmod(folder, 0o700)
+      }
+      expect(await runRetention(deps())).toMatchObject({ unreferenced_removed: 1, failed: [] })
+    }
+  )
 
   it('leaves no temporary checkpoint behind when its write fails', async () => {
     await outdatedCheckpoint()

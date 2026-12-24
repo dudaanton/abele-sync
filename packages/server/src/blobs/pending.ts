@@ -1,3 +1,4 @@
+import type { Dir } from 'node:fs'
 import { opendir, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AbeleError } from '@abele/sync-protocol'
@@ -199,10 +200,14 @@ export interface CollectDeps {
  * walked rather than the rows, so bytes that never had a row at all go too — an upload from
  * before this table, or a merge whose commit rolled back after its result was stored.
  */
-export async function collectUnreferenced(deps: CollectDeps, cutoff: Date): Promise<number> {
+export async function collectUnreferenced(
+  deps: CollectDeps,
+  cutoff: Date,
+  unreadable: Unreadable = refuse
+): Promise<number> {
   await deps.db.deleteFrom('blob_uploads').where('created_at', '<', cutoff.toISOString()).execute()
   let removed = 0
-  for await (const sha of storedShas(deps.store)) {
+  for await (const sha of storedShas(deps.store, unreadable)) {
     try {
       if (await removeIfUnclaimed(deps, sha, cutoff)) removed += 1
     } catch (error) {
@@ -316,9 +321,13 @@ export async function hasWaitingEntitlement(
  * place or removed by the write that made it, unless the power went first. One last written to
  * before `cutoff` has no writer any more; a younger one may be an upload arriving now.
  */
-export async function collectTemporaries(store: BlobStore, cutoff: Date): Promise<number> {
+export async function collectTemporaries(
+  store: BlobStore,
+  cutoff: Date,
+  unreadable: Unreadable = refuse
+): Promise<number> {
   let removed = 0
-  for await (const { folder, name } of storedFiles(store)) {
+  for await (const { folder, name } of storedFiles(store, unreadable)) {
     if (TEMPORARY.test(name) && (await removeStale(join(folder, name), cutoff))) removed += 1
   }
   return removed
@@ -342,17 +351,26 @@ const SHA256_HEX = /^[0-9a-f]{64}$/
 /** What `BlobStore` writes a blob under before it has its name. */
 const TEMPORARY = /^[0-9a-f]{64}\.tmp-[0-9a-f]+$/
 
+/** Told of a folder of the store that could not be read; the walk goes on past it unless it throws. */
+export type Unreadable = (error: unknown) => void
+const refuse: Unreadable = (error) => {
+  throw error
+}
+
 /** Every sha the store holds bytes for; nothing else in it. */
-async function* storedShas(store: BlobStore): AsyncIterable<string> {
-  for await (const { name } of storedFiles(store)) if (SHA256_HEX.test(name)) yield name
+async function* storedShas(store: BlobStore, unreadable: Unreadable): AsyncIterable<string> {
+  for await (const { name } of storedFiles(store, unreadable)) if (SHA256_HEX.test(name)) yield name
 }
 
 /** Every file in the store's `aa/bb/<sha>` fan-out that is named for the folder it is in. */
-async function* storedFiles(store: BlobStore): AsyncIterable<{ folder: string; name: string }> {
-  for await (const first of folders(store.dir)) {
-    for await (const second of folders(join(store.dir, first))) {
+async function* storedFiles(
+  store: BlobStore,
+  unreadable: Unreadable
+): AsyncIterable<{ folder: string; name: string }> {
+  for await (const first of folders(store.dir, unreadable)) {
+    for await (const second of folders(join(store.dir, first), unreadable)) {
       const folder = join(store.dir, first, second)
-      const dir = await opendir(folder).catch(() => null)
+      const dir = await openFolder(folder, unreadable)
       if (dir === null) continue
       for await (const entry of dir) {
         if (entry.isFile() && entry.name.startsWith(first + second))
@@ -363,10 +381,20 @@ async function* storedFiles(store: BlobStore): AsyncIterable<{ folder: string; n
 }
 
 /** The two-hex-digit folders directly under `path`. */
-async function* folders(path: string): AsyncIterable<string> {
-  const dir = await opendir(path).catch(() => null)
+async function* folders(path: string, unreadable: Unreadable): AsyncIterable<string> {
+  const dir = await openFolder(path, unreadable)
   if (dir === null) return
   for await (const entry of dir) {
     if (entry.isDirectory() && HEX2.test(entry.name)) yield entry.name
+  }
+}
+
+/** A folder to walk, or null: one that is not there holds nothing, one that will not open might. */
+async function openFolder(path: string, unreadable: Unreadable): Promise<Dir | null> {
+  try {
+    return await opendir(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unreadable(error)
+    return null
   }
 }
