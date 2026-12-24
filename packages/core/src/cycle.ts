@@ -101,6 +101,7 @@ export class SyncCycle {
    * refusals still scan local files so the push reports their pending work.
    */
   private serverCap: number | null = null
+  /** What the scans take in: the scope, less the files busy for the moment. */
   private readonly scanFilter: ScanFilter
   private readonly localDecisions = new Map<string, Map<number, boolean>>()
   private readonly scopedDecisions = new Map<string, Map<number, boolean>>()
@@ -165,7 +166,11 @@ export class SyncCycle {
             (this.serverCap !== null && size > this.serverCap) || localFilter.excluded(path, size)
         ),
     }
-    this.scanFilter = opts.client.reportSizeRefusals ? localFilter : this.filter
+    const scoped = opts.client.reportSizeRefusals ? localFilter : this.filter
+    // Asked afresh each time: a listing changes what is busy, and never what is in scope.
+    this.scanFilter = {
+      excluded: (path, size) => (opts.busy?.ignores(path) ?? false) || scoped.excluded(path, size),
+    }
     // Through the guard like every other state write.
     this.scope = new ScopeMarks(opts.state)
     this.asides = new AsideMarks(opts.state)
@@ -198,6 +203,11 @@ export class SyncCycle {
         this.rewind = true
       },
     })
+  }
+
+  /** The wire paths busy for the moment, which nothing may write over; see `BusyPaths`. */
+  busy(): Iterable<string> {
+    return this.ctx.opts.busy?.paths() ?? []
   }
 
   /** Mark the synced files this scope leaves out; see `SyncEngine.recordScope`. */
@@ -537,7 +547,7 @@ export class SyncCycle {
       this.ctx.set({ reconciliation })
     }
     this.ctx.set({ cursor: first.cursor })
-    const releasedStaged = await this.staging.tidy(protect)
+    const releasedStaged = await this.staging.tidy(await work.set(chain(protect, this.busy())))
     if (releasedStaged) invalidateInventory()
     // A walk that finished has confirmed every file back in scope, or taken it.
     if (first.bootstrapped) await this.scope.settle(scope.recheck)
@@ -923,6 +933,7 @@ export class SyncCycle {
     return have !== null && have.size === entry.size && have.mtime === entry.mtime
   }
 
+  /** One pull, over none of `dirty` and none of the files busy now. */
   private async pull(
     dirty: Set<string>,
     recheck?: Set<string>,
@@ -939,7 +950,7 @@ export class SyncCycle {
         ? {}
         : { transferBudget: this.ctx.opts.transferBudget }),
       filter: this.filter,
-      dirty,
+      dirty: await new ScanWork(scanScheduling(state)).set(chain(dirty, this.busy())),
       ...(recheck === undefined || recheck.size === 0 ? {} : { recheck }),
       ...(noted === undefined || noted.size === 0 ? {} : { noted }),
       expected: this.ctx.expected,
@@ -968,4 +979,4 @@ export class SyncCycle {
     return report
   }
 }
-import { chain, ScanWork } from './scanWork.js'
+import { chain, ScanWork, scanScheduling } from './scanWork.js'

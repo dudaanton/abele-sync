@@ -1,5 +1,5 @@
 import { normalisePath } from '@abele/sync-protocol'
-import type { FileInfo, FileSystem, PathMatcher } from '@abele/sync-core'
+import type { BusyPaths, FileInfo, FileSystem, PathMatcher } from '@abele/sync-core'
 import { pathAdmission } from '@abele/sync-core'
 
 /** How many files are asked whether they have settled at once. */
@@ -25,9 +25,11 @@ export interface SettleableFileSystem extends FileSystem {
  * So: every listing remembers what each file's size was, and a file whose size has moved
  * since the last one is asked whether it has settled — two stats a moment apart, which is
  * `sizeStable` on the adapter below. One that has not is named by `ignores`, which the
- * engine puts beside its own `isExcluded` in the scan filter: the scan sees the file, walks
- * past it and leaves the state entry it already had alone, so nothing is uploaded and
- * nothing is taken for deleted. The round after the copy finishes picks it up.
+ * engine takes as `busy` and asks beside its scan filter: the scan sees the file, walks past
+ * it and leaves the state entry it already had alone, so nothing is uploaded and nothing is
+ * taken for deleted, and the pulls write nothing over it. The round after the copy finishes
+ * picks it up. It is never part of the scope: a scope that left it out for a round would have
+ * the engine bring the file back when the person deletes it afterwards.
  *
  * A file is never asked about the first time it is seen. A first scan of a whole vault is
  * every file at once, and 200 ms each is a morning; a file being copied in right then is
@@ -41,7 +43,7 @@ export interface SettleableFileSystem extends FileSystem {
  * about them only if they have moved again, and takes them in if the copy has finished. That
  * errs towards syncing a file a round late rather than towards a scan that takes minutes.
  */
-export class SettlingFileSystem implements FileSystem, PathMatcher {
+export class SettlingFileSystem implements FileSystem, BusyPaths {
   /** On-disk path → the size the last listing left it at. */
   private readonly sizes = new Map<string, number>()
   /** Wire paths that were still moving when they were last looked at. */
@@ -125,6 +127,11 @@ export class SettlingFileSystem implements FileSystem, PathMatcher {
   /** True while the file at this wire path is still being written. */
   ignores(wirePath: string): boolean {
     return this.growing.has(wirePath)
+  }
+
+  /** Every file that was still being written when the last listing looked. */
+  paths(): Iterable<string> {
+    return this.growing
   }
 
   /** Sorts the listing into what has moved and what has not, and asks about the movers. */

@@ -149,13 +149,23 @@ function compile(line: string): Rule | null {
 }
 
 /**
- * Anything that can say a wire path is not this device's to sync right now.
- *
- * The vault's ignore file is one; the daemon composes another over it for files that are
- * still being written, so the engine takes both through the one option.
+ * Anything that can say a wire path is not this device's to sync: the vault's ignore file, and
+ * a host's rule about hidden paths beside it. A lasting choice, which the engine files as part
+ * of the device's scope; a file to be left alone only for now is `BusyPaths`.
  */
 export interface PathMatcher {
   ignores(wirePath: string): boolean
+}
+
+/**
+ * The files to leave alone for the moment, as the last listing found them: the daemon's are
+ * those still being written. A busy file is neither sent nor written over, and a change the
+ * vault has for it waits. It stays in scope: once it is no longer busy, its edit, rename or
+ * delete is one like any other.
+ */
+export interface BusyPaths extends PathMatcher {
+  /** Every wire path busy now. */
+  paths(): Iterable<string>
 }
 
 /** The rules of one ignore file, in the order they were written. */

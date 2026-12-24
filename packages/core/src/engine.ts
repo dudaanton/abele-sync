@@ -399,6 +399,7 @@ export class SyncEngine implements ExclusiveOperationPort {
         ...this.cycle.kept,
         ...this.watch.reported,
         ...this.cycle.unsettled,
+        ...this.cycle.busy(),
         ...(await this.cycle.holds.held()),
       ])
       const shown = versionIds === undefined ? null : new Set(versionIds)

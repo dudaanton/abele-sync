@@ -18,6 +18,7 @@ import {
   V2EngineClient,
   SyncEngine,
   type FileSystem,
+  type BusyPaths,
   type PathMatcher,
   type ScanFilter,
   type SelectiveSettings,
@@ -67,11 +68,13 @@ export interface NodeReplica {
   fs: SettlingFileSystem
   state: SqliteStateStore
   client: V2EngineClient
-  /** Hidden paths, the ignore file and the files still being written, as one. */
+  /** Hidden paths and the ignore file, as one: what this device never syncs. */
   ignore: PathMatcher
+  /** The files still being written, left for a later round. */
+  busy: BusyPaths
   /** `.abele-sync-ignore` as it reads, or null when the vault has none: part of the scope key. */
   ignoreText: string | null
-  /** What this device syncs at all, as `scan` asks it. */
+  /** What `scan` takes in now: what this device syncs, less the files still being written. */
   filter: ScanFilter
   recovery?: RecoveryBarrier
   fence?: EffectFence
@@ -167,7 +170,7 @@ function openConfiguredReplica(
   const ignoreText = readIgnoreText(dir)
   const rules = ignoreText === null ? null : IgnoreRules.parse(ignoreText)
   // Hidden paths first: no ignore file can bring a `.git` or a `.DS_Store` into the vault.
-  const ignore = anyOf([HIDDEN, ...(rules === null ? [] : [rules]), fs])
+  const ignore = anyOf([HIDDEN, ...(rules === null ? [] : [rules])])
   let state: SqliteStateStore
   try {
     state = SqliteStateStore.open(stateDbFile(dir, stateDir), {
@@ -212,10 +215,13 @@ function openConfiguredReplica(
       state,
       client: nodeReplicaClient(cfg, { ...ctx, fetch: fence.fetch(ctx.fetch) }),
       ignore,
+      busy: fs,
       ignoreText,
       filter: {
         excluded: (path, size) =>
-          isExcluded(path, size, cfg.selective, SCRIPTS_FOLDER) || ignore.ignores(path),
+          isExcluded(path, size, cfg.selective, SCRIPTS_FOLDER) ||
+          ignore.ignores(path) ||
+          fs.ignores(path),
       },
       fence,
       recovery: fence.recovery,
@@ -360,6 +366,7 @@ export function buildNodeEngine(
     selective: vault.cfg.selective,
     ...(vault.defer ? { defer: vault.defer } : {}),
     ignore: vault.ignore,
+    busy: vault.busy,
     ignoreText: vault.ignoreText,
     fallbackMs: opts.fallbackMs,
     ...(vault.cfg.joinPrefer === undefined ? {} : { joinPrefer: vault.cfg.joinPrefer }),

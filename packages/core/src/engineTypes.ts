@@ -4,7 +4,7 @@ import type { EngineClient } from './engineClient.js'
 import type { DeleteGuard } from './deletes.js'
 import { EngineError } from './errors.js'
 import type { FileSystem } from './fs.js'
-import type { PathMatcher } from './ignore.js'
+import type { BusyPaths, PathMatcher } from './ignore.js'
 import type { PullReport } from './puller.js'
 import type { PushReport } from './pusher.js'
 import type { CaseCollision } from './scanner.js'
@@ -77,6 +77,8 @@ export interface EngineOptions {
   selective: SelectiveSettings
   /** The vault's `.abele-sync-ignore`, parsed; a path it ignores is neither pushed nor pulled. */
   ignore?: PathMatcher
+  /** The files to leave alone for the moment, which are no part of the scope; see `BusyPaths`. */
+  busy?: BusyPaths
   /**
    * The text `ignore` was parsed from, or null for no ignore file. Filed with the scope the
    * out-of-scope marks were taken under, so a later engine on another scope can tell what this
