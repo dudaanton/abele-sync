@@ -34,7 +34,24 @@ const LeavingSchema = z.object({
   cursor: z.number(),
   generation: z.string().nullable(),
   folders: z.array(z.string()),
+  /** The files in them, by id: their entries go one by one while their deletes are recorded. */
+  files: z.array(z.string()).optional(),
 })
+/** What was filed of the deleted folders, unless the ledger has been put back since. */
+async function readLeaving(state: StateStore, cursor: number) {
+  const raw = await state.getMeta?.(LEAVING_KEY)
+  const saved = raw ? LeavingSchema.parse(JSON.parse(raw)) : null
+  return saved === null ||
+    cursor < saved.cursor ||
+    saved.generation !== ((await state.getMeta?.(GENERATION_KEY)) ?? null)
+    ? null
+    : saved
+}
+
+/** The files whose deletes went out with their folder, for a batch of them sent again. */
+export async function sentWithFolder(state: StateStore, cursor: number): Promise<string[]> {
+  return (await readLeaving(state, cursor))?.files ?? []
+}
 
 /**
  * Whether a missing file went with a folder this very ledger found deleted. A run cut off half
@@ -45,14 +62,8 @@ export async function wentWithFolder(
   state: StateStore,
   cursor: number
 ): Promise<(path: string) => boolean> {
-  const raw = await state.getMeta?.(LEAVING_KEY)
-  const saved = raw ? LeavingSchema.parse(JSON.parse(raw)) : null
-  if (
-    saved === null ||
-    cursor < saved.cursor ||
-    saved.generation !== ((await state.getMeta?.(GENERATION_KEY)) ?? null)
-  )
-    return () => false
+  const saved = await readLeaving(state, cursor)
+  if (saved === null) return () => false
   const folders = new Set(saved.folders)
   return (path) => {
     for (const parent of parents(path)) if (folders.has(parent)) return true
@@ -1121,7 +1132,7 @@ export class V2Directories {
         leaving.add(child.fileId)
       }
     }
-    await this.noteLeaving(folders)
+    await this.noteLeaving(folders, leaving)
     for (const { old: planned, moved, empty } of plans) {
       // record() reloads the document after each commit. Plans retain evidence,
       // never ownership of a mutable entry in that earlier document snapshot.
@@ -1189,15 +1200,16 @@ export class V2Directories {
     }
   }
 
-  /** File which folders the files that are leaving went with; see `wentWithFolder`. */
-  private async noteLeaving(folders: string[]): Promise<void> {
+  /** File which folders the files that are leaving went with, and which files those are. */
+  private async noteLeaving(folders: string[], leaving: ReadonlySet<string>): Promise<void> {
     if (folders.length === 0) {
       if ((await this.state.getMeta!(LEAVING_KEY)) !== null)
         await this.state.setMeta!(LEAVING_KEY, null)
       return
     }
     const generation = (await this.state.getMeta!(GENERATION_KEY)) ?? null
-    const saved = { cursor: await this.state.getCursor(), generation, folders }
+    const files = [...leaving]
+    const saved = { cursor: await this.state.getCursor(), generation, folders, files }
     await this.state.setMeta!(LEAVING_KEY, JSON.stringify(saved))
   }
 

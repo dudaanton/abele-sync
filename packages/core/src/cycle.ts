@@ -39,6 +39,7 @@ import { recoverOrphanStages } from './stageRecovery.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
 import { settleCopyMove } from './conflictCopy.js'
+import { sentWithFolder } from './v2Directories.js'
 import { FINAL_REFUSALS } from './pushRecord.js'
 import { GENERATION_KEY, MEMBERS_KEY, RECONCILING_KEY } from './restoreGeneration.js'
 import {
@@ -510,7 +511,12 @@ export class SyncCycle {
 
     // A batch the last run never finished recording goes first: a scan taken over it would
     // describe a disk the state does not know about yet.
-    const replayed = await resumeJournal(client, fs, state, { ...common, onCommitted: tally })
+    // The files of a deleted folder in it are as exempt as when it was first sent.
+    const exempt = await work.set(chain(passing, await sentWithFolder(state, comparisonCursor)))
+    const replayed = await resumeJournal(client, fs, state, {
+      ...common,
+      onCommitted: (ops, tx) => this.gate.tallySent(ops, exempt, tx),
+    })
     if (replayed?.reconciliationRequired) return this.cycle()
     // Receipt settlement may replace bytes before the resumed pull. Inventory
     // and persisted-hint validation must use those installed source stamps.
