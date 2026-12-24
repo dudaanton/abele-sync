@@ -206,6 +206,77 @@ describe('old feed pages read again', () => {
     await converge(a, b)
   })
 
+  /**
+   * Settings both have, changed on B and then put back as they were, with feed pages between the
+   * two. A has the vault walked again: the walk adopts the newest version, then the feed is read
+   * from before the change.
+   */
+  async function putBack(name: string, how: 'deleted' | 'edited') {
+    const { vaultId } = await h.vault(account, name)
+    const token = async (device: string) => (await h.device(account, vaultId, device)).deviceToken
+    const b = new Device(h, vaultId, await token('b'), 'b')
+    const a = new Device(h, vaultId, await token('a'), 'a', { defer: CONFIG })
+    await b.write(APP, '{"a":1}')
+    await b.write('note.md', 'one\n')
+    await b.sync()
+    await a.sync()
+    await a.engine.applyDeferred()
+    expect(await a.text(APP)).toBe('{"a":1}')
+    const { fileId, versionId } = (await a.state.get(APP))!
+    if (how === 'deleted') await b.rm(APP)
+    else await b.write(APP, '{"a":2}')
+    await b.sync()
+    const since = await b.cursor()
+    for (const n of [0, 1, 2]) {
+      await b.write(`other ${n}.md`, `other ${n}\n`)
+      await b.sync()
+    }
+    if (how === 'deleted') await b.client.restoreDeleted(fileId)
+    else await b.write(APP, '{"a":1}')
+    await b.sync()
+    const old = (await b.client.changes(0)).items.find(
+      (item) => item.file_id === fileId && item.seq > 2 && item.seq <= since
+    )!
+    const pages: number[] = []
+    shortPages(a, (from) => pages.push(from))
+    await a.rescan()
+    expect(pages.length).toBeGreaterThan(2)
+    const now = (await a.state.get(APP))!.versionId
+    expect(now).not.toBe(versionId)
+    expect(now).toBe((await b.state.get(APP))?.versionId)
+    return { a, b, old, now }
+  }
+
+  /** The settings deleted here go on the server and on the other device too. */
+  async function deletedHere(a: Device, b: Device): Promise<void> {
+    await a.rm(APP)
+    await a.sync()
+    expect((await a.client.manifest(null)).items.map((item) => item.path)).not.toContain(APP)
+    await converge(a, b)
+    expect(b.has(APP)).toBe(false)
+  }
+
+  it.each(['deleted', 'edited'] as const)(
+    'do not ask the host about settings %s once and put back since, nor lose their delete here',
+    async (how) => {
+      const { a, b } = await putBack(`replay-put-back-${how}`, how)
+      expect(await a.engine.deferred()).toEqual([])
+      expect(await a.text(APP)).toBe('{"a":1}')
+      await deletedHere(a, b)
+    }
+  )
+
+  it('let go of an old delete an earlier build filed against the restored settings', async () => {
+    const { a, b, old, now } = await putBack('replay-put-back-filed', 'deleted')
+    expect(old.op).toBe('delete')
+    await a.state.setMeta(
+      'deferred-changes',
+      JSON.stringify({ staged: [{ change: old, base: now }] })
+    )
+    expect(await a.engine.deferred()).toEqual([old])
+    await deletedHere(a, b)
+  })
+
   it('fetch nothing deleted since when the walk itself was cut off between two pages', async () => {
     const { vaultId, a, b, settled } = await history('replay-cut-walk')
     const next = await takenBack(vaultId, a)

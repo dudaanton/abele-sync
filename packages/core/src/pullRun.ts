@@ -1055,10 +1055,13 @@ export class Puller {
    * The change as the host stages it, or null when it is taken as usual: the host stages
    * nothing there, this device does not sync it, already has it, or already holds its bytes
    * where they belong — then taking it writes nothing, and only files what is already here.
+   * An event older than what is here is not staged either: it would be filed against a version
+   * that came after it, and no later event would clear it. Taking it passes over it.
    */
   private async staging(change: ChangeItem): Promise<Staged | null> {
     if (this.opts.defer === undefined) return null
     const entry = await this.state.byFileId(change.file_id)
+    if (await olderPull(this.state, change, entry)) return null
     if (this.passedOver(change)) {
       return deferredSource(this.opts.defer, change, entry) ? stageFrom(change, entry) : null
     }

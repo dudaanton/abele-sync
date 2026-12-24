@@ -10,6 +10,7 @@ import type { ExpectedWrites } from './echo.js'
 import type { FileSystem } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import { applyStaged } from './puller.js'
+import { olderPull } from './pullHistory.js'
 import type { ScanFilter } from './scanner.js'
 import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -372,7 +373,9 @@ export class Staging {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
       const entry = await state.byFileId(change.file_id)
-      if ((entry?.versionId ?? null) === base) continue
+      // At its base, it still waits — unless that base is newer than the change itself, as an
+      // earlier build could file an old event read again.
+      if ((entry?.versionId ?? null) === base && !(await olderPull(state, change, entry))) continue
       if (journal !== null && journalHas(change, entry)) continue
       superseded.push(change.file_id)
       this.ctx.log(supersededLine(change, entry, sent !== null && sentHas(change, entry)))
