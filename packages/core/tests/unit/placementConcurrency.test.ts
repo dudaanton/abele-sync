@@ -357,7 +357,7 @@ it.each(['same path', 'case alias', 'ancestor', 'identity', 'move', 'implicit mo
   }
 )
 
-it.each(['valid', 'hash', 'identity'] as const)(
+it.each(['valid', 'hash', 'identity', 'saved'] as const)(
   'reads an available small source once before direct placement (%s)',
   async (mode) => {
     const fs = new MemoryStreamingFS(new SimScheduler(61)),
@@ -391,6 +391,7 @@ it.each(['valid', 'hash', 'identity'] as const)(
         assertUnchanged: async () => {
           validations++
           if (mode === 'identity') throw new Error('source changed')
+          if (mode === 'saved') throw new EngineError('conflict', 'changed under the read')
           await validate()
         },
       }

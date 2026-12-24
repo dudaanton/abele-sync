@@ -8,7 +8,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
-import { bytesFor, ctimeOfVerifiedIdentity, localContentSource } from './apply.js'
+import { bytesFor, ctimeOfVerifiedIdentity, localContentSource, unreadableCopy } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileInfo, FileSystem, ConditionalFileOperation } from './fs.js'
@@ -962,9 +962,7 @@ export class PullPlacer {
     try {
       return await this.smallBytes(source, sha, size)
     } catch (error) {
-      checkCancellation(this.opts.signal)
-      if (error instanceof EngineError && error.code !== 'io') throw error
-      if (error instanceof Error && error.name === 'AbortError') throw error
+      unreadableCopy(error, this.opts.signal)
       this.opts.log?.(`pull: local source changed during verification: ${String(error)}`)
       return null
     }

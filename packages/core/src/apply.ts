@@ -91,6 +91,16 @@ export async function shaIndex(state: StateStore): Promise<Map<string, StateEntr
   return index
 }
 
+/**
+ * A local copy that cannot be read, or is being saved right now, is only a copy not to use:
+ * the server has the bytes. A stop or a lost claim ends the work, and is thrown on.
+ */
+export function unreadableCopy(error: unknown, signal?: AbortSignal): void {
+  checkCancellation(signal)
+  if (error instanceof EngineError && error.code !== 'io' && error.code !== 'conflict') throw error
+  if (error instanceof Error && error.name === 'AbortError') throw error
+}
+
 /** Ledger paths can disappear after an offline move or an interrupted placement.
  * Search matching sizes before asking for bytes already held elsewhere. Positive
  * hints are always verified; negative evidence expires with the pass index or
@@ -111,11 +121,6 @@ export async function localContentSource(
     pass = { candidates: 0, bytes: 0, missed: new Map(), checked: new Map() }
     reusePasses.set(local, pass)
   }
-  const candidateFailure = (error: unknown): void => {
-    checkCancellation(signal)
-    if (error instanceof EngineError && error.code !== 'io') throw error
-    if (error instanceof Error && error.name === 'AbortError') throw error
-  }
   const read = async (
     path: string,
     verify = true,
@@ -126,7 +131,7 @@ export async function localContentSource(
     try {
       info = await fs.stat(path)
     } catch (error) {
-      candidateFailure(error)
+      unreadableCopy(error, signal)
       return null
     }
     if (!info || (size !== undefined && info.size !== size)) return null
@@ -169,7 +174,7 @@ export async function localContentSource(
         hashedSnapshots.add(source)
       }
     } catch (error) {
-      candidateFailure(error)
+      unreadableCopy(error, signal)
       // The server remains authoritative when this host cannot replay locally.
       return null
     }
@@ -261,13 +266,15 @@ export async function bytesFor(
       const bytes = await checkedBytes(likely, sha, hash, size, signal)
       if (bytes !== null) return bytes
     } catch (error) {
-      checkCancellation(signal)
-      if (!(error instanceof EngineError) || (error.code !== 'io' && error.code !== 'conflict'))
-        throw error
+      unreadableCopy(error, signal)
     }
     const source = await localContentSource(fs, sha, local, hash, size, signal)
-    const bytes = source && (await checkedBytes(source, sha, hash, size, signal))
-    if (bytes !== null) return bytes
+    try {
+      const bytes = source && (await checkedBytes(source, sha, hash, size, signal))
+      if (bytes !== null) return bytes
+    } catch (error) {
+      unreadableCopy(error, signal)
+    }
   }
   return fetchChecked(client, sha, hash)
 }

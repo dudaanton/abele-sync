@@ -339,3 +339,85 @@ it('never opens a local copy without a limit where the host may read it whole', 
   expect(limits).toEqual([])
   expect(getBlob).toHaveBeenCalledOnce()
 })
+
+const native = (code: string) => (): Error => Object.assign(new Error(code), { code })
+it.each([
+  ['EIO', native('EIO')],
+  ['ENOENT', native('ENOENT')],
+  ['a save under the read', () => new EngineError('conflict', 'changed under the read')],
+] as const)('downloads when the likely copy opens and then fails with %s', async (_name, fail) => {
+  const bytes = encodeText('remote bytes'),
+    sha = await sha256(bytes)
+  for (const wanted of [bytes.length, undefined])
+    // The copy the ledger names, and one only found by looking through the disk.
+    for (const path of ['Known.md', 'Elsewhere.md']) {
+      const fs: FileSystem = new MemoryFileSystem()
+      await fs.writeAtomic(path, bytes, 1)
+      let closed = 0,
+        opened = 0
+      fs.openRead = async () => {
+        opened++
+        return {
+          size: bytes.length,
+          read: async () => {
+            throw fail()
+          },
+          assertUnchanged: async () => {},
+          close: async () => {
+            closed++
+          },
+        }
+      }
+      const entry = {
+        path: 'Known.md',
+        wirePath: 'Known.md',
+        fileId: 'f',
+        versionId: 'v',
+        sha,
+        size: bytes.length,
+        mtime: 1,
+      }
+      const getBlob = vi.fn(async () => bytes)
+      expect(await bytesFor({ getBlob }, fs, sha, new Map([[sha, entry]]), sha256, wanted)).toEqual(
+        bytes
+      )
+      expect(getBlob).toHaveBeenCalledOnce()
+      expect(opened).toBeGreaterThan(0)
+      expect(closed).toBeGreaterThanOrEqual(opened)
+    }
+})
+
+it.each([
+  ['a lost claim', 'lost'],
+  ['a stop', 'offline'],
+] as const)('does not download after %s ends the read of the likely copy', async (_name, code) => {
+  const fs: FileSystem = new MemoryFileSystem()
+  const bytes = encodeText('remote bytes'),
+    sha = await sha256(bytes)
+  await fs.writeAtomic('Known.md', bytes, 1)
+  const stop = new AbortController()
+  fs.openRead = async () => ({
+    size: bytes.length,
+    read: async () => {
+      if (code === 'lost') throw new EngineError('lost', 'claim revoked')
+      stop.abort()
+      throw native('EIO')()
+    },
+    assertUnchanged: async () => {},
+    close: async () => {},
+  })
+  const entry = {
+    path: 'Known.md',
+    wirePath: 'Known.md',
+    fileId: 'f',
+    versionId: 'v',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+  }
+  const getBlob = vi.fn(async () => bytes)
+  await expect(
+    bytesFor({ getBlob }, fs, sha, new Map([[sha, entry]]), sha256, bytes.length, stop.signal)
+  ).rejects.toMatchObject({ code })
+  expect(getBlob).not.toHaveBeenCalled()
+})
