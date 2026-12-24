@@ -184,20 +184,20 @@ it('keeps its own text as a copy when the head is more than this device syncs', 
 
 const LONG = 'theirs, and a good deal longer\n'
 /** The same, up to the moment the text here is about to become the copy. */
-async function beforeTheCopy(): Promise<string> {
+async function beforeTheCopy(path = 'N.md'): Promise<string> {
   await start(true)
   const { engine, state } = a.connection(S).binding
   ;(engine as unknown as { opts: EngineOptions }).opts.selective.maxFileBytes = 20
-  await lose('N.md', 'deleted', async () => {
-    await a.write('N.md', 'base\n')
+  await lose(path, 'deleted', async () => {
+    await a.write(path, 'base\n')
     await a.sync(S)
     await b.sync(S)
-    await b.write('N.md', LONG)
+    await b.write(path, LONG)
     await b.sync(S)
-    await a.write('N.md', 'mine\n')
+    await a.write(path, 'mine\n')
   })
-  await refusedOnce('N.md')
-  return (await state.get('N.md'))!.fileId
+  await refusedOnce(path)
+  return (await state.get(path))!.fileId
 }
 
 it('keeps the history of a file whose move to its copy is turned down', async () => {
@@ -246,6 +246,91 @@ it.each(['before', 'after'] as const)(
     expect(Object.values(await files(a))).toEqual(['mine\n'])
     expect(Object.values(await files(b)).sort()).toEqual(['mine\n', LONG])
     expect(await b.text('N.md')).toBe(LONG)
+    await quiet()
+  }
+)
+
+/** The app closes just after the file has moved to its copy, before the entry is let go. */
+async function stoppedAfterTheMove(path: string): Promise<void> {
+  const { fs } = a
+  const conditional = fs.conditionalFile.bind(fs)
+  fs.conditionalFile = async (op) => {
+    if (op.path !== path || op.effect.kind !== 'move') return conditional(op)
+    expect(await conditional(op)).toBe(true)
+    throw new Error('the app closed')
+  }
+  await expect(a.sync(S)).rejects.toThrow('the app closed')
+  fs.conditionalFile = conditional
+  await reopened()
+}
+
+async function reopened(): Promise<void> {
+  await a.restart()
+  const { engine } = a.connection(S).binding
+  ;(engine as unknown as { opts: EngineOptions }).opts.selective.maxFileBytes = 20
+  vi.setSystemTime(Date.now() + 60_000)
+}
+
+/** The disk will not say whether a file is there, though it lists the folder; ends it when called. */
+function unanswered(path: string): () => void {
+  const { fs } = a
+  const stat = fs.stat.bind(fs)
+  fs.stat = async (name) => {
+    if (name === path) throw Object.assign(new Error(`cannot stat ${name}`), { code: 'EACCES' })
+    return stat(name)
+  }
+  return () => {
+    fs.stat = stat
+  }
+}
+
+/** The same trouble, from the moment the file has moved to its copy; the sync itself goes on. */
+async function unansweredByTheMove(path: string): Promise<() => void> {
+  const { fs } = a
+  const conditional = fs.conditionalFile.bind(fs)
+  let end: (() => void) | undefined
+  fs.conditionalFile = async (op) => {
+    if (op.path !== path || op.effect.kind !== 'move') return conditional(op)
+    expect(await conditional(op)).toBe(true)
+    end = unanswered(path)
+    return true
+  }
+  await a.sync(S)
+  fs.conditionalFile = conditional
+  return end!
+}
+
+it.each(['after a stop', 'in the same sync'] as const)(
+  'goes on syncing the rest while the disk cannot say whether a copy was made, %s',
+  async (when) => {
+    const path = 'F/N.md'
+    const fileId = await beforeTheCopy(path)
+    let answer: () => void
+    if (when === 'after a stop') {
+      await stoppedAfterTheMove(path)
+      answer = unanswered(path)
+    } else answer = await unansweredByTheMove(path)
+    // More rounds than a recovery has attempts, with the app opened again between them.
+    for (let round = 0; round < 5; round++) {
+      await a.write(`other ${round}.md`, `other ${round}\n`)
+      await a.sync(S)
+      // The file is not deleted there, and its copy is not sent as a new one yet.
+      expect((await onServer()).sort()).toEqual(
+        [path, ...Array.from({ length: round + 1 }, (_, n) => `other ${n}.md`)].sort()
+      )
+      expect((await a.connection(S).binding.state.get(path))?.fileId).toBe(fileId)
+      if (round % 2 === 1) await reopened()
+      else vi.setSystemTime(Date.now() + 600_000)
+    }
+    const waiting = await a.connection(S).binding.engine.waitingFiles()
+    expect(waiting.map((one) => one.path)).toContain(path)
+
+    answer()
+    for (const d of [a, b, a, b]) await d.sync(S)
+    const others = [0, 1, 2, 3, 4].map((n) => `other ${n}\n`)
+    expect(Object.values(await files(a)).sort()).toEqual(['mine\n', ...others].sort())
+    expect(Object.values(await files(b)).sort()).toEqual(['mine\n', LONG, ...others].sort())
+    expect(await b.text(path)).toBe(LONG)
     await quiet()
   }
 )

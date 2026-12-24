@@ -119,7 +119,7 @@ export class FileRetries {
   private async recoveryOwners(): Promise<Map<string, string>> {
     const owners = new Map<string, string>()
     const work = new ScanWork({ yieldTask: scanScheduling(this.state).yieldTask })
-    for (const prefix of ['push-receipt:', 'pull-write:', 'pull-evict:']) {
+    for (const prefix of ['push-receipt:', 'pull-write:', 'pull-evict:', 'conflict-copy-move']) {
       for (const name of (await this.state.metadataKeys?.(prefix)) ?? []) {
         const checkpoint = work.step()
         if (checkpoint) await checkpoint

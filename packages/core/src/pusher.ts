@@ -1091,7 +1091,7 @@ class Pusher {
           await moveToCopy(this.client, this.fs, this.opts.filter, source, (copy) =>
             noteCopyMove(this.state, entry, copy)
           )
-          const copy = await settleCopyMove(this.fs, this.state)
+          const copy = await settleCopyMove(this.fs, this.state, entry.fileId)
           if (copy === null) return null
           this.opts.log?.(`${said}; the text here is now ${copy}`)
           return 'moved'
@@ -1113,8 +1113,14 @@ class Pusher {
       checkCancellation(this.opts.signal)
       if (!(error instanceof ConflictCopyError) && !isFileFailure(error)) throw error
       this.opts.log?.(`push: ${wirePath}: no copy could be kept: ${(error as Error).message}`)
-      // A move that failed late may have been made all the same.
-      return (await settleCopyMove(this.fs, this.state)) === null ? null : 'moved'
+      if (entry === null) return null
+      // A move that failed late may have been made all the same. While the disk cannot say, its
+      // record stays for the next sync to finish.
+      const copy = await settleCopyMove(this.fs, this.state, entry.fileId).catch((late) => {
+        if (!isFileFailure(late)) throw late
+        return null
+      })
+      return copy === null ? null : 'moved'
     }
   }
 

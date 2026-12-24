@@ -1,5 +1,11 @@
-import { AbeleError, fitGeneratedName, type CommitOpResult } from '@abele/sync-protocol'
+import {
+  AbeleError,
+  fitGeneratedName,
+  normalisePath,
+  type CommitOpResult,
+} from '@abele/sync-protocol'
 import type { EngineClient } from './engineClient.js'
+import { isFileFailure, type FileRetries } from './fileRetry.js'
 import type { FileSystem } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
@@ -134,8 +140,12 @@ export async function moveToCopy(
   return null
 }
 
-/** The move of a synced file to its copy that is under way: which entry goes once it is made. */
+/**
+ * The move of a synced file to its copy that is under way: which entry goes once it is made. One
+ * record per file, as one whose folder cannot be read may wait for long beside the others.
+ */
 const COPY_MOVE_KEY = 'conflict-copy-move'
+const copyMoveKey = (fileId: string) => `${COPY_MOVE_KEY}:${fileId}`
 interface CopyMove {
   fileId: string
   path: string
@@ -148,7 +158,10 @@ export async function noteCopyMove(
   { fileId, path }: StateEntry,
   copy: string
 ): Promise<void> {
-  await state.setMeta?.(COPY_MOVE_KEY, JSON.stringify({ fileId, path, copy } satisfies CopyMove))
+  await state.setMeta?.(
+    copyMoveKey(fileId),
+    JSON.stringify({ fileId, path, copy } satisfies CopyMove)
+  )
 }
 
 /**
@@ -156,20 +169,58 @@ export async function noteCopyMove(
  * file still at its path keeps its entry, and with it its history. Answers the copy's path when
  * the file is there. Run again after a stop, it finishes what was filed before the stop.
  */
-export async function settleCopyMove(fs: FileSystem, state: StateStore): Promise<string | null> {
-  const raw = await state.getMeta?.(COPY_MOVE_KEY)
+export function settleCopyMove(
+  fs: FileSystem,
+  state: StateStore,
+  fileId: string
+): Promise<string | null> {
+  return settle(fs, state, copyMoveKey(fileId))
+}
+
+async function settle(fs: FileSystem, state: StateStore, key: string): Promise<string | null> {
+  const raw = await state.getMeta?.(key)
   if (raw == null) return null
   const { fileId, path, copy } = JSON.parse(raw) as CopyMove
   const ours = (await state.byFileId(fileId))?.path === path
-  const left = (await fs.stat(path)) === null
-  const moved = ours && left && (await fs.stat(copy)) !== null
+  const left = ours && (await fs.stat(path)) === null
+  const moved = left && (await fs.stat(copy)) !== null
   // At neither name, the disk may still be putting it back: that is looked at again.
-  if (ours && left && !moved) return null
+  if (left && !moved) return null
   await transact(state, async (tx) => {
     if (moved) await tx.delete(path)
-    await tx.setMeta?.(COPY_MOVE_KEY, null)
+    await tx.setMeta?.(key, null)
   })
   return moved ? copy : null
+}
+
+/**
+ * Finish every move to a copy that a stop cut off. One the disk cannot answer for now keeps its
+ * record, and both its names are left alone until it can: a scan would send the file as deleted
+ * and its copy as a new one. It is looked at again by every sync, whatever its retry says.
+ */
+export async function recoverCopyMoves(
+  fs: FileSystem,
+  state: StateStore,
+  retries: FileRetries,
+  log: (line: string) => void
+): Promise<void> {
+  const keys = (await state.metadataKeys?.(COPY_MOVE_KEY)) ?? []
+  if (!state.metadataKeys)
+    for await (const entry of state.all()) keys.push(copyMoveKey(entry.fileId))
+  for (const key of keys) {
+    const raw = await state.getMeta?.(key)
+    if (raw == null) continue
+    const { path, copy } = JSON.parse(raw) as CopyMove
+    const names = [normalisePath(path), normalisePath(copy)]
+    try {
+      const copied = await settle(fs, state, key)
+      if (copied !== null) log(`push: finished moving a file to its copy ${copied}`)
+      for (const name of names) await retries.succeeded(name, 'recovery')
+    } catch (error) {
+      if (!isFileFailure(error)) throw error
+      for (const name of names) await retries.failed(name, 'recovery', error, true, state, key)
+    }
+  }
 }
 
 /**
