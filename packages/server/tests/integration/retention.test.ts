@@ -265,9 +265,11 @@ describe('retention', () => {
       clock = days(60)
       const restored = await commit([{ op: 'restore', file_id: fileId, version_id: second }])
 
-      // p2's own row was replaced by the delete at day 40; the restore carries its bytes on.
+      // The trash offered p2 until the restore at day 60, so its own row stays for the window
+      // from there; p1 was replaced at day 20 and is gone.
       await gc(days(61))
       expect(await versionIds(fileId)).toEqual([
+        second,
         deleted.results[0].version_id,
         restored.results[0].version_id,
       ])
@@ -281,6 +283,43 @@ describe('retention', () => {
       expect(await versionIds(fileId)).toContain(next)
       expect(await t.store.has(shaOf('p3'))).toBe(true)
       await everyHeadHasItsBytes()
+    })
+
+    it('keeps what the trash held for the whole window after an offline edit revives the file', async () => {
+      const { fileId, versions } = await history('img.png', ['in the trash'])
+      clock = days(1)
+      await commit([{ op: 'delete', file_id: fileId, base_version_id: versions[0] }])
+      await gc(days(100))
+      expect(await versionIds(fileId)).toContain(versions[0])
+
+      // Until this edit the trash offered these bytes; nothing but the edit took them away.
+      const revived = await modifyAt(days(100), fileId, versions[0]!, 'edited offline')
+      await gc(later(days(100), 6 * HOUR_MS))
+      await gc(later(days(114), -HOUR_MS))
+      expect(await versionIds(fileId)).toContain(versions[0])
+      expect(await t.store.has(shaOf('in the trash'))).toBe(true)
+
+      await gc(later(days(114), HOUR_MS))
+      expect(await versionIds(fileId)).toEqual([revived])
+      expect(await t.store.has(shaOf('in the trash'))).toBe(false)
+    })
+
+    it('keeps the date a revival gives the trashed bytes when the clock was set back after it', async () => {
+      const { fileId, versions } = await history('n.md', ['in the trash'])
+      clock = days(1)
+      await commit([{ op: 'delete', file_id: fileId, base_version_id: versions[0] }])
+      const revived = await modifyAt(days(100), fileId, versions[0]!, 'edited offline')
+      clock = days(100)
+      const moved = await commit([
+        { op: 'move', file_id: fileId, base_version_id: revived, to_path: 'n.bin' },
+      ])
+      const last = await modifyAt(days(50), fileId, moved.results[0].version_id, 'dated earlier')
+
+      await gc(days(420))
+      await gc(days(464))
+      expect(await versionIds(fileId)).toContain(versions[0])
+      await gc(days(466))
+      expect(await versionIds(fileId)).toEqual([last])
     })
 
     it('never shortens a window when the clock was set back', async () => {

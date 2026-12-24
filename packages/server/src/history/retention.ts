@@ -188,9 +188,21 @@ interface VersionRow {
   retention_class: RetentionClass | null
 }
 
-/** When `next` replaced `version`. A clock set back between the two must not shorten the window. */
-const replacedBy = (version: VersionRow, next: VersionRow): string =>
-  next.created_at > version.created_at ? next.created_at : version.created_at
+/**
+ * When the versions `after` it took `version` away from the user. That is when the next one was
+ * written, but a delete takes nothing away: the trash goes on offering the bytes under it, so
+ * they are replaced only by whatever replaces the delete. The latest of the dates passed, so a
+ * clock set back between them does not shorten the window.
+ */
+function replacedBy(
+  version: VersionRow,
+  after: readonly [VersionRow, VersionRow | undefined]
+): string {
+  const [next, second] = after
+  const dates = [version.created_at, next.created_at]
+  if (next.op === 'delete' && second !== undefined) dates.push(second.created_at)
+  return dates.reduce((latest, date) => (date > latest ? date : latest))
+}
 
 /** The versions of each file, in the order they were written. */
 function historiesOf(versions: VersionRow[]): VersionRow[][] {
@@ -215,7 +227,7 @@ function replacedAt(histories: VersionRow[][]): Map<string, string> {
   for (const own of histories) {
     for (let at = 0; at + 1 < own.length; at += 1) {
       const version = own[at]!
-      replaced.set(version.id, replacedBy(version, own[at + 1]!))
+      replaced.set(version.id, replacedBy(version, [own[at + 1]!, own[at + 2]]))
     }
   }
   return replaced
@@ -223,9 +235,9 @@ function replacedAt(histories: VersionRow[][]): Map<string, string> {
 
 /**
  * The versions about to go that still say when one inside its window was replaced. With the
- * version after it swept, a window runs from the next one left; when the clock was set back
- * between the two, that one is dated earlier and the window would end early. So the version
- * after it stays for as long as the window does.
+ * versions after it swept, a window runs from the next ones left; when the clock was set back
+ * between them, those are dated earlier and the window would end early. So the versions that
+ * date it stay for as long as the window does.
  */
 function datesToKeep(
   histories: VersionRow[][],
@@ -234,8 +246,9 @@ function datesToKeep(
 ): string[] {
   const needed: string[] = []
   for (const own of histories) {
-    /** The first version after `at` that stays. */
+    /** The first two versions after `at` that stay. */
     let left: VersionRow | undefined
+    let second: VersionRow | undefined
     for (let at = own.length - 1; at >= 0; at -= 1) {
       const version = own[at]!
       const next = own[at + 1]
@@ -243,12 +256,14 @@ function datesToKeep(
       if (
         next !== undefined &&
         left !== undefined &&
-        next !== left &&
         inWindow.has(version.id) &&
-        replacedBy(version, left) < replacedBy(version, next)
+        replacedBy(version, [left, second]) < replacedBy(version, [next, own[at + 2]])
       ) {
-        needed.push(next.id)
+        for (const dating of [next, next.op === 'delete' ? own[at + 2] : undefined]) {
+          if (dating !== undefined && !keep.has(dating.id)) needed.push(dating.id)
+        }
       }
+      second = left
       left = version
     }
   }
