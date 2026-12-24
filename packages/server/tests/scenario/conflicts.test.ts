@@ -267,7 +267,9 @@ describe('conflicts: spec §6, one row at a time', () => {
     }
   })
 
-  it('move vs modify: both devices end with the new path and the new content', async () => {
+  // A device that pushes before it pulls, as this one does, has its edit carried to the new
+  // path; the engine pulls first, and keeps the edit under the old name (its own tier).
+  it('move vs modify: the moved file keeps its identity and the edit is on both devices', async () => {
     const { laptop, phone } = await pair('merge', { 'Note.md': base })
     laptop.mv('Note.md', 'Moved.md')
     await laptop.sync()

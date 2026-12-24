@@ -267,7 +267,7 @@ describe('conflicts: spec §6, one row at a time', () => {
     }
   })
 
-  it('move vs modify: both devices preserve the moved identity and the independent edit', async () => {
+  it('move vs modify: the moved file keeps its identity and the edit is on both devices', async () => {
     const { laptop, phone } = await pair('merge', { 'Note.md': base })
     await laptop.mv('Note.md', 'Moved.md')
     await laptop.sync()
