@@ -8,6 +8,8 @@ import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
 import { reconcileGeneration } from '../../src/restoreGeneration.js'
 import { pull } from '../../src/puller.js'
 import { StagedChanges } from '../../src/defer.js'
+import { EngineError } from '../../src/errors.js'
+import type { FileSystem } from '../../src/fs.js'
 import type { EngineClient } from '../../src/engineClient.js'
 
 async function fixture() {
@@ -242,6 +244,56 @@ it('D-090 retries a deferred adoption read failure without staging or advancing'
   expect(await staged.list()).toEqual([])
   expect(await f.state.getCursor()).toBe(2)
 })
+
+it.each([1, 2])(
+  'a deferred target saved while it is compared does not fail the pull (%s times)',
+  async (saves) => {
+    const f = await fixture()
+    await f.fs.writeAtomic('old.bin', f.b, 1)
+    await f.state.delete('old.bin')
+    await f.state.setCursor(1)
+    const fs: FileSystem = f.fs
+    let changing = 0,
+      opened = 0
+    fs.openRead = async (path) => {
+      opened++
+      const bytes = await fs.read(path)
+      return {
+        size: bytes.length,
+        read: async (at, length) => bytes.slice(at, at + length),
+        assertUnchanged: async () => {
+          if (changing++ < saves)
+            throw new EngineError('conflict', `${path} changed under the read`)
+        },
+        close: async () => {},
+      }
+    }
+    const client = {
+      changes: async (since: number) => ({
+        items: since < 2 ? [f.change] : [],
+        head_seq: 2,
+        next_since: 2,
+      }),
+      getBlob: async () => f.b,
+    } as unknown as EngineClient
+    const staged = new StagedChanges(f.state)
+    await pull(client, fs, f.state, {
+      dirty: new Set<string>(),
+      expected: new ExpectedWrites(),
+      filter: { excluded: () => false },
+      defer: () => true,
+      onDefer: async (items) => {
+        await staged.stage(items)
+      },
+    })
+    // Saved once, it is read again and is the same file. Still being saved, it proves
+    // nothing: the change waits for the host, and the disk is left alone.
+    expect(opened).toBeGreaterThanOrEqual(2)
+    expect((await staged.list()).map((one) => one.path)).toEqual(saves === 1 ? [] : ['old.bin'])
+    expect(await f.state.getCursor()).toBe(2)
+    expect(await fs.read('old.bin')).toEqual(f.b)
+  }
+)
 
 it('does not turn a post-move path metadata read failure into a retired collision intent', async () => {
   const f = await fixture(),

@@ -36,7 +36,7 @@ import {
 import type { EngineClient } from './engineClient.js'
 import { deferredSource, stageFrom, touchesDeferred, type Staged } from './defer.js'
 import type { FileSystem } from './fs.js'
-import { freshFingerprintFile } from './fs.js'
+import { changedUnderRead, freshFingerprintFile, proveAgain } from './fs.js'
 import { sha256 } from './hash.js'
 import { PullPlacer, bindRemovalCohort } from './pullPlace.js'
 import type { PullOptions, PullReport } from './puller.js'
@@ -962,7 +962,14 @@ export class Puller {
     if (this.opts.dirty.has(change.path)) return false
     const there = await this.fs.stat(change.path)
     if (there === null) return false
-    return (await freshFingerprintFile(this.fs, change.path, this.hash)).sha === change.sha
+    try {
+      const found = await proveAgain(() => freshFingerprintFile(this.fs, change.path, this.hash))
+      return found.sha === change.sha
+    } catch (error) {
+      // Still being saved, it is not known to hold these bytes: the change is staged.
+      if (!changedUnderRead(error)) throw error
+      return false
+    }
   }
 
   /**
