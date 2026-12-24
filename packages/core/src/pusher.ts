@@ -778,7 +778,12 @@ class Pusher {
           ).then((rows) => rows.filter((row) => row !== null))
         : conflictSources
     const journal: Journal = {
-      commitAttempted: startedAt === undefined ? false : (commitAttempted ?? true),
+      // A journal written before this was recorded stays as it is, which is read as uncertain.
+      ...(startedAt === undefined
+        ? { commitAttempted: false }
+        : commitAttempted === undefined
+          ? {}
+          : { commitAttempted }),
       ...(startedAt === undefined
         ? {
             origin: {
