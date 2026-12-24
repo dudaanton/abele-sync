@@ -285,7 +285,15 @@ it('reads a copy once to reuse it, and looks further when it is not what the led
   // Other bytes of the same size and time under the ledger's path; the right ones elsewhere.
   await fs.writeAtomic('a.md', encodeText('not those here'), 1)
   await fs.writeAtomic('moved.md', bytes, 1)
+  opened.length = 0
   expect(await take()).toEqual(bytes)
+  expect(opened).toEqual(['a.md', 'moved.md'])
+
+  // The file the ledger names is gone, as after a rename nothing has synced yet.
+  await fs.remove('a.md')
+  opened.length = 0
+  expect(await take()).toEqual(bytes)
+  expect(opened).toEqual(['moved.md'])
 })
 
 it('never opens a local copy without a limit where the host may read it whole', async () => {

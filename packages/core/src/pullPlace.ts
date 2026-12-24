@@ -957,7 +957,7 @@ export class PullPlacer {
     size ??= local.get(sha)?.size
     if (size === undefined || this.bufferedLimit === 0 || size > this.bufferedLimit) return null
     // smallBytes verifies the opened snapshot before publication.
-    const source = await this.localSource(sha, local, size, false)
+    const source = await this.localSource(sha, local, size, 'caller')
     if (source === null) return null
     try {
       return await this.smallBytes(source, sha, size)
@@ -1032,9 +1032,9 @@ export class PullPlacer {
     sha: string,
     local: Map<string, StateEntry>,
     size?: number,
-    verifyKnown = true
+    proof: 'first' | 'caller' = 'first'
   ): Promise<ChunkSource | null> {
-    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal, verifyKnown)
+    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal, proof)
   }
 
   private async recheckTarget(wire: string, target: string): Promise<void> {

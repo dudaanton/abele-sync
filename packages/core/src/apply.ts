@@ -21,8 +21,8 @@ import { checkCancellation } from './cancellation.js'
 import { EngineError } from './errors.js'
 import { retentionSnapshot } from './removalRetention.js'
 
-/** Sources over bytes already in memory and hashed: nothing can change them since. */
-const hashedSnapshots = new WeakSet<ChunkSource>()
+/** The bytes of sources already in memory and hashed: nothing can change them since. */
+const hashedSnapshots = new WeakMap<ChunkSource, Uint8Array>()
 const sourcePaths = new WeakMap<FileSystem, Map<string, string>>()
 const indexedPaths = new WeakMap<ReadonlyMap<string, StateEntry>, Map<string, StateEntry>>()
 export const LOCAL_REUSE_CANDIDATES = 32
@@ -112,7 +112,9 @@ export async function localContentSource(
   hash: (bytes: Uint8Array) => Promise<string>,
   size?: number,
   signal?: AbortSignal,
-  verifyKnown = true
+  /** `caller`: the likely copy comes unproved, and the caller hashes what it reads of it.
+   * `snapshot`: every copy is read into memory once, and what was hashed is what is given. */
+  proof: 'first' | 'caller' | 'snapshot' = 'first'
 ): Promise<ChunkSource | null> {
   const paths = sourcePaths.get(fs) ?? new Map<string, string>()
   sourcePaths.set(fs, paths)
@@ -143,12 +145,12 @@ export async function localContentSource(
       if (fs.openRead) {
         if (info.size > EAGER_READ_CAP && (await fs.boundedReadAvailable?.(path)) === false)
           return null
-        if (verify) {
-          const proof = await (admitted === undefined
+        if (verify && proof !== 'snapshot') {
+          const found = await (admitted === undefined
             ? freshFingerprintFile(fs, path, hash, signal)
             : sweepFingerprintFile(fs, path, admitted, hash, signal))
-          if (admitted !== undefined) pass.checked.set(path, proof.sha)
-          if (proof.sha !== sha) return null
+          if (admitted !== undefined) pass.checked.set(path, found.sha)
+          if (found.sha !== sha) return null
         }
         // Opening may read the file whole, so it is told the size the file was let in at.
         source = await fs.openRead(path, undefined, info.size)
@@ -156,22 +158,19 @@ export async function localContentSource(
           await source.close()
           return null
         }
+        if (proof === 'snapshot') {
+          const bytes = await allBytes(source, signal)
+          const actual = await hash(bytes)
+          if (admitted !== undefined) pass.checked.set(path, actual)
+          if (actual !== sha) return null
+          source = hashedSnapshot(bytes, signal)
+        }
       } else {
         const bytes = await fs.read(path)
         const actual = await hash(bytes)
         if (admitted !== undefined) pass.checked.set(path, actual)
         if (bytes.length !== info.size || actual !== sha) return null
-        source = {
-          size: bytes.length,
-          read: async (at, length, cancellation) => {
-            checkCancellation(signal)
-            checkCancellation(cancellation)
-            return bytes.slice(at, at + length)
-          },
-          assertUnchanged: async () => {}, // Owned immutable snapshot, not a live file handle.
-          close: async () => {},
-        }
-        hashedSnapshots.add(source)
+        source = hashedSnapshot(bytes, signal)
       }
     } catch (error) {
       unreadableCopy(error, signal)
@@ -190,7 +189,7 @@ export async function localContentSource(
   const known = local.get(sha)?.path ?? paths.get(sha)
   const missed = pass.missed.has(sha) && pass.missed.get(sha) === local.get(sha)
   if (known !== undefined && !missed) {
-    const source = await read(known, verifyKnown)
+    const source = await read(known, proof !== 'caller')
     if (source !== null) return source
   }
   const positive = paths.get(sha)
@@ -258,20 +257,23 @@ export async function bytesFor(
   size?: number,
   signal?: AbortSignal
 ): Promise<Uint8Array | null> {
-  // The bytes read are hashed here, so the likely copy is not read a first time to be proved.
-  // Of a size nobody named, it is: nothing else bounds what would be read into memory.
-  const likely = await localContentSource(fs, sha, local, hash, size, signal, size === undefined)
-  if (likely !== null) {
+  // Of a size somebody named, a copy is read once, into memory, and hashed there. Of a size
+  // nobody named it is proved first: nothing else bounds what would be read into memory.
+  const source = await localContentSource(
+    fs,
+    sha,
+    local,
+    hash,
+    size,
+    signal,
+    size === undefined ? 'first' : 'snapshot'
+  )
+  if (source !== null) {
+    const ready = hashedSnapshots.get(source)
+    if (ready !== undefined) return ready
     try {
-      const bytes = await checkedBytes(likely, sha, hash, size, signal)
-      if (bytes !== null) return bytes
-    } catch (error) {
-      unreadableCopy(error, signal)
-    }
-    const source = await localContentSource(fs, sha, local, hash, size, signal)
-    try {
-      const bytes = source && (await checkedBytes(source, sha, hash, size, signal))
-      if (bytes !== null) return bytes
+      const bytes = await allBytes(source, signal)
+      if ((await hash(bytes)) === sha) return bytes
     } catch (error) {
       unreadableCopy(error, signal)
     }
@@ -279,34 +281,33 @@ export async function bytesFor(
   return fetchChecked(client, sha, hash)
 }
 
-/** Everything a source holds, or null when it does not hash to `sha`. Closes the source. */
-async function checkedBytes(
-  source: ChunkSource,
-  sha: string,
-  hash: (bytes: Uint8Array) => Promise<string>,
-  size?: number,
-  signal?: AbortSignal
-): Promise<Uint8Array | null> {
-  let bytes: Uint8Array
-  try {
-    if (size !== undefined && source.size !== size) return null
-    bytes = new Uint8Array(source.size)
-    let at = 0
-    const open = {
-      size: source.size,
-      read: (offset: number, length: number, cancellation?: AbortSignal) =>
-        source.read(offset, length, cancellation),
-      assertUnchanged: () => source.assertUnchanged(),
-      close: async () => {}, // Closed below, once.
-    }
-    for await (const chunk of chunks(open, MAX_CHUNK_BYTES, signal)) {
-      bytes.set(chunk, at)
-      at += chunk.length
-    }
-  } finally {
-    await source.close()
+/** Everything a source holds. Closes the source. */
+async function allBytes(source: ChunkSource, signal?: AbortSignal): Promise<Uint8Array> {
+  let bytes: Uint8Array | undefined
+  let at = 0
+  // The generator owns the source, and closes it however the reading ends.
+  for await (const chunk of chunks(source, MAX_CHUNK_BYTES, signal)) {
+    bytes ??= new Uint8Array(source.size)
+    bytes.set(chunk, at)
+    at += chunk.length
   }
-  return hashedSnapshots.has(source) || (await hash(bytes)) === sha ? bytes : null
+  return bytes ?? new Uint8Array(0)
+}
+
+/** A source over bytes in memory that hash to what was asked for. */
+function hashedSnapshot(bytes: Uint8Array, signal?: AbortSignal): ChunkSource {
+  const source: ChunkSource = {
+    size: bytes.length,
+    read: async (at, length, cancellation) => {
+      checkCancellation(signal)
+      checkCancellation(cancellation)
+      return bytes.slice(at, at + length)
+    },
+    assertUnchanged: async () => {}, // Owned immutable snapshot, not a live file handle.
+    close: async () => {},
+  }
+  hashedSnapshots.set(source, bytes)
+  return source
 }
 
 /** The server's bytes for a sha, or `null` when they do not hash to it. */
