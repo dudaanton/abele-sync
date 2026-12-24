@@ -53,6 +53,7 @@ import {
   absoluteIn,
   containedIn,
   isMissing,
+  isUnreadableName,
   observedIn,
   ownTempFolder,
   realTempFolder,
@@ -270,7 +271,7 @@ export class NodeFileSystem implements FileSystem {
   async listChildren(
     parent: string
   ): Promise<Array<{ path: string; kind: 'file' | 'directory'; identity?: string }>> {
-    const directory = parent === '' ? this.base : await this.contained(parent)
+    const directory = parent === '' ? this.base : await this.observed(parent)
     const result: Array<{ path: string; kind: 'file' | 'directory'; identity?: string }> = []
     try {
       if (parent !== '') {
@@ -280,8 +281,9 @@ export class NodeFileSystem implements FileSystem {
       }
       for (const entry of await readdir(directory, { withFileTypes: true })) {
         if (!entry.isFile() && !entry.isDirectory()) continue
+        if (isLeftOut(entry.name)) continue
         const path = parent ? parent + '/' + entry.name : entry.name
-        const stat = await lstat(await this.contained(path))
+        const stat = await lstat(await this.observed(path))
         if (stat.isSymbolicLink()) continue
         if (stat.isDirectory())
           result.push({ path, kind: 'directory', identity: `${stat.dev}:${stat.ino}` })
@@ -304,11 +306,8 @@ export class NodeFileSystem implements FileSystem {
         const path = prefix ? `${prefix}/${entry.name}` : entry.name
         if (self.isIgnored(path) || (self.skipHidden && isHiddenFolder(entry.name, prefix)))
           continue
-        // A backslash is a way out of the vault on Windows, where no name read here can have
-        // one. Elsewhere it is a letter of a name: list it, so the engine can say what is wrong.
-        const absolute = path.includes('\\')
-          ? join(directory, entry.name)
-          : await self.contained(path)
+        if (isLeftOut(entry.name)) continue
+        const absolute = await self.observed(path)
         const stat = await lstat(absolute)
         if (!stat.isDirectory() || stat.isSymbolicLink()) continue
         yield {
@@ -859,6 +858,10 @@ const OBSIDIAN_DIR = '.obsidian'
 
 const isHiddenFolder = (name: string, prefix: string): boolean =>
   name.startsWith('.') && !(prefix === '' && name === OBSIDIAN_DIR)
+
+/** A name that would be refused if asked for; one such entry must not fail a whole listing. No
+ * name read from a folder on Windows can have a backslash, so nothing is left out there. */
+const isLeftOut = (name: string): boolean => sep !== '\\' && isUnreadableName(name)
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 

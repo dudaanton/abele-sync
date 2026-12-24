@@ -225,6 +225,19 @@ it('sends the delete of a file while another of its size has a backslash in its 
   expect(told(a)).toEqual([['x\\y.bin', expect.stringContaining('forbidden character')]])
 })
 
+it('takes in folders made elsewhere beside names with a backslash', async () => {
+  await writeFile(at(a, 'bad\\name.md'), 'mine\n')
+  await writeFile(at(a, '..\\hidden.md'), 'mine\n')
+  await mkdir(at(a, 'Folder/bad\\dir'))
+  await b.fs.mkdir('Empty')
+  await b.write('Folder/New/deep.md', 'new\n')
+  await settle()
+  expect(await onServer()).toEqual([...ALL, 'Empty', 'Folder/New', 'Folder/New/deep.md'].sort())
+  expect(await a.text('Folder/New/deep.md')).toBe('new\n')
+  expect(await readdir(at(a, 'Empty'))).toEqual([])
+  expect(await a.text('bad\\name.md')).toBe('mine\n')
+})
+
 /**
  * Every read of a file's bytes on this device from now on, by path, but for the rolling content
  * check of tracked files: a host without an index of its own has a few of them read again at
