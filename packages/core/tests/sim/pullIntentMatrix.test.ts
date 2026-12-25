@@ -9,7 +9,7 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const cells = (['update', 'move'] as const).flatMap((intent) =>
+const cells = (['update', 'move', 'create'] as const).flatMap((intent) =>
   (['buffered', 'streamed'] as const).flatMap((mode) =>
     remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
   )
@@ -20,6 +20,7 @@ const losesEqualRecreation = {
   buffered: ['update', 'move', 'withdrawal'],
   streamed: ['update', 'move', 'delete', 'replacement', 'withdrawal'],
 }
+const createLosesEqualRecreation = ['update', 'replacement', 'withdrawal']
 const moveFailures = {
   buffered: {
     'recreate equal': ['update', 'replacement', 'withdrawal'],
@@ -36,7 +37,9 @@ for (const { intent, mode, remote: event, local } of cells) {
   const known =
     intent === 'update'
       ? local === 'recreate equal' && losesEqualRecreation[mode].includes(event)
-      : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
+      : intent === 'create'
+        ? local === 'recreate equal' && createLosesEqualRecreation.includes(event)
+        : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
   const test = known ? it.fails : it
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   test(
@@ -49,7 +52,7 @@ for (const { intent, mode, remote: event, local } of cells) {
       const target = intent === 'move' ? 'target.bin' : path
       const moved = 'moved.bin'
       const bytes = (text: string) => new TextEncoder().encode(text)
-      const base = 'original'
+      const base = intent === 'create' ? 'interrupted' : 'original'
       const pending = 'interrupted'
       const edited = 'local bytes'
       let fs = new MemoryStreamingFS(scheduler)
@@ -92,6 +95,7 @@ for (const { intent, mode, remote: event, local } of cells) {
           if (result?.status !== 'applied') throw new Error(`remote ${op.op} failed`)
           return result
         }
+        if (intent === 'create') await engine.sync()
         const original = await commit({
           op: 'create',
           path,
@@ -107,7 +111,7 @@ for (const { intent, mode, remote: event, local } of cells) {
             ...(await remote.upload(Buffer.from(text))),
             mtime: scheduler.now(),
           })
-        await engine.sync()
+        if (intent !== 'create') await engine.sync()
         const beforeUpdate =
           intent === 'move'
             ? await commit({
@@ -117,7 +121,8 @@ for (const { intent, mode, remote: event, local } of cells) {
                 to_path: target,
               })
             : original
-        const interrupted = await update(beforeUpdate.version_id, pending)
+        const interrupted =
+          intent === 'create' ? original : await update(beforeUpdate.version_id, pending)
         const crash = () => {
           scheduler.crash()
           throw new Error('interrupted before install')
@@ -130,7 +135,7 @@ for (const { intent, mode, remote: event, local } of cells) {
         const begin = fs.beginAtomicWrite.bind(fs)
         fs.beginAtomicWrite = async (...args) => {
           const stage = await begin(...args)
-          if (mode === 'streamed' && event === 'withdrawal' && intent === 'update') {
+          if (mode === 'streamed' && event === 'withdrawal' && intent !== 'move') {
             const append = stage.append
             stage.append = async (offset, chunk, signal) => {
               await append(offset, chunk.subarray(0, 1), signal)
@@ -146,13 +151,17 @@ for (const { intent, mode, remote: event, local } of cells) {
         state = state.reopen()
         const key = `pull-write:${id}`
         expect(await state.metadataKeys('pull-write:')).toEqual([key])
-        expect(decodePullIntent((await state.getMeta(key))!, id)).toMatchObject({
+        const recorded = decodePullIntent((await state.getMeta(key))!, id)
+        expect(recorded).toMatchObject({
           from: intent === 'move' ? path : null,
           target,
           versionId: interrupted.version_id,
         })
         expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
-        expect(await fs.read(target)).toEqual(bytes(base))
+        if (intent === 'create') {
+          expect(recorded.base).toBeNull()
+          expect(await fs.stat(target)).toBeNull()
+        } else expect(await fs.read(target)).toEqual(bytes(base))
         if (intent === 'move') expect(await fs.stat(path)).toBeNull()
         const version = interrupted.version_id
         if (event === 'update' || event === 'withdrawal') await update(version, 'latest')
@@ -170,6 +179,10 @@ for (const { intent, mode, remote: event, local } of cells) {
           })
         if (event === 'restore')
           await commit({ op: 'restore', file_id: id, version_id: original.version_id })
+        // A pre-install create has no public file. A local deletion or recreation
+        // starts by putting bytes there independently of the interrupted write.
+        if (intent === 'create' && (local === 'delete' || local.startsWith('recreate')))
+          await fs.writeAtomic(target, bytes(base), 1)
         if (local === 'delete' || local.startsWith('recreate')) await fs.remove(target)
         if (local === 'edit' || local === 'recreate different')
           await fs.writeAtomic(target, bytes(edited), scheduler.now())
