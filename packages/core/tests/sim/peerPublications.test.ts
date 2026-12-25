@@ -37,6 +37,7 @@ it.each([
   'batch-unproven',
   'batch-replacement',
   'batch-onward',
+  'batch-edit',
   'equal-content',
   'cycle',
   'random',
@@ -178,11 +179,27 @@ it.each([
         if (!batch) await first.sync()
       }
       await move(a, c ? 'e.bin' : 'b.bin')
+      if (story === 'batch-edit') {
+        const file = (await remote.manifest()).items.find((item) => item.file_id === a)!
+        await remote.commit([
+          {
+            op: 'modify',
+            file_id: a,
+            base_version_id: file.version_id,
+            ...(await remote.upload(Buffer.from('edited'))),
+            mtime: 2000,
+          },
+        ])
+      }
       await first.sync()
       if (batch) {
-        expect(firstDownload).not.toHaveBeenCalled()
-        expect(firstBlob).not.toHaveBeenCalled()
-        expect(await fs.read(c ? 'e.bin' : 'b.bin')).toEqual(new TextEncoder().encode('aaa'))
+        if (story !== 'batch-edit') {
+          expect(firstDownload).not.toHaveBeenCalled()
+          expect(firstBlob).not.toHaveBeenCalled()
+        }
+        expect(await fs.read(c ? 'e.bin' : 'b.bin')).toEqual(
+          new TextEncoder().encode(story === 'batch-edit' ? 'edited' : 'aaa')
+        )
         if (story === 'batch-replacement') {
           await drop(b)
           await move(a, 'a.bin')

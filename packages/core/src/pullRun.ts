@@ -837,7 +837,7 @@ export class Puller {
   ): Promise<void> {
     if (moves.length === 0) return
     const finals = new Map(
-      changes.filter((change) => change.op === 'move').map((change) => [change.file_id, change])
+      changes.filter((change) => change.op !== 'delete').map((change) => [change.file_id, change])
     )
     const departures = moves.filter((move) => move.seq < (finals.get(move.file_id)?.seq ?? 0))
     if (departures.length === 0) return
@@ -851,7 +851,6 @@ export class Puller {
       const base = await this.state.byFileId(id)
       if (
         base === null ||
-        base.sha !== change.sha ||
         this.isDirty(change, base) ||
         this.isNoted(change, base) ||
         touchesDeferred(this.opts.defer, change.path, change.prev_path, base.wirePath) ||
@@ -886,13 +885,11 @@ export class Puller {
         !this.acceptable(move)
       )
         continue
-      const final = finals.get(move.file_id)!
       const base = await this.state.byFileId(move.file_id)
       if (
         base === null ||
         base.wirePath !== move.prev_path ||
         base.sha !== move.sha ||
-        base.sha !== final.sha ||
         this.passedOver(move) ||
         this.isDirty(move, base) ||
         this.isNoted(move, base) ||
