@@ -663,7 +663,8 @@ it('covers crashable saved steps across two overlapping engines', async () => {
 async function concurrentStory(
   server: Awaited<ReturnType<typeof simServer>>,
   seed: number,
-  varyHost = false
+  varyHost = false,
+  varyNetwork = false
 ) {
   const scheduler = new SimScheduler(seed)
   const remote = new V2SyncClient(server.token, server.fetch)
@@ -680,6 +681,21 @@ async function concurrentStory(
   const prefetchBytes = varyHost ? [0, 3, 64][Math.floor(dimensions.random() * 3)] : undefined
   const withIdentity = !varyHost || dimensions.random() < 0.5
   const delays = states.map(() => Math.floor(dimensions.random() * 4))
+  const failures = states.map(() => 1 + Math.floor(dimensions.random() * 8))
+  const offlinePeer = Math.floor(dimensions.random() * count)
+  const absentPeer = (offlinePeer + 1) % count
+  const absentRounds = 6 + Math.floor(dimensions.random() * 5)
+  let outageRound = -1
+  const offlineAttempts = new Set<number>()
+  const offline = new TypeError('simulated peer offline')
+  const dropped = new TypeError('simulated request failure')
+  let starting = varyNetwork
+  const checkNetworkFailures = (results: PromiseSettledResult<unknown>[]) => {
+    for (const result of results) {
+      if (result.status !== 'rejected') continue
+      if (result.reason?.cause !== offline && result.reason?.cause !== dropped) throw result.reason
+    }
+  }
   const create = async (path: string, value: string) => {
     const result = await remote.create(path, value)
     if (result.status !== 'applied') throw new Error('test create failed')
@@ -699,12 +715,22 @@ async function concurrentStory(
   const makeEngine = (index: number) => {
     const epoch = scheduler.epoch
     let request = 0
+    let outageRequest = 0
     const transport = new V2EngineClient(server.token, {
       fetch: async (input, init) => {
         expect(active.getStore()).toBeUndefined()
-        if (varyHost && (request++ + index) % 4 === delays[index])
+        request++
+        if ((varyHost || varyNetwork) && (request + index - 1) % 4 === delays[index])
           await new Promise<void>((resolve) => setImmediate(resolve))
         await scheduler.point(`client.${index}.request`, epoch)
+        if (starting && index === offlinePeer) throw offline
+        if (varyNetwork && outageRound >= 0) {
+          if (index === offlinePeer && outageRound < 2) {
+            offlineAttempts.add(outageRound)
+            throw offline
+          }
+          if (++outageRequest === failures[index]) throw dropped
+        }
         const reply = await server.fetch(input, init)
         await scheduler.point(`client.${index}.response`, epoch)
         if (killEngine && index === crashIndex && String(input).includes('/changes')) {
@@ -765,6 +791,12 @@ async function concurrentStory(
     const a = await create('a.bin', 'aaa')
     const b = await create('b.bin', 'bbb')
     const obsolete = await create('renewed.bin', 'obsolete')
+    if (starting) {
+      const startup = await round()
+      checkNetworkFailures(startup)
+      expect(startup[offlinePeer]?.status).toBe('rejected')
+      starting = false
+    }
     const baseline = await round()
     for (const result of baseline) if (result.status === 'rejected') throw result.reason
     await commit({
@@ -826,6 +858,19 @@ async function concurrentStory(
     }
     if (!remoteOnly)
       await fs.writeAtomic('personal.bin', new TextEncoder().encode('local bytes'), 3000)
+    if (varyNetwork) {
+      await engines[absentPeer]!.stop()
+      for (outageRound = 0; outageRound < absentRounds; outageRound++) {
+        checkNetworkFailures(
+          await Promise.allSettled(
+            engines.flatMap((engine, index) => (index === absentPeer ? [] : [engine.sync()]))
+          )
+        )
+      }
+      outageRound = -1
+      engines[absentPeer] = makeEngine(absentPeer)
+      expect([...offlineAttempts]).toEqual([0, 1])
+    }
     let synced = false
     for (let attempt = 0; attempt < 5; attempt++) {
       const results = await round()
@@ -869,6 +914,16 @@ async function concurrentStory(
         break
       }
     }
+    if (!synced && process.env.PEER_STORY_TRACE) {
+      for (const [index, state] of states.entries()) {
+        const intents = await state.metadataKeys('pull-write:')
+        console.info(
+          index,
+          'pending pulls',
+          await Promise.all(intents.map((key) => state.getMeta(key)))
+        )
+      }
+    }
     expect(synced, 'all ledgers settled in five rounds').toBe(true)
     expect(await fs.read('a.bin')).toEqual(new Uint8Array(Buffer.from('bbb')))
     expect(await fs.read('b.bin')).toEqual(new Uint8Array(Buffer.from('edited')))
@@ -907,6 +962,19 @@ it.fails(
   120_000
 )
 
+it.fails(
+  'BUG: returning peers settle an interrupted rename chain after an outage (seed 2)',
+  async () => {
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    try {
+      await concurrentStory(server, 2, false, true)
+    } finally {
+      await server.close()
+    }
+  },
+  120_000
+)
+
 it.each(concurrentShards)(
   'converges concurrent two- and three-engine crash stories (%i–%i)',
   async (start, end) => {
@@ -914,7 +982,12 @@ it.each(concurrentShards)(
     try {
       for (let seed = start; seed <= end; seed++) {
         try {
-          await concurrentStory(server, seed, process.env.PEER_CONCURRENT_VARY_HOST === '1')
+          await concurrentStory(
+            server,
+            seed,
+            process.env.PEER_CONCURRENT_VARY_HOST === '1',
+            process.env.PEER_CONCURRENT_VARY_NETWORK === '1'
+          )
         } catch (error) {
           throw new Error(`concurrent peer story seed ${seed}`, { cause: error })
         }
