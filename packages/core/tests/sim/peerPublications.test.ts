@@ -38,6 +38,7 @@ it.each([
   'batch-replacement',
   'batch-onward',
   'batch-edit',
+  'batch-edit-portless',
   'batch-reuse',
   'equal-content',
   'cycle',
@@ -56,6 +57,8 @@ it.each([
   const publisher = story === 'swap-both' || story === 'batch-cycle' ? 1 : 0
   const consumer = 1 - publisher
   const batch = story.startsWith('batch-')
+  const editedSwap = story.startsWith('batch-edit')
+  const portless = story === 'batch-edit-portless'
   let unavailableId: string | null = null
   const clients = states.map(() => new V2EngineClient(server.token, { fetch: server.fetch }))
   const makeEngine = (index: number) =>
@@ -66,18 +69,20 @@ it.each([
       selective: selectiveDefaults(),
       deleteGuard: false,
       log: (line) => lines.push(line),
-      peerPublications: {
-        record: (tx, publication) => savePublication(fs, tx, publication),
-        async lookup(key) {
-          if (
-            index === consumer &&
-            unavailableId !== null &&
-            ('path' in key ? key.path === 'a.bin' : key.fileId === unavailableId)
-          )
-            return { status: story === 'batch-unproven' ? 'none' : 'unavailable' }
-          return lookupPublication(fs, states[1 - index]!, key)
-        },
-      },
+      peerPublications: portless
+        ? undefined
+        : {
+            record: (tx, publication) => savePublication(fs, tx, publication),
+            async lookup(key) {
+              if (
+                index === consumer &&
+                unavailableId !== null &&
+                ('path' in key ? key.path === 'a.bin' : key.fileId === unavailableId)
+              )
+                return { status: story === 'batch-unproven' ? 'none' : 'unavailable' }
+              return lookupPublication(fs, states[1 - index]!, key)
+            },
+          },
     })
   let first = makeEngine(publisher)
   let second = makeEngine(consumer)
@@ -117,7 +122,7 @@ it.each([
     const c = ['cycle', 'batch-cycle'].includes(story) ? await create('e.bin', 'ccc') : null
 
     await first.sync()
-    await second.sync()
+    if (!portless) await second.sync()
     firstCommit.mockClear()
     firstDownload.mockClear()
     firstBlob.mockClear()
@@ -180,7 +185,7 @@ it.each([
         if (!batch) await first.sync()
       }
       await move(a, c ? 'e.bin' : 'b.bin')
-      if (story === 'batch-edit') {
+      if (editedSwap) {
         const file = (await remote.manifest()).items.find((item) => item.file_id === a)!
         await remote.commit([
           {
@@ -195,13 +200,18 @@ it.each([
       if (story === 'batch-reuse') await create('c.bin', 'unrelated replacement')
       await first.sync()
       if (batch) {
-        if (!['batch-edit', 'batch-reuse'].includes(story)) {
+        if (!editedSwap && story !== 'batch-reuse') {
           expect(firstDownload).not.toHaveBeenCalled()
           expect(firstBlob).not.toHaveBeenCalled()
         }
         expect(await fs.read(c ? 'e.bin' : 'b.bin')).toEqual(
-          new TextEncoder().encode(story === 'batch-edit' ? 'edited' : 'aaa')
+          new TextEncoder().encode(editedSwap ? 'edited' : 'aaa')
         )
+        if (portless) {
+          expect(await fs.read('a.bin')).toEqual(new TextEncoder().encode('bbb'))
+          expect(firstCommit).not.toHaveBeenCalled()
+          return
+        }
         if (story === 'batch-replacement') {
           await drop(b)
           await move(a, 'a.bin')
