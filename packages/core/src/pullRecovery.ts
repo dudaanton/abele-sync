@@ -10,6 +10,7 @@ import { checkCancellation } from './cancellation.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites } from './pullWrite.js'
+import { peerPullAllowed, type PeerPublications } from './peerPublications.js'
 
 interface Intent {
   sourceIdentity?: string
@@ -139,6 +140,7 @@ export async function recoverPendingPullWrites(
     signal?: AbortSignal
     expected?: ExpectedWrites
     retries?: FileRetries
+    peerPublications?: PeerPublications
     log?: (message: string) => void
   } = {}
 ): Promise<{ held: ChangeItem[] }> {
@@ -161,6 +163,7 @@ export async function recoverPendingPullWrites(
         expected: opts.expected ?? new ExpectedWrites(),
         dirty: new Set(),
         filter: { excluded: () => false },
+        peerPublications: opts.peerPublications,
         log: opts.log,
       },
       sha256,
@@ -202,6 +205,13 @@ export async function recoverPendingPullWrites(
       }
       if (intent.retiring) {
         await placer.pending.recoverRetirement(fileId, raw)
+        continue
+      }
+      const peerAuthority = () =>
+        !opts.peerPublications ||
+        peerPullAllowed(opts.peerPublications, state, change, entry, intent.target)
+      if (!(await peerAuthority())) {
+        report.held.push(change)
         continue
       }
       await placer.pending.superseded(change)
@@ -246,6 +256,10 @@ export async function recoverPendingPullWrites(
           if (gone) {
             // The server does not hand this version out any more: the file left what is shared
             // with this device, or the version was too old to keep. The feed says which.
+            if (!(await peerAuthority())) {
+              report.held.push(change)
+              continue
+            }
             if (!(await undoMove(fs, intent))) throw error
             opts.log?.(`pull: dropping the unfinished download of ${path}: ${error.message}`)
           } else if (!stageMissing(error) || intent.stageId === undefined) throw error
@@ -259,6 +273,10 @@ export async function recoverPendingPullWrites(
       // and the earlier base, retiring only a definite not-written intent.
       await placer.pending.flushCleanup()
       const remaining = await state.getMeta?.(`pull-write:${fileId}`)
+      if (remaining != null && !(await peerAuthority())) {
+        report.held.push(change)
+        continue
+      }
       if (remaining != null && decodePullIntent(remaining, fileId).heldOrder === undefined)
         throw new ExternalStateError('recovery-required')
       await opts.retries?.succeeded(path, 'recovery')

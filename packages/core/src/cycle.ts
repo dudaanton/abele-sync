@@ -349,6 +349,7 @@ export class SyncCycle {
         pendingFiles.add(entry.fileId)
       }
     await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
+      peerPublications: this.ctx.opts.peerPublications,
       log,
       expected: this.ctx.expected,
       signal: this.ctx.signal?.(),
