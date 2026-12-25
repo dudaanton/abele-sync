@@ -78,13 +78,22 @@ file stamps cannot distinguish replacements. A removed result records a
 completed deletion of the identity.
 
 The publishing connection’s completed installations and deletions must remain
-readable after restart, even before that connection starts. Retain intermediate
-publications until overlapping consumers have reconciled them, or reconstruct
-them from durable ledger rows and completed write receipts. A pending intent
+readable after restart, even before that connection starts. Use
+`peerPublications.record(tx, publication)` to write the publication and its
+path index in the same transaction as the file ledger, while normal pull
+receipts are still available. Keep the exact version, feed sequence, generation,
+paths and durable filesystem ownership evidence for an installation. Keep
+the former paths, identity, version and sequence for a removal, even after
+the file ledger row is gone. Retain records until overlapping ledgers have caught
+up or a newer publication supersedes them. The post-commit `onApplied`
+notification is independent of this record.
+
+Read outstanding pull-write intents, removal decisions and push journals
+when rebuilding the path and identity lookup after restart. A pending intent
 does not establish publication. Return `unavailable` for relevant unreadable
-state, unresolved publication, or ambiguous ownership. Return `none` after a
-successful lookup with no applicable evidence. Keep unavailable results scoped
-to affected files.
+state, effects whose outcome cannot yet be established, or ambiguous ownership.
+Return `none` after a successful lookup with no applicable evidence. Keep
+unavailable results scoped to affected files.
 Lookups can run inside conditional filesystem effects. They must be read-only
 and complete without acquiring placement locks or waiting on another engine.
 The consuming state store needs durable metadata to record the adopted versions

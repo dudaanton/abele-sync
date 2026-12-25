@@ -3,7 +3,7 @@ import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
-import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
+import { generationOf, olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
@@ -375,7 +375,9 @@ export class PullPlacer {
       const peers = this.opts.peerPublications
       return (
         current?.path === entry.path &&
-        (!peers || !change || (await peerPullAllowed(peers, tx, change, current, entry.path))) &&
+        (!peers ||
+          (change !== undefined &&
+            (await peerPullAllowed(peers, tx, change, current, entry.path)))) &&
         replayAuthority(
           entry.fileId,
           entry,
@@ -400,7 +402,18 @@ export class PullPlacer {
         if (!(await authorized(tx)) || (await this.fs.stat(entry.path)) !== null) return
         await tx.delete(entry.path)
         await commitRemoval(tx, entry, this.fs)
-        if (change) await recordPull(tx, change, true)
+        if (change) {
+          await recordPull(tx, change, true)
+          await this.opts.peerPublications?.record?.(tx, {
+            status: 'removed',
+            fileId: entry.fileId,
+            path: entry.path,
+            wirePath: entry.wirePath,
+            versionId: change.version_id,
+            seq: change.seq,
+            generation: await generationOf(tx),
+          })
+        }
         await tx.setMeta?.(scanHintKey(entry.path), null)
         await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
           entry.fileId
@@ -1238,7 +1251,7 @@ export class PullPlacer {
           await tx.delete(from)
           if (base) await commitRemoval(tx, base, this.fs)
         }
-        await tx.put({
+        const entry = {
           path: target,
           wirePath: change.path,
           fileId: change.file_id,
@@ -1247,9 +1260,20 @@ export class PullPlacer {
           size: have.size,
           mtime: have.mtime,
           ctime,
-        })
-        if (this.sequenceKnown) await recordPull(tx, change)
-        else await tx.setMeta?.(pullHistoryKey(change.file_id), null)
+        }
+        await tx.put(entry)
+        if (this.sequenceKnown) {
+          await recordPull(tx, change)
+          await this.opts.peerPublications?.record?.(tx, {
+            status: 'published',
+            entry,
+            seq: change.seq,
+            generation: await generationOf(tx),
+            from: from ?? undefined,
+            stageId,
+            receiptId,
+          })
+        } else await tx.setMeta?.(pullHistoryKey(change.file_id), null)
         await tx.setMeta?.(scanHintKey(target), null)
         await tx.setMeta?.(`pull-base:${target}`, null)
         if (from !== null) await tx.setMeta?.(scanHintKey(from), null)

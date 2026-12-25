@@ -41,4 +41,9 @@ export {
   type ReconciliationState,
 } from './reconciliation.js'
 
-export type { PeerPublications, PeerPublication, PeerPublicationKey } from './peerPublications.js'
+export type {
+  PeerPublications,
+  PeerPublication,
+  PeerPublicationKey,
+  PeerPublicationRecord,
+} from './peerPublications.js'

@@ -2,18 +2,124 @@ import { expect, it, vi } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
   MemoryFileSystem,
-  MemoryStateStore,
   SyncEngine,
   V2EngineClient,
   selectiveDefaults,
   sha256,
   type StateEntry,
+  type StateStore,
 } from '../../src/index.js'
-import { PeerBaselines, type PeerPublications } from '../../src/peerPublications.js'
+import {
+  PeerBaselines,
+  type PeerPublication,
+  type PeerPublicationKey,
+  type PeerPublicationRecord,
+  type PeerPublications,
+} from '../../src/peerPublications.js'
 import { pullHistoryKey } from '../../src/pullHistory.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
 import { simServer } from './server.js'
+
+type StoredPublication = PeerPublicationRecord & { object: string | null }
+const publicationKey = (fileId: string) => 'host-publication:' + fileId
+const publishedId = (row: PeerPublicationRecord) =>
+  row.status === 'published' ? row.entry.fileId : row.fileId
+const publishedPath = (row: PeerPublicationRecord) =>
+  row.status === 'published' ? row.entry.path : row.path
+
+async function savedPublications(state: StateStore): Promise<StoredPublication[]> {
+  const rows: StoredPublication[] = []
+  for (const key of (await state.metadataKeys?.('host-publication:')) ?? []) {
+    const raw = await state.getMeta?.(key)
+    if (raw) rows.push(JSON.parse(raw) as StoredPublication)
+  }
+  return rows.sort((a, b) => b.seq - a.seq)
+}
+
+async function publicationPending(state: StateStore, key: PeerPublicationKey): Promise<boolean> {
+  const affects = (id: string, ...paths: (string | null)[]) =>
+    'fileId' in key ? key.fileId === id : paths.includes(key.path)
+  for (const name of (await state.metadataKeys?.('pull-write:')) ?? []) {
+    const raw = await state.getMeta?.(name)
+    if (!raw) continue
+    const intent = JSON.parse(raw) as { fileId: string; from: string | null; target: string }
+    if (!affects(intent.fileId, intent.from, intent.target)) continue
+    return true
+  }
+  for (const name of (await state.metadataKeys?.('removal-decision:')) ?? []) {
+    const raw = await state.getMeta?.(name)
+    if (!raw) continue
+    const removal = JSON.parse(raw) as { base: StateEntry; committed: boolean }
+    if (!removal.committed && affects(removal.base.fileId, removal.base.path)) return true
+  }
+  for (const op of (await state.getJournal())?.ops ?? []) {
+    if (op.op === 'create') {
+      if ('path' in key && key.path === op.path) return true
+    } else {
+      const row = await state.byFileId(op.file_id)
+      if (affects(op.file_id, row?.path ?? null, op.op === 'move' ? op.to_path : null)) return true
+    }
+  }
+  return false
+}
+
+async function savePublication(
+  fs: MemoryFileSystem,
+  tx: StateStore,
+  publication: PeerPublicationRecord
+) {
+  let object: string | null = null
+  if (publication.status === 'published') {
+    const { path, sha, size, mtime } = publication.entry
+    const original = await fs.fileIdentity(path)
+    const stat = await fs.stat(path)
+    if (
+      original !== null &&
+      stat?.size === size &&
+      stat.mtime === mtime &&
+      (await sha256(await fs.read(path))) === sha &&
+      (await fs.fileIdentity(path)) === original
+    )
+      object = original
+  }
+  await tx.setMeta!(
+    publicationKey(publishedId(publication)),
+    JSON.stringify({ ...publication, object })
+  )
+}
+
+async function lookupPublication(
+  fs: MemoryFileSystem,
+  peer: StateStore,
+  key: PeerPublicationKey
+): Promise<PeerPublication> {
+  if (await publicationPending(peer, key)) return { status: 'unavailable' }
+  const rows = await savedPublications(peer)
+  for (const row of rows) {
+    const path = publishedPath(row)
+    if ('path' in key ? path !== key.path : publishedId(row) !== key.fileId) continue
+    const observed = await fs.stat(path)
+    const revision = JSON.stringify([row.seq, row.object, observed])
+    if (row.status === 'removed') {
+      if ('fileId' in key || observed === null) return { ...row, revision }
+    } else if (observed) {
+      if (row.object === null) return { status: 'unavailable' }
+      if (
+        row.object === (await fs.fileIdentity(path)) &&
+        !rows.some(
+          (newer) =>
+            newer.status === 'published' &&
+            newer.seq > row.seq &&
+            newer.object === row.object &&
+            publishedPath(newer) === path
+        )
+      )
+        return { ...row, observed, revision }
+    }
+  }
+  return { status: 'none' }
+}
 
 it.each([
   'replacement',
@@ -35,8 +141,8 @@ it.each([
   const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
   const remote = new V2SyncClient(server.token, server.fetch)
   const fs = new MemoryFileSystem()
-  const states = [new MemoryStateStore(), new MemoryStateStore()]
-  const installed = states.map(() => new Map<string, string>())
+  const scheduler = new SimScheduler(3)
+  const states = [new DurableStateStore(scheduler), new DurableStateStore(scheduler)]
   const lines: string[] = []
   const publisher = story === 'swap-both' ? 1 : 0
   const consumer = 1 - publisher
@@ -50,51 +156,20 @@ it.each([
       selective: selectiveDefaults(),
       deleteGuard: false,
       log: (line) => lines.push(line),
-      onApplied: async (change) => {
-        if (!change.fileId) return
-        const object = await fs.fileIdentity(change.path)
-        if (change.kind === 'delete' || object === null) installed[index]!.delete(change.fileId)
-        else installed[index]!.set(change.fileId, object)
-      },
       peerPublications: {
-        lookup: async (key) => {
+        record: (tx, publication) => savePublication(fs, tx, publication),
+        async lookup(key) {
           if (
             index === consumer &&
             unavailableId !== null &&
             ('path' in key ? key.path === 'a.bin' : key.fileId === unavailableId)
           )
             return { status: 'unavailable' }
-          const peer = states[1 - index]!
-          const entry = 'path' in key ? await peer.get(key.path) : await peer.byFileId(key.fileId)
-          if (!entry) return { status: 'none' }
-          const observed = await fs.stat(entry.path)
-          const knownEdit = story === 'edit' && entry.path === 'a.bin' && observed?.mtime === 2000
-          const object = await fs.fileIdentity(entry.path)
-          if (!knownEdit && (object === null || installed[1 - index]!.get(entry.fileId) !== object))
-            return { status: 'none' }
-          if (
-            !observed ||
-            (!knownEdit && (observed.size !== entry.size || observed.mtime !== entry.mtime))
-          )
-            return { status: 'none' }
-          const applied = await peer.getMeta(pullHistoryKey(entry.fileId))
-          if (!applied) return { status: 'none' }
-          const { seq, generation } = JSON.parse(applied) as {
-            seq: number
-            generation: string | null
-          }
-          return {
-            observed,
-            revision: entry.versionId,
-            status: 'published',
-            entry,
-            seq,
-            generation,
-          }
+          return lookupPublication(fs, states[1 - index]!, key)
         },
       },
     })
-  const first = makeEngine(publisher)
+  let first = makeEngine(publisher)
   let second = makeEngine(consumer)
   const firstCommit = vi.spyOn(clients[publisher]!, 'commitRaw')
   const commit = vi.spyOn(clients[consumer]!, 'commitRaw')
@@ -168,6 +243,7 @@ it.each([
       ])
       await first.sync()
       await drop(a)
+      await first.sync()
     } else if (
       story === 'replacement' ||
       story === 'create-replacement' ||
@@ -194,7 +270,21 @@ it.each([
       if (story === 'swap-delete') await drop(b)
       if (story === 'swap-both' || c) await move(b, 'f.bin')
     }
-    if (story === 'edit') await fs.writeAtomic('a.bin', new TextEncoder().encode('aaa'), 2000)
+    if (story === 'edit') {
+      // The simulated editor attributes its atomic save to the object it replaced.
+      const owner = states[publisher]!
+      const raw = await owner.getMeta(publicationKey(b))
+      const publication = JSON.parse(raw!) as StoredPublication
+      expect(await fs.fileIdentity('a.bin')).toBe(publication.object)
+      await fs.writeAtomic('a.bin', new TextEncoder().encode('aaa'), 2000)
+      await owner.setMeta(
+        publicationKey(b),
+        JSON.stringify({
+          ...publication,
+          object: await fs.fileIdentity('a.bin'),
+        })
+      )
+    }
     if (story === 'unavailable') {
       unavailableId = b
       await remote.create('unrelated.bin', 'unrelated')
@@ -203,7 +293,14 @@ it.each([
     expect(firstCommit).not.toHaveBeenCalled()
     await first.stop()
     await second.stop()
+    scheduler.crash()
+    for (const [index, state] of states.entries()) states[index] = state.reopen()
+    first = makeEngine(publisher)
     second = makeEngine(consumer)
+    if (story === 'edit-delete')
+      expect(await savedPublications(states[publisher]!)).toContainEqual(
+        expect.objectContaining({ status: 'removed', fileId: a, path: 'a.bin' })
+      )
     if (story === 'unavailable') {
       await second.sync()
       expect(await fs.stat('unrelated.bin')).not.toBeNull()
@@ -264,6 +361,8 @@ it.each(['state.begin#1', 'state.delete#1', 'state.put#3', 'state.setMeta#1', 's
     const scheduler = new SimScheduler(7)
     let state = new DurableStateStore(scheduler)
     const fs = new MemoryFileSystem()
+    const publisherClock = new SimScheduler(8)
+    let publisherState = new DurableStateStore(publisherClock)
     const published: StateEntry[] = []
     for (const [fileId, oldPath, newPath] of [
       ['a', 'a.bin', 'b.bin'],
@@ -273,30 +372,27 @@ it.each(['state.begin#1', 'state.delete#1', 'state.put#3', 'state.setMeta#1', 's
       const base = { fileId, sha: await sha256(bytes), size: bytes.length, mtime: 1 }
       await state.put({ ...base, path: oldPath, wirePath: oldPath, versionId: fileId + '-old' })
       await fs.writeAtomic(newPath, bytes, 1)
-      published.push({ ...base, path: newPath, wirePath: newPath, versionId: fileId + '-new' })
-    }
-    await state.setCursor(2)
-    const port: PeerPublications = {
-      async lookup(key) {
-        const entry = published.find((item) =>
-          'fileId' in key ? item.fileId === key.fileId : item.path === key.path
-        )
-        if (!entry) return { status: 'none' }
-        return {
+      const entry = { ...base, path: newPath, wirePath: newPath, versionId: fileId + '-new' }
+      published.push(entry)
+      await publisherState.transaction(async (tx) => {
+        await tx.put(entry)
+        await savePublication(fs, tx, {
           status: 'published',
           entry,
-          observed: (await fs.stat(entry.path))!,
-          seq: entry.fileId === 'a' ? 3 : 4,
+          seq: fileId === 'a' ? 3 : 4,
           generation: null,
-          revision: entry.versionId,
-        }
-      },
+        })
+      })
     }
+    await state.setCursor(2)
+    const port: PeerPublications = { lookup: (key) => lookupPublication(fs, publisherState, key) }
     const reconcile = () =>
       new PeerBaselines(port, fs, state, { excluded: () => false }).reconcile({ fileId: 'a' })
     scheduler.cut = cut
     await expect(reconcile()).rejects.toThrow('abandoned epoch')
     state = state.reopen()
+    publisherClock.crash()
+    publisherState = publisherState.reopen()
     expect(await state.byFileId('a')).toMatchObject({ path: 'a.bin', versionId: 'a-old' })
     expect(await state.byFileId('b')).toMatchObject({ path: 'b.bin', versionId: 'b-old' })
     expect(await state.getMeta(pullHistoryKey('a'))).toBeNull()

@@ -131,7 +131,20 @@ export class VerdictRecorder {
 
     const previous = await this.state.byFileId(result.file_id)
     if (result.status === 'applied' && op.op === 'delete') {
-      if (previous !== null) await this.state.delete(previous.path)
+      if (previous !== null) {
+        await this.state.delete(previous.path)
+        const peers = this.opts.peerPublications
+        if (peers?.record && (await this.fs.stat(previous.path)) === null)
+          await peers.record(this.state, {
+            status: 'removed',
+            fileId: result.file_id,
+            path: previous.path,
+            wirePath: previous.wirePath,
+            versionId: result.version_id,
+            seq: result.seq,
+            generation: await this.generation(),
+          })
+      }
       this.report.applied++
       return
     }
@@ -491,7 +504,7 @@ export class VerdictRecorder {
           : { size, mtime }
       : { size, mtime }
     const ctime = await ctimeOfVerifiedIdentity(this.fs, target, observed, have)
-    await this.state.put({
+    const entry = {
       path: target,
       wirePath: result.path,
       fileId: result.file_id,
@@ -500,6 +513,14 @@ export class VerdictRecorder {
       size: have.size,
       mtime: have.mtime,
       ctime,
-    })
+    }
+    await this.state.put(entry)
+    if (sha === result.sha)
+      await this.opts.peerPublications?.record?.(this.state, {
+        status: 'published',
+        entry,
+        seq: result.seq,
+        generation: await this.generation(),
+      })
   }
 }

@@ -38,15 +38,47 @@ export type PeerPublication =
       revision: string
     }
 
+/** A settlement to store, before the host attaches its filesystem ownership evidence. */
+export type PeerPublicationRecord =
+  | (Omit<Extract<PeerPublication, { status: 'published' }>, 'observed' | 'revision'> & {
+      from?: string
+      stageId?: string
+      receiptId?: string
+    })
+  | Omit<Extract<PeerPublication, { status: 'removed' }>, 'revision'>
+
 /** Evidence from other connections on this disk, in this server/vault and caller path space.
- * Persist completed publications (including departures) or recover them from completed receipts
- * before any overlapping engine starts. Keep intermediate placements until peers have caught up.
- * A pending intent is insufficient. Return unavailable for relevant unreadable or unresolved
- * evidence, including ambiguous ownership after a file replacement. Return none after a
- * successful lookup that found no relevant publication. Lookups can run during conditional
+ * Keep one durable publication row per server generation and file ID, indexed by physical
+ * path for lookup. Write it in record(), using the supplied settlement transaction.
+ * Store an installation's entry, exact version sequence and verified object ownership.
+ * If using a write receipt, copy the verified object evidence before core retires the receipt.
+ * Store a removal's former physical and wire paths, file ID, version and sequence as a tombstone. A
+ * manifest-confirmed absence carries a synthetic version and the manifest/feed fence.
+ * Update the path index in the same transaction. A file-ID lookup must also honor a
+ * superseding placement at its recorded path. Retain the last completed placement or
+ * removal until a newer observation supersedes it or overlapping ledgers have caught up.
+ *
+ * Before starting either engine, read these rows and any outstanding filesystem effects.
+ * Index unsettled pull-write:<fileId> intents by ID, source and target. Before a removal
+ * capture, removal-source:<fileId> links to the removal-decision:<id> containing the
+ * base and its path. For a push, the commit journal precedes the request. Retained
+ * push-receipt:<fileId> results and the host's conditional installation receipts
+ * name affected IDs and paths when settlement must resume.
+ * Keep relevant lookups unavailable when the effect's outcome cannot be established.
+ * Recovery can settle the intent and publish the completed row before retiring its receipt.
+ * An intent, equal bytes or the publishing ledger's cursor cannot prove an installation.
+ * A host that cannot verify a recorded object's ownership must report unavailable until
+ * it can distinguish a subsequent edit from another placement. Return none after a
+ * successful lookup that found no applicable evidence. Lookups can run during conditional
  * filesystem effects, so they must neither acquire placement locks nor wait on an engine. */
 export interface PeerPublications {
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
+  /** Called after the filesystem effect, inside the transaction that updates the ledger
+   * and acknowledges the intent. Use only tx for state writes and expose the record only
+   * after commit. The callback may replay after rollback. Receipt references are available
+   * here before normal pull cleanup.
+   * Peer baseline adoption does not republish another connection's evidence. */
+  record?(tx: StateStore, publication: PeerPublicationRecord): Promise<void>
 }
 
 type Proof = Extract<PeerPublication, { revision: string }>
@@ -158,7 +190,6 @@ export class PeerBaselines {
       const row = rows.get(id)
       if (
         (await olderPull(this.state, { file_id: id, seq: proof.seq }, row ?? null)) ||
-        (await this.state.getMeta?.('pull-cleanup:' + id)) != null ||
         (await this.state.getMeta?.('pull-evict:' + id)) != null ||
         (await this.state.getMeta?.(sourceRecreationKey(id))) != null
       )

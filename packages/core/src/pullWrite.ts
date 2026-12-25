@@ -448,17 +448,12 @@ export class PendingPullWrites {
       pending.versionId !== entry.versionId ||
       pending.target !== entry.path ||
       pending.sha !== entry.sha ||
-      pending.size !== entry.size
+      pending.size !== entry.size ||
+      (await this.refused(entry.fileId, [entry.path]))
     )
       return
-    // A move may already have relocated its source before the stage published.
-    // Keep that recovery authority unless the original object is still there.
-    if (
-      pending.from !== null &&
-      (!pending.sourceIdentity ||
-        (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
-    )
-      return
+    // The peer proves the same version at the same target, including when
+    // the peer already relocated the source. Never undo either placement here.
     try {
       const stage = await this.fs.reopenStage(pending.stageId)
       if (stage.offset !== pending.size || (await stage.installed?.())) return
