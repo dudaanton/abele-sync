@@ -435,10 +435,9 @@ export class PullPlacer {
       return recorded
     }
     const peers = this.opts.peerPublications
-    const recorded =
-      peers?.withEffectTurn && entry.size <= MAX_CHUNK_BYTES
-        ? await peers.withEffectTurn(remove, this.opts.signal)
-        : await remove()
+    const recorded = peers?.withEffectTurn
+      ? await peers.withEffectTurn(remove, this.opts.signal)
+      : await remove()
     if (!recorded) return false
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
     if (!this.opts.signal?.aborted)

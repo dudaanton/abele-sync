@@ -13,7 +13,7 @@ import { sha256 } from './hash.js'
 import type { ScanFilter } from './scanner.js'
 import type { StateEntry, StateStore } from './state.js'
 import { transact } from './stateTransaction.js'
-import { downloadToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
+import { downloadToStage, receiveToStage, MAX_TEXT_BYTES, TransferBudget } from './streaming.js'
 
 /** A copy this device cannot make: outside what it syncs, or on a host that cannot write it. */
 export class ConflictCopyError extends Error {}
@@ -69,9 +69,23 @@ export async function keepCopy(
   client: EngineClient,
   fs: FileSystem,
   filter: ScanFilter | undefined,
-  source: CopySource
+  source: CopySource,
+  turn?: {
+    peers: PeerPublications
+    state: StateStore
+    authorize: (path: string) => Promise<boolean>
+    signal?: AbortSignal
+  }
 ): Promise<string> {
   const { content, remote } = source
+  const withTurn = turn?.peers.withEffectTurn?.bind(turn.peers)
+  const publish = (path: string, install: () => Promise<boolean>) =>
+    withTurn
+      ? withTurn(async () => {
+          if (!(await turn!.authorize(path))) throw new ConflictCopyError('copy authority changed')
+          return install()
+        }, turn!.signal)
+      : install()
   for (const path of copyNames(client, filter, source)) {
     if (await fs.stat(path)) {
       if ((await freshFingerprintFile(fs, path, sha256)).sha === content.sha) return path
@@ -81,15 +95,35 @@ export async function keepCopy(
       const from = remote
         ? await client.openVersion!(remote.fileId, remote.versionId, content)
         : await fs.openRead!(source.path)
-      const stage = await fs.beginAtomicWrite(path, content.mtime, null).catch(async (error) => {
-        await from.close()
-        throw error
-      })
+      const mark = async (id: string) => {
+        await turn?.state.setMeta?.('pull-private:' + id, '1')
+      }
+      const stage = await fs
+        .beginAtomicWrite(path, content.mtime, null, withTurn ? mark : undefined)
+        .catch(async (error) => {
+          await from.close()
+          throw error
+        })
       try {
-        await downloadToStage(from, stage, content, new TransferBudget())
+        if (withTurn) {
+          await receiveToStage(from, stage, content, new TransferBudget(), turn!.signal)
+          if (
+            !(await publish(path, async () => {
+              if (await fs.stat(path)) return false
+              await stage.commit()
+              return true
+            }))
+          )
+            continue
+        } else await downloadToStage(from, stage, content, new TransferBudget())
       } catch (error) {
-        await stage.discard()
+        if (!withTurn) await stage.discard()
         throw error
+      } finally {
+        if (withTurn) {
+          await stage.discard()
+          await turn!.state.setMeta?.('pull-private:' + stage.id, null)
+        }
       }
     } else {
       if (content.size > MAX_TEXT_BYTES)
@@ -102,11 +136,13 @@ export async function keepCopy(
       if (!fs.conditionalFile)
         throw new ConflictCopyError('restored conflict needs conditional publication support')
       if (
-        !(await fs.conditionalFile({
-          path,
-          expected: null,
-          effect: { kind: 'write', bytes, mtime: content.mtime },
-        }))
+        !(await publish(path, () =>
+          fs.conditionalFile!({
+            path,
+            expected: null,
+            effect: { kind: 'write', bytes, mtime: content.mtime },
+          })
+        ))
       )
         continue
     }

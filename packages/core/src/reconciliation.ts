@@ -12,6 +12,7 @@ import { isEngineOwn } from './selective.js'
 import { refusedName } from './unsyncable.js'
 import { StagedChanges } from './defer.js'
 import { keepCopy } from './conflictCopy.js'
+import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
 import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
 import { authoredDirectory, authoredJournal } from './journalOrigin.js'
@@ -381,7 +382,8 @@ export async function preserveRestoredEdits(
   found: ScanResult,
   filter?: ScanFilter,
   retiredAuthority = false,
-  deferred?: (path: string) => boolean
+  deferred?: (path: string) => boolean,
+  turns?: { peers: PeerPublications; state: StateStore; signal?: AbortSignal }
 ): Promise<void> {
   const staged = await stagedPaths(state)
   for (const op of found.ops) {
@@ -407,12 +409,26 @@ export async function preserveRestoredEdits(
       continue
     const copyRemote = op.mtime > head.mtime
     const copy = copyRemote ? { sha: head.sha, size: head.size, mtime: head.mtime } : op
-    await keepCopy(client, fs, filter, {
-      path: entry.path,
-      label: copyRemote ? 'remote ' : 'restored ',
-      content: copy,
-      ...(copyRemote ? { remote: { fileId: entry.fileId, versionId: head.version_id } } : {}),
-    })
+    await keepCopy(
+      client,
+      fs,
+      filter,
+      {
+        path: entry.path,
+        label: copyRemote ? 'remote ' : 'restored ',
+        content: copy,
+        ...(copyRemote ? { remote: { fileId: entry.fileId, versionId: head.version_id } } : {}),
+      },
+      turns && {
+        ...turns,
+        authorize: (path) =>
+          peerOwnershipAllowed(turns.peers, turns.state, [
+            { path: entry.path },
+            { path },
+            { fileId: entry.fileId },
+          ]),
+      }
+    )
   }
 }
 
@@ -424,7 +440,8 @@ export async function preserveGenerationConflicts(
   state: StateStore,
   found: ScanResult,
   held: readonly ChangeItem[],
-  filter: ScanFilter
+  filter: ScanFilter,
+  turns?: { peers: PeerPublications; state: StateStore; signal?: AbortSignal }
 ): Promise<void> {
   const entries: StateEntry[] = []
   const ops: ScanResult['ops'] = []
@@ -464,7 +481,9 @@ export async function preserveGenerationConflicts(
     await comparisonState(state, entries),
     { ...found, ops },
     filter,
-    true
+    true,
+    undefined,
+    turns
   )
 }
 

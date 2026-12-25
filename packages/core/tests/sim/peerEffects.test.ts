@@ -12,6 +12,131 @@ import {
   sha256,
 } from '../../src/index.js'
 import { PushDisk } from '../../src/pushDisk.js'
+import { PullPlacer } from '../../src/pullPlace.js'
+import { MAX_CHUNK_BYTES } from '../../src/streaming.js'
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
+import { keepCopy } from '../../src/conflictCopy.js'
+
+it('rechecks authority in the turn after preparing a conflict copy', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new Uint8Array([1])
+  const queue = peerEffectQueue()
+  const path = 'original.bin'
+  await fs.writeAtomic(path, bytes, 1)
+  let reading = false
+  let inTurn = false
+  const read = fs.read.bind(fs)
+  fs.read = async (name) => {
+    expect(inTurn).toBe(false)
+    reading = true
+    return read(name)
+  }
+  await expect(
+    keepCopy(
+      {} as EngineClient,
+      fs,
+      undefined,
+      { path, label: '', content: { sha: await sha256(bytes), size: 1, mtime: 1 } },
+      {
+        state,
+        peers: {
+          lookup: async () => ({ status: 'none' }),
+          withEffectTurn: (work, signal) =>
+            queue(async () => {
+              inTurn = true
+              try {
+                return await work()
+              } finally {
+                inTurn = false
+              }
+            }, signal),
+        },
+        authorize: async () => {
+          expect(inTurn).toBe(true)
+          expect(reading).toBe(true)
+          return false
+        },
+      }
+    )
+  ).rejects.toThrow('copy authority changed')
+  const files = []
+  for await (const info of fs.list()) files.push(info.path)
+  expect(files).toEqual([path])
+})
+
+it('holds one turn from large removal capture through publication', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new Uint8Array(MAX_CHUNK_BYTES + 1)
+  const base = {
+    path: 'victim.bin',
+    wirePath: 'victim.bin',
+    fileId: 'old',
+    versionId: 'v1',
+    sha: await sha256(bytes),
+    size: bytes.length,
+    mtime: 1,
+  }
+  await fs.writeAtomic(base.path, bytes, 1)
+  await state.put(base)
+  const queue = peerEffectQueue()
+  let inTurn = false
+  const conditional = fs.conditionalFile.bind(fs)
+  fs.conditionalFile = (op) => {
+    expect(inTurn).toBe(true)
+    return conditional(op)
+  }
+  const placer = new PullPlacer(
+    {
+      getBlob: async () => {
+        throw new Error('unexpected download')
+      },
+    },
+    fs,
+    state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+      peerPublications: {
+        lookup: async () => ({ status: 'none' }),
+        withEffectTurn: (work, signal) =>
+          queue(async () => {
+            inTurn = true
+            try {
+              return await work()
+            } finally {
+              inTurn = false
+            }
+          }, signal),
+        async record(tx, publication) {
+          expect(inTurn).toBe(true)
+          expect(publication.status).toBe('removed')
+          expect(await tx.byFileId(base.fileId)).toBeNull()
+        },
+      },
+    },
+    sha256
+  )
+  expect(
+    await placer.drop(base, {
+      seq: 2,
+      file_id: base.fileId,
+      version_id: 'v2',
+      op: 'delete',
+      path: base.path,
+      prev_path: null,
+      sha: null,
+      size: null,
+      mtime: null,
+      kind: 'attachment',
+      actor: { kind: 'system', id: 'test', name: 'test' },
+      at: '',
+    })
+  ).toBe(true)
+  expect(await fs.stat(base.path)).toBeNull()
+})
 
 it('holds a push verdict move when its old name now belongs to a peer replacement', async () => {
   const fs = new MemoryFileSystem()

@@ -287,6 +287,8 @@ export class SyncCycle {
     this.localDecisions.clear()
     this.scopedDecisions.clear()
     const { client, fs, state } = this.ctx.opts
+    const peers = this.ctx.opts.peerPublications
+    const copyTurns = peers && { peers, state, signal: this.ctx.signal?.() }
     await this.retries.load()
     if (this.retryRefusedDirectories) this.rewind = true
     const scheduling = { signal: this.ctx.signal?.(), yieldTask: this.ctx.opts.yieldTask }
@@ -515,7 +517,8 @@ export class SyncCycle {
         inspection.found,
         this.scanFilter,
         false,
-        this.ctx.opts.defer
+        this.ctx.opts.defer,
+        copyTurns
       )
     if (!reconciling && reconciliation && reconciliation.phase !== 'complete') invalidateInventory()
     this.ctx.set({ reconciliation })
@@ -596,7 +599,8 @@ export class SyncCycle {
         state,
         inspection.found,
         first.held,
-        this.scanFilter
+        this.scanFilter,
+        copyTurns
       )
     if (reconciling) invalidateInventory()
     // Content inspection and conflict preservation are durable independently of upload.

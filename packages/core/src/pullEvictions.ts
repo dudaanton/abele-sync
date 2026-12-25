@@ -49,40 +49,43 @@ export async function recoverPullEvictions(
     if (retries && !retries.ready(base.wirePath)) continue
     if (await pathRefusal(client, state, [base.path, base.wirePath])) continue
     try {
-      await commitAppliedSettlement(
-        state,
-        async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
-        async (tx) => {
-          // A different intent or baseline is not proof that this eviction settled.
-          if ((await tx.getMeta?.(key)) !== raw) return
-          if (await pathRefusal(client, tx, [base.path, base.wirePath])) return
-          const entry = await pathOccupant(fs, tx, base.path, base.fileId)
-          const same =
-            replayAuthority(base.fileId, base, await tx.byFileId(base.fileId), entry) &&
-            entry !== null &&
-            (['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
-              (field) => entry[field] === base[field]
+      const acknowledge = () =>
+        commitAppliedSettlement(
+          state,
+          async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
+          async (tx) => {
+            // A different intent or baseline is not proof that this eviction settled.
+            if ((await tx.getMeta?.(key)) !== raw) return
+            if (await pathRefusal(client, tx, [base.path, base.wirePath])) return
+            const entry = await pathOccupant(fs, tx, base.path, base.fileId)
+            const same =
+              replayAuthority(base.fileId, base, await tx.byFileId(base.fileId), entry) &&
+              entry !== null &&
+              (['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
+                (field) => entry[field] === base[field]
+              )
+            if (
+              !same ||
+              (await fs.stat(base.path)) !== null ||
+              !(await peerOwnershipAllowed(
+                peers,
+                tx,
+                [{ path: base.path }, { fileId: base.fileId }],
+                { row: base }
+              ))
             )
-          if (
-            !same ||
-            (await fs.stat(base.path)) !== null ||
-            !(await peerOwnershipAllowed(
-              peers,
-              tx,
-              [{ path: base.path }, { fileId: base.fileId }],
-              { row: base }
-            ))
-          )
-            return
-          checkCancellation(signal)
-          await tx.delete(base.path)
-          await commitRemoval(tx, base, fs)
-          await tx.setMeta?.(key, null)
-          await retries?.succeeded(base.wirePath, 'recovery', tx, key)
-          await retries?.succeeded(key, 'recovery', tx, key)
-          checkCancellation(signal)
-        }
-      )
+              return
+            checkCancellation(signal)
+            await tx.delete(base.path)
+            await commitRemoval(tx, base, fs)
+            await tx.setMeta?.(key, null)
+            await retries?.succeeded(base.wirePath, 'recovery', tx, key)
+            await retries?.succeeded(key, 'recovery', tx, key)
+            checkCancellation(signal)
+          }
+        )
+      if (peers?.withEffectTurn) await peers.withEffectTurn(acknowledge, signal)
+      else await acknowledge()
     } catch (error) {
       checkCancellation(signal)
       if (!retries || !isFileFailure(error)) throw error

@@ -12,6 +12,7 @@ import { checkCancellation } from './cancellation.js'
 import type { FileSystem } from './fs.js'
 import type { FileRetries } from './fileRetry.js'
 import { DEPARTURE_MARK, writeDepartureMark } from './departureMarks.js'
+import type { PeerPublications } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 
 export interface DepartureEvent {
@@ -194,11 +195,12 @@ export async function dispatchDepartures(
   client: Pick<EngineClient, 'settleDeparture' | 'prepareDepartureCohort'>,
   signal?: AbortSignal,
   limit = 1000,
-  retries?: FileRetries
+  retries?: FileRetries,
+  withTurn?: PeerPublications['withEffectTurn']
 ): Promise<void> {
   const obligations: DepartureObligation[] = []
   const work = new ScanWork({ ...scanScheduling(state), signal })
-  if (client.prepareDepartureCohort)
+  if (!withTurn && client.prepareDepartureCohort)
     for (const sequence of await settlementSequences(state, limit)) {
       const pause = work.step()
       if (pause) await pause
@@ -211,7 +213,7 @@ export async function dispatchDepartures(
       if (retries && !retries.ready(row.event.path, 'departure')) break
       obligations.push(row)
     }
-  const cohort = await client.prepareDepartureCohort?.(obligations, signal)
+  const cohort = withTurn ? undefined : await client.prepareDepartureCohort?.(obligations, signal)
   try {
     for (let count = 0; count < limit; count++) {
       const pause = work.step()
@@ -237,63 +239,73 @@ export async function dispatchDepartures(
         )
           row.supersededBy = proof.event
       }
-      const publish = await client.settleDeparture?.(row, signal)
-      checkCancellation(signal)
-      const wait = () =>
-        commitAppliedSettlement(
-          state,
-          async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
-          async (tx) => {
-            if ((await tx.getMeta!(key(sequence))) !== raw) return
-            await retries?.failed(
-              row.event.path,
-              'departure',
-              new Error('connection departure awaits host handling or local authority'),
-              false,
-              tx,
-              key(sequence)
-            )
-          }
-        )
-      if (!publish) {
-        if (retries) await wait()
-        return
-      }
-      checkCancellation(signal)
-      await commitAppliedSettlement(
-        state,
-        async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
-        async (tx) => {
-          if ((await tx.getMeta!(key(sequence))) !== raw) throw new Error('departure owner changed')
-          if (!(await publish(tx))) return
-          if (
-            !(await predatesDeparture(
-              tx,
-              row.event.file_id,
-              sequence,
-              row.connection,
-              row.generation
-            ))
-          )
-            await tx.setMeta!(
-              completedKey(row.event.file_id),
-              JSON.stringify({
-                connection: row.connection,
-                generation: row.generation,
-                event: row.event,
-              })
-            )
-          await tx.setMeta!(key(sequence), JSON.stringify({ ...row, pending: false }))
-          await indexSettlement(tx, sequence, false)
-          await retries?.succeeded(row.event.path, 'departure', tx)
+      const settle = async (): Promise<boolean> => {
+        const one = withTurn ? await client.prepareDepartureCohort?.([row], signal) : undefined
+        try {
+          const publish = await client.settleDeparture?.(row, signal)
           checkCancellation(signal)
+          const wait = () =>
+            commitAppliedSettlement(
+              state,
+              async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
+              async (tx) => {
+                if ((await tx.getMeta!(key(sequence))) !== raw) return
+                await retries?.failed(
+                  row.event.path,
+                  'departure',
+                  new Error('connection departure awaits host handling or local authority'),
+                  false,
+                  tx,
+                  key(sequence)
+                )
+              }
+            )
+          if (!publish) {
+            if (retries) await wait()
+            return false
+          }
+          checkCancellation(signal)
+          await commitAppliedSettlement(
+            state,
+            async () => ({ reached: await state.getCursor(), firstUnresolved: null }),
+            async (tx) => {
+              if ((await tx.getMeta!(key(sequence))) !== raw)
+                throw new Error('departure owner changed')
+              if (!(await publish(tx))) return
+              if (
+                !(await predatesDeparture(
+                  tx,
+                  row.event.file_id,
+                  sequence,
+                  row.connection,
+                  row.generation
+                ))
+              )
+                await tx.setMeta!(
+                  completedKey(row.event.file_id),
+                  JSON.stringify({
+                    connection: row.connection,
+                    generation: row.generation,
+                    event: row.event,
+                  })
+                )
+              await tx.setMeta!(key(sequence), JSON.stringify({ ...row, pending: false }))
+              await indexSettlement(tx, sequence, false)
+              await retries?.succeeded(row.event.path, 'departure', tx)
+              checkCancellation(signal)
+            }
+          )
+          // A failed publication check must not spin on the same owner this pass.
+          if ((await firstSettlementSequence(state)) === sequence) {
+            if (retries) await wait()
+            return false
+          }
+          return true
+        } finally {
+          await one?.close()
         }
-      )
-      // A failed publication check must not spin on the same owner this pass.
-      if ((await firstSettlementSequence(state)) === sequence) {
-        if (retries) await wait()
-        return
       }
+      if (!(await (withTurn ? withTurn(settle, signal) : settle()))) return
     }
   } finally {
     await cohort?.close()

@@ -6,6 +6,53 @@ import { commitAppliedSettlement } from '../../src/settlement.js'
 import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { EpochError, SimScheduler } from './scheduler.js'
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
+
+it('keeps departure host handling and acknowledgement in one turn', async () => {
+  const state = new DurableStateStore(new SimScheduler(1))
+  const queue = peerEffectQueue()
+  let turn = 0
+  await captureDepartures(state, [
+    {
+      connection: 'test',
+      generation: null,
+      event: {
+        type: 'removal',
+        file_id: 'file',
+        path: 'a.md',
+        cursor: 1,
+        at: '2026-01-01T00:00:00.000Z',
+      },
+    },
+  ])
+  await dispatchDepartures(
+    state,
+    {
+      async settleDeparture() {
+        expect(turn).toBe(1)
+        return async (tx) => {
+          expect(turn).toBe(1)
+          await tx.setMeta!('host-handled', 'yes')
+          return true
+        }
+      },
+    },
+    undefined,
+    1000,
+    undefined,
+    (work, signal) =>
+      queue(async () => {
+        turn++
+        try {
+          return await work()
+        } finally {
+          turn++
+        }
+      }, signal)
+  )
+  expect(turn).toBe(2)
+  expect(await state.getMeta('host-handled')).toBe('yes')
+})
 
 describe.each(['remove', 'retain', 'defer'] as const)(
   'replays departure capture, host handling and publication through every crash/recovery cut (host=%s)',

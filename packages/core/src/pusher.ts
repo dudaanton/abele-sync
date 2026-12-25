@@ -1114,6 +1114,9 @@ class Pusher {
       )
     if (touchesDeferred(this.opts.defer, wirePath)) return null
     const { retries } = this.opts
+    const peers = this.opts.peerPublications
+    const turn = <T>(work: () => Promise<T>) =>
+      peers?.withEffectTurn ? peers.withEffectTurn(work, this.opts.signal) : work()
     /** How the file's own move to its copy ended, if one is on record. */
     const moved = async (): Promise<'moved' | 'waiting' | null> => {
       const end =
@@ -1132,7 +1135,7 @@ class Pusher {
       return end === 'waiting' || end === 'missing' ? 'waiting' : null
     }
     // One a stop cut off comes first: while it is not settled, neither name is touched.
-    const before = await moved()
+    const before = await turn(moved)
     if (before !== null) return before
     // Not at the first refusal, which is reported: the copy may only come with the next pull,
     // and what it was made from is then retired by its own proof (`retireConflictResidue`).
@@ -1155,13 +1158,8 @@ class Pusher {
           row: entry,
         })
       if (entry === null) {
-        const copy = await moveToCopy(
-          this.client,
-          this.fs,
-          this.opts.filter,
-          source,
-          undefined,
-          authorizeCopy
+        const copy = await turn(() =>
+          moveToCopy(this.client, this.fs, this.opts.filter, source, undefined, authorizeCopy)
         )
         if (copy === null) return null
         tell(`is now ${copy}`)
@@ -1173,17 +1171,30 @@ class Pusher {
         if (this.opts.filter?.excluded(head.path, head.size)) {
           // The head is more than this device syncs, so its path is left empty here. The entry
           // goes only once the file has: one that stays keeps its history and is asked about again.
-          await moveToCopy(
-            this.client,
-            this.fs,
-            this.opts.filter,
-            source,
-            (copy) => noteCopyMove(this.state, entry, copy, retries),
-            authorizeCopy
-          )
-          return await moved()
+          return await turn(async () => {
+            await moveToCopy(
+              this.client,
+              this.fs,
+              this.opts.filter,
+              source,
+              (copy) => noteCopyMove(this.state, entry, copy, retries),
+              authorizeCopy
+            )
+            return await moved()
+          })
         }
-        const copy = await keepCopy(this.client, this.fs, this.opts.filter, source)
+        const copy = await keepCopy(
+          this.client,
+          this.fs,
+          this.opts.filter,
+          source,
+          peers && {
+            peers,
+            state: this.state,
+            authorize: authorizeCopy,
+            signal: this.opts.signal,
+          }
+        )
         tell(`is kept as ${copy}`)
       }
       return {
@@ -1201,7 +1212,7 @@ class Pusher {
       if (!(error instanceof ConflictCopyError) && !isFileFailure(error)) throw error
       this.opts.log?.(`push: ${wirePath}: no copy could be kept: ${(error as Error).message}`)
       // A move that failed late may have been made all the same.
-      return moved()
+      return turn(moved)
     }
   }
 

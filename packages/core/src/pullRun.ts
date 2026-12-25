@@ -297,7 +297,7 @@ export class Puller {
   async run(): Promise<void> {
     await this.placer.pending.recoverCleanup(false)
     await this.placer.pending.flushCleanup()
-    await dispatchDepartures(this.state, this.client, this.opts.signal, 1000, this.opts.retries)
+    await this.dispatchDepartures()
     await importLegacyPullHolds(this.state, this.client)
     this.reached = this.report.cursor
     this.inventoryComplete = this.report.cursor > 0
@@ -809,7 +809,7 @@ export class Puller {
     checkCancellation(this.opts.signal)
     const page = await this.client.changes(since, CHANGES_PAGE)
     await captureDepartures(this.state, page.departures ?? [], this.fs, page.memberships)
-    await dispatchDepartures(this.state, this.client, this.opts.signal, 1000, this.opts.retries)
+    await this.dispatchDepartures()
     for (const change of page.items)
       firsts.set(change.file_id, Math.min(firsts.get(change.file_id) ?? change.seq, change.seq))
     const complete =
@@ -823,6 +823,18 @@ export class Puller {
       firsts,
       complete,
     }
+  }
+
+  private dispatchDepartures(): Promise<void> {
+    const peers = this.opts.peerPublications
+    return dispatchDepartures(
+      this.state,
+      this.client,
+      this.opts.signal,
+      1000,
+      this.opts.retries,
+      peers?.withEffectTurn?.bind(peers)
+    )
   }
 
   /** A feed can route a permutation through an unoccupied temporary name.
@@ -939,12 +951,13 @@ export class Puller {
       const base = await this.state.byFileId(change.file_id)
       if (base) bases.push(base)
     }
-    const cohort = bases.length
-      ? await prepareCaptureCohort(this.fs, this.state, bases, {
-          signal: this.opts.signal,
-          peerPublications: this.opts.peerPublications,
-        })
-      : undefined
+    const cohort =
+      bases.length && !this.opts.peerPublications?.withEffectTurn
+        ? await prepareCaptureCohort(this.fs, this.state, bases, {
+            signal: this.opts.signal,
+            peerPublications: this.opts.peerPublications,
+          })
+        : undefined
     bindRemovalCohort(this.placer, cohort)
     try {
       await this.pageItems(changes, peers, completed)
