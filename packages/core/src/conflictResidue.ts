@@ -1,3 +1,4 @@
+import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
 import type { FileSystem } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import type { StateStore } from './state.js'
@@ -76,7 +77,8 @@ export async function retireConflictResidue(
   state: StateStore,
   path: string,
   fileId: string,
-  hash: (bytes: Uint8Array) => Promise<string>
+  hash: (bytes: Uint8Array) => Promise<string>,
+  peers?: PeerPublications
 ): Promise<boolean> {
   if (!fs.conditionalFile || !fs.fileIdentity || !state.getMeta || !state.setMeta) return false
   const raw = await state.getMeta(key(path))
@@ -92,6 +94,7 @@ export async function retireConflictResidue(
   // Recheck durable ownership and copy coverage there; the adapter verifies
   // the captured victim against `expected` before committing its removal.
   const covered = async () => {
+    if (!(await peerOwnershipAllowed(peers, state, [{ path }], { row: null }))) return false
     if ((await state.getMeta!(key(path))) !== raw) return false
     if ((await pathOccupant(fs, state, path, fileId)) !== null) return false
     const copy = await state.byFileId(saved.copyFileId)
@@ -101,6 +104,8 @@ export async function retireConflictResidue(
       copy.sha !== saved.sha ||
       copy.size !== saved.size
     )
+      return false
+    if (!(await peerOwnershipAllowed(peers, state, [{ path: copy.path }], { row: copy })))
       return false
     const copyInfo = await fs.stat(copy.path)
     if (copyInfo === null || copyInfo.size !== copy.size) return false

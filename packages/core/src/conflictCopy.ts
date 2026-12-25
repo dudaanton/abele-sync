@@ -1,3 +1,4 @@
+import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
 import {
   AbeleError,
   fitGeneratedName,
@@ -124,12 +125,14 @@ export async function moveToCopy(
   filter: ScanFilter | undefined,
   source: CopySource,
   /** Told the name about to be taken, before the file moves to it. */
-  before?: (copy: string) => Promise<void>
+  before?: (copy: string) => Promise<void>,
+  authorize?: (copy: string) => Promise<boolean>
 ): Promise<string | null> {
   if (!fs.conditionalFile) return null
   for (const path of copyNames(client, filter, source)) {
     if (await fs.stat(path)) continue
     await before?.(path)
+    if (authorize && !(await authorize(path))) return null
     const moved = await fs.conditionalFile({
       path: source.path,
       expected: source.content,
@@ -196,7 +199,8 @@ export async function settleCopyMove(
   fs: FileSystem,
   state: StateStore,
   fileId: string,
-  retries?: FileRetries
+  retries?: FileRetries,
+  peers?: PeerPublications
 ): Promise<CopyMoveEnd> {
   const key = copyMoveKey(fileId)
   const raw = await state.getMeta?.(key)
@@ -205,6 +209,9 @@ export async function settleCopyMove(
   const { path, copy } = move
   const names = namesOf(move)
   retries?.holdCopy(fileId, names)
+  const owned = (tx: StateStore) =>
+    peerOwnershipAllowed(peers, tx, [{ path }, { path: copy }, { fileId }])
+  if (!(await owned(state))) return 'waiting'
   let stayed = false
   try {
     stayed = (await fs.stat(path)) !== null
@@ -217,11 +224,14 @@ export async function settleCopyMove(
       for (const name of names) await retries?.failed(name, 'recovery', error, true, state, key)
     return error instanceof AtNeitherName ? 'missing' : 'waiting'
   }
-  await transact(state, async (tx) => {
+  const settled = await transact(state, async (tx) => {
+    if (!(await owned(tx))) return false
     if (!stayed && (await tx.byFileId(fileId))?.path === path) await tx.delete(path)
     await tx.setMeta?.(key, null)
     for (const name of names) await retries?.succeeded(name, 'recovery', tx, key)
+    return true
   })
+  if (!settled) return 'waiting'
   retries?.releaseCopy(fileId)
   return stayed ? 'stayed' : { copy }
 }
@@ -283,7 +293,8 @@ export async function recoverCopyMoves(
   state: StateStore,
   retries: FileRetries,
   log: (line: string) => void,
-  again = false
+  again = false,
+  peers?: PeerPublications
 ): Promise<string[]> {
   const ids = ((await state.metadataKeys?.(COPY_MOVE_PREFIX)) ?? []).map((key) =>
     key.slice(COPY_MOVE_PREFIX.length)
@@ -294,7 +305,7 @@ export async function recoverCopyMoves(
   retries.releaseCopies()
   const gone: string[] = []
   for (const fileId of ids) {
-    const end = await settleCopyMove(fs, state, fileId, retries)
+    const end = await settleCopyMove(fs, state, fileId, retries, peers)
     if (typeof end === 'object') log(`push: finished moving a file to its copy ${end.copy}`)
     else if (
       !again &&

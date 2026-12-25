@@ -1,4 +1,4 @@
-import { peerPushAllowed } from './peerPublications.js'
+import { peerOwnershipAllowed, peerPushAllowed } from './peerPublications.js'
 import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
 import { resolveLocalFile } from './localPaths.js'
@@ -255,7 +255,8 @@ export async function push(
             state,
             scan.diskPaths.get(op.path) ?? op.path,
             '',
-            opts.hash ?? sha256
+            opts.hash ?? sha256,
+            opts.peerPublications
           )
         ) {
           await opts.retries?.succeeded(op.path, 'push')
@@ -1105,7 +1106,15 @@ class Pusher {
     const { retries } = this.opts
     /** How the file's own move to its copy ended, if one is on record. */
     const moved = async (): Promise<'moved' | 'waiting' | null> => {
-      const end = entry && (await settleCopyMove(this.fs, this.state, entry.fileId, retries))
+      const end =
+        entry &&
+        (await settleCopyMove(
+          this.fs,
+          this.state,
+          entry.fileId,
+          retries,
+          this.opts.peerPublications
+        ))
       if (end !== null && typeof end === 'object') {
         tell(`is now ${end.copy}`)
         return 'moved'
@@ -1131,8 +1140,19 @@ class Pusher {
       if (proof.sha !== op.sha || proof.size !== op.size) return null
       const content = { sha: op.sha, size: op.size, mtime: op.mtime }
       const source = { path, label: '', content }
+      const authorizeCopy = (copy: string) =>
+        peerOwnershipAllowed(this.opts.peerPublications, this.state, [{ path }, { path: copy }], {
+          row: entry,
+        })
       if (entry === null) {
-        const copy = await moveToCopy(this.client, this.fs, this.opts.filter, source)
+        const copy = await moveToCopy(
+          this.client,
+          this.fs,
+          this.opts.filter,
+          source,
+          undefined,
+          authorizeCopy
+        )
         if (copy === null) return null
         tell(`is now ${copy}`)
         return 'moved'
@@ -1143,8 +1163,13 @@ class Pusher {
         if (this.opts.filter?.excluded(head.path, head.size)) {
           // The head is more than this device syncs, so its path is left empty here. The entry
           // goes only once the file has: one that stays keeps its history and is asked about again.
-          await moveToCopy(this.client, this.fs, this.opts.filter, source, (copy) =>
-            noteCopyMove(this.state, entry, copy, retries)
+          await moveToCopy(
+            this.client,
+            this.fs,
+            this.opts.filter,
+            source,
+            (copy) => noteCopyMove(this.state, entry, copy, retries),
+            authorizeCopy
           )
           return await moved()
         }

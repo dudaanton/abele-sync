@@ -95,7 +95,8 @@ export interface EngineClient {
     state: StateStore,
     excludeDirectory?: (path: string) => boolean,
     signal?: AbortSignal,
-    deferLocalScan?: boolean
+    deferLocalScan?: boolean,
+    peerPublications?: import('./peerPublications.js').PeerPublications
   ): Promise<void>
   scanLocal?(fs: FileSystem, signal?: AbortSignal, changed?: ReadonlySet<string>): Promise<void>
   /** Send this ledger's own folder operation again if its answer was lost. */

@@ -108,11 +108,16 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
  * Put a file back where it was before an unfinished pull moved it. True when nothing of that
  * move is left: it is back, or what is at the target now is somebody's work and stays there.
  */
-async function undoMove(fs: FileSystem, { from, target, base }: Intent): Promise<boolean> {
+async function undoMove(
+  fs: FileSystem,
+  { from, target, base }: Intent,
+  authorize: () => boolean | Promise<boolean>
+): Promise<boolean> {
   if (from === null || (await fs.stat(from)) !== null || (await fs.stat(target)) === null)
     return true
   if (base === null) return false
   const { sha, size, mtime } = base
+  if (!(await authorize())) return false
   if (
     await fs.conditionalFile?.({
       path: target,
@@ -260,7 +265,13 @@ export async function recoverPendingPullWrites(
               report.held.push(change)
               continue
             }
-            if (!(await undoMove(fs, intent))) throw error
+            if (!(await undoMove(fs, intent, peerAuthority))) {
+              if (!(await peerAuthority())) {
+                report.held.push(change)
+                continue
+              }
+              throw error
+            }
             opts.log?.(`pull: dropping the unfinished download of ${path}: ${error.message}`)
           } else if (!stageMissing(error) || intent.stageId === undefined) throw error
           const current = await state.getMeta?.(`pull-write:${fileId}`)

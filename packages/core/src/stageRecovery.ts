@@ -9,12 +9,13 @@ export async function recoverOrphanStages(
   fs: FileSystem,
   state: StateStore,
   log?: (line: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  shared = false
 ): Promise<void> {
   if (!fs.listStages) return
   const work = new ScanWork({ signal })
   // Without a complete owner index, a stage might hold the only unpublished bytes.
-  if (!state.metadataKeys || !state.getMeta) {
+  if (shared || !state.metadataKeys || !state.getMeta) {
     for await (const stage of fs.listStages()) {
       await work.step()
       log?.(`sync: stage ${stage.id} has unclear ownership; retained for recovery`)

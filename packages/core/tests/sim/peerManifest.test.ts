@@ -1,4 +1,6 @@
 import { expect, it } from 'vitest'
+import { PeerBaselines, type PeerPublications } from '../../src/peerPublications.js'
+
 import {
   ExpectedWrites,
   MemoryFileSystem,
@@ -61,3 +63,39 @@ it.each(['unavailable', 'published'] as const)(
     expect(report.held).toEqual([expect.objectContaining({ file_id: 'f' })])
   }
 )
+
+it('uses an older tombstone to separate a replacement that now owns its path', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const old = await row()
+  const replacement = { ...old, fileId: 'replacement', versionId: 'new' }
+  await fs.writeAtomic(old.path, bytes, 1)
+  await state.put(old)
+  await state.setCursor(6)
+  const peers: PeerPublications = {
+    async lookup(key) {
+      if ('fileId' in key && key.fileId === old.fileId)
+        return {
+          status: 'removed',
+          fileId: old.fileId,
+          versionId: 'deleted',
+          seq: 4,
+          path: old.path,
+          wirePath: old.wirePath,
+          generation: null,
+          revision: 'd',
+        }
+      return {
+        status: 'published',
+        entry: replacement,
+        observed: (await fs.stat(old.path))!,
+        seq: 5,
+        generation: null,
+        revision: 'r',
+      }
+    },
+  }
+  await new PeerBaselines(peers, fs, state, { excluded: () => false }).reconcile({ path: old.path })
+  expect(await state.byFileId(old.fileId)).toBeNull()
+  expect(await state.byFileId(replacement.fileId)).toEqual(replacement)
+})

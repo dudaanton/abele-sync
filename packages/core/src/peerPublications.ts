@@ -190,9 +190,14 @@ export class PeerBaselines {
       if (result.status === 'unavailable') blocked = true
       if (!('revision' in result) || result.generation !== generation) continue
       if (result.seq <= cursor) {
-        if (result.status === 'removed') continue
-        const base = await this.state.byFileId(result.entry.fileId)
-        if (
+        const base = await this.state.byFileId(identity(result))
+        if (result.status === 'removed') {
+          if (
+            base === null ||
+            (await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base))
+          )
+            continue
+        } else if (
           base?.path === result.entry.path &&
           (base.versionId === result.entry.versionId ||
             (await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base)))
@@ -346,7 +351,6 @@ export async function peerOwnershipAllowed(
 ): Promise<boolean> {
   if (!port) return true
   const generation = await generationOf(state)
-  const cursor = await state.getCursor()
   for (const key of keys) {
     const proof = await port.lookup(key)
     if (proof.status === 'unavailable') return false
@@ -354,7 +358,8 @@ export async function peerOwnershipAllowed(
     const id = identity(proof)
     const row = base ? base.row : await state.byFileId(id)
     if (proof.status === 'removed') {
-      if (proof.seq > cursor && row?.fileId === id) return false
+      if (row?.fileId === id && !(await olderPull(state, { file_id: id, seq: proof.seq }, row)))
+        return false
       continue
     }
     if (row?.fileId !== id || row.path !== proof.entry.path) return false

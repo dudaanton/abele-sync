@@ -1,5 +1,10 @@
 import { expiredManifestCursor } from './continuation.js'
 import {
+  peerOwnershipAllowed,
+  publishPeerSettlement,
+  type PeerPublications,
+} from './peerPublications.js'
+import {
   captureRemoval,
   commitRemoval,
   recoverRemovals,
@@ -96,7 +101,7 @@ export class V2EngineClient implements EngineClient {
   private connectionInfo: V2Connection | undefined
   private readonly files = new Map<string, Extract<V2ManifestItem, { sha: string }>>()
   private readonly byteSources = new Map<string, Extract<V2ManifestItem, { sha: string }>>()
-  private ports: { fs: FileSystem; state: StateStore } | undefined
+  private ports: { fs: FileSystem; state: StateStore; peers?: PeerPublications } | undefined
   private departureCohort: RemovalCohort | undefined
   private directories: V2Directories | undefined
   private departureExcluded: (path: string) => boolean = () => false
@@ -182,11 +187,12 @@ export class V2EngineClient implements EngineClient {
     state: StateStore,
     excludeDirectory: (path: string) => boolean = () => false,
     signal?: AbortSignal,
-    deferLocalScan = false
+    deferLocalScan = false,
+    peers?: PeerPublications
   ) {
     if (!state.getMeta || !state.setMeta)
       throw new AbeleError('invalid_request', 'token sync requires durable metadata state ports')
-    this.ports = { fs, state }
+    this.ports = { fs, state, peers }
     this.departureExcluded = excludeDirectory
     this.http.generation = undefined
     await this.connection(signal)
@@ -570,7 +576,10 @@ export class V2EngineClient implements EngineClient {
       if (row.base && !this.authoredDepartures.has(row.event.path)) bases.push(row.base)
     }
     if (!bases.length && !this.onRemovalCohort) return
-    const cohort = await prepareCaptureCohort(this.ports.fs, this.ports.state, bases, { signal })
+    const cohort = await prepareCaptureCohort(this.ports.fs, this.ports.state, bases, {
+      signal,
+      peerPublications: this.ports.peers,
+    })
     this.departureCohort = cohort
     return {
       close: async () => {
@@ -591,7 +600,7 @@ export class V2EngineClient implements EngineClient {
       row.generation !== (this.http.observedGeneration ?? null)
     )
       return false as const
-    const { state, fs } = this.ports
+    const { state, fs, peers } = this.ports
     const { event, base } = row
     if (row.supersededBy) {
       if (row.supersededBy.file_id !== event.file_id || row.supersededBy.cursor <= event.cursor)
@@ -601,7 +610,7 @@ export class V2EngineClient implements EngineClient {
     // Standalone departure dispatch also replays after crashes, outside Cycle.
     // Reconcile its previous reversible capture before acquiring a fresh owner.
     if (base && !this.departureCohort?.owner(base))
-      await recoverRemovals(fs, state, { signal }, base.path)
+      await recoverRemovals(fs, state, { signal, peerPublications: peers }, base.path)
     // Membership changes even when exclusion/retention blocks local cleanup.
     // Keep the owned obligation; this mark cannot acknowledge its effects.
     if (!this.departed.has(event.path)) {
@@ -633,6 +642,10 @@ export class V2EngineClient implements EngineClient {
         return false
       const target = base?.path ?? event.path
       return (
+        (!base ||
+          (await peerOwnershipAllowed(peers, tx, [{ path: target }, { fileId: base.fileId }], {
+            row: base,
+          }))) &&
         replayAuthority(
           event.file_id,
           base,
@@ -680,7 +693,8 @@ export class V2EngineClient implements EngineClient {
           row.sourceIdentity,
           base,
           signal,
-          this.departureCohort
+          this.departureCohort,
+          peers
         ))
       )
         return false as const
@@ -694,6 +708,17 @@ export class V2EngineClient implements EngineClient {
       if (base) {
         await tx.delete(base.path)
         await commitRemoval(tx, base, fs)
+        if (!retain)
+          await publishPeerSettlement(
+            peers,
+            tx,
+            base,
+            {
+              version_id: `departure:${base.versionId}`,
+              seq: event.cursor,
+            },
+            { status: 'removed' }
+          )
       }
       afterStateCommit(tx, () => {
         this.authoredDepartures.delete(event.path)

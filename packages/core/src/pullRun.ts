@@ -858,7 +858,10 @@ export class Puller {
       if (base) bases.push(base)
     }
     const cohort = bases.length
-      ? await prepareCaptureCohort(this.fs, this.state, bases, { signal: this.opts.signal })
+      ? await prepareCaptureCohort(this.fs, this.state, bases, {
+          signal: this.opts.signal,
+          peerPublications: this.opts.peerPublications,
+        })
       : undefined
     bindRemovalCohort(this.placer, cohort)
     try {

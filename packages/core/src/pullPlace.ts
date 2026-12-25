@@ -273,6 +273,7 @@ export class PullPlacer {
     const before = await this.fs.stat(target)
     if (before === null) return false
     const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
+    if (this.opts.peerPublications && occupant && occupant.fileId !== change.file_id) return 'held'
     if (
       !newest &&
       occupant !== null &&
@@ -431,7 +432,14 @@ export class PullPlacer {
 
   /** Retire only a source named by a durable conflict verdict, after verifying its copy. */
   async dropCoveredUntracked(change: ChangeItem, path = change.path): Promise<boolean> {
-    return retireConflictResidue(this.fs, this.state, path, change.file_id, this.hash)
+    return retireConflictResidue(
+      this.fs,
+      this.state,
+      path,
+      change.file_id,
+      this.hash,
+      this.opts.peerPublications
+    )
   }
 
   /** `remove`, with something in the way reported rather than thrown. */
@@ -484,14 +492,20 @@ export class PullPlacer {
         base,
         async () =>
           (await authorize()) &&
-          (await peerOwnershipAllowed(this.opts.peerPublications, this.state, [{ path }], {
-            row: base,
-          })),
+          (await peerOwnershipAllowed(
+            this.opts.peerPublications,
+            this.state,
+            [{ path }, { fileId: base.fileId }],
+            {
+              row: base,
+            }
+          )),
         undefined,
         undefined,
         base,
         this.opts.signal,
-        removalCohorts.get(this)?.()
+        removalCohorts.get(this)?.(),
+        this.opts.peerPublications
       )
     } catch (error) {
       if (!this.inTheWay(error)) throw error
@@ -1104,6 +1118,9 @@ export class PullPlacer {
     const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
     if (occupant !== null) {
       if (occupant.fileId === change.file_id) return { free: observed }
+      // The arriving identity has no sequenced departure for its predecessor.
+      // Keep that ledger row and object until its own effect can settle.
+      if (this.opts.peerPublications) return 'held'
       await this.settlement()
       // Unknown hosts use conservative name equivalence. An alias may therefore
       // be a distinct public file: never evict it as an exact-path replacement.
@@ -1220,6 +1237,8 @@ export class PullPlacer {
       async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
       async (tx) => {
         if (
+          (this.opts.peerPublications &&
+            !(await peerPullAllowed(this.opts.peerPublications, tx, change, base, target))) ||
           !(await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).authorizes(
             change,
             base,

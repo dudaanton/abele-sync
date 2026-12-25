@@ -10,6 +10,7 @@ import { checkCancellation } from './cancellation.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import { pathRefusal } from './placementRefusal.js'
 import type { EngineClient } from './engineClient.js'
+import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
 
 export const evictionKey = (fileId: string) => `pull-evict:${fileId}`
 export async function recoverPullEvictions(
@@ -17,7 +18,8 @@ export async function recoverPullEvictions(
   state: StateStore,
   signal?: AbortSignal,
   retries?: FileRetries,
-  client: Pick<EngineClient, 'pathRefusal'> = {}
+  client: Pick<EngineClient, 'pathRefusal'> = {},
+  peers?: PeerPublications
 ): Promise<void> {
   const keys = (await state.metadataKeys?.('pull-evict:')) ?? []
   const work = new ScanWork({ signal })
@@ -61,7 +63,17 @@ export async function recoverPullEvictions(
             (['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
               (field) => entry[field] === base[field]
             )
-          if (!same || (await fs.stat(base.path)) !== null) return
+          if (
+            !same ||
+            (await fs.stat(base.path)) !== null ||
+            !(await peerOwnershipAllowed(
+              peers,
+              tx,
+              [{ path: base.path }, { fileId: base.fileId }],
+              { row: base }
+            ))
+          )
+            return
           checkCancellation(signal)
           await tx.delete(base.path)
           await commitRemoval(tx, base, fs)

@@ -99,6 +99,32 @@ and complete without acquiring placement locks or waiting on another engine.
 The consuming state store needs durable metadata to record the adopted versions
 alongside the reassigned ledger entries before the feed cursor advances.
 
+The host contract is:
+
+1. Keep a separate durable ledger for each connection.
+2. Scope records by server, vault, restore generation, and file ID.
+3. Translate physical and wire paths to the consuming connection's scope.
+4. Write publication rows and path indexes using the supplied settlement transaction.
+5. Store the exact installed entry, version sequence, and verified filesystem ownership.
+6. Copy ownership evidence before installation receipts or stages are retired.
+7. Store tombstones with former paths, identity, version, and sequence. A tombstone
+   does not retire the path index entry of a replacement file.
+8. Expose records after commit and tolerate callback replay after rollback.
+9. Rebuild indexes and unresolved-effect evidence before either engine starts.
+   Keep records until they are safely superseded or consumed.
+10. Return `unavailable` for unresolved ownership and `none` for established absence.
+    Lookups are read-only and do not take placement locks.
+
+The current physical owner remains relevant after the consumer advances its feed
+cursor. Manifest-confirmed removals and scope departures use a synthetic version
+with their observed sequence fence. A peer-aware engine leaves shared orphan
+stages for host cleanup when its ledger cannot establish exclusive ownership.
+It also holds a replacement when the displaced identity has no settled
+departure, and waits for a conflict copy's own feed event when the push verdict
+only carries the original head's sequence.
+A peer-aware removal capture also waits when the host cannot bind the
+conditional effect to the selected filesystem object.
+
 ## Filesystem and state ports
 
 Startup inventory uses cooperative task checkpoints, including cached scope,

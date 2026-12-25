@@ -260,7 +260,10 @@ export class VerdictRecorder {
       const stage = verdicts.stages.get(at)
       let placed: FileInfo | undefined
       if (stage !== undefined) {
-        if (!(await this.disk.untouched(op, sent, target))) {
+        if (
+          !(await this.disk.untouched(op, sent, target)) ||
+          !(await this.disk.owns(previous, target))
+        ) {
           await stage.discard()
           verdicts.stages.delete(at)
           await this.keepBase(op, result, previous, target)
@@ -283,6 +286,7 @@ export class VerdictRecorder {
         const base = op.op === 'delete' ? null : sent
         await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base }))
         if (
+          !(await this.disk.owns(previous, target)) ||
           !(await writeExpected(
             this.fs,
             this.opts.expected,
@@ -378,6 +382,12 @@ export class VerdictRecorder {
       return
     }
     if (aside.kind === 'copy' && result.status === 'conflict') {
+      // The verdict has the head's sequence, not the conflict copy's.
+      // A peer-aware connection must wait for the copy's own feed item.
+      if (this.opts.peerPublications) {
+        this.report.kept.push(result.path)
+        return
+      }
       const copy = await this.disk.targetOf(result.conflict_path, result.conflict_file_id)
       if ((await this.fs.stat(copy)) === null) {
         try {
@@ -489,6 +499,13 @@ export class VerdictRecorder {
     fromDisk: boolean,
     observed?: FileInfo | null
   ): Promise<void> {
+    if (
+      this.opts.peerPublications &&
+      !(await this.disk.owns(await this.state.byFileId(result.file_id), target))
+    ) {
+      this.report.kept.push(result.path)
+      return
+    }
     const have = fromDisk
       ? observed === undefined
         ? await settledStat(this.fs, target, sha, { size, mtime }, this.hash)

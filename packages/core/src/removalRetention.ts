@@ -1,3 +1,4 @@
+import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
 import type { ConditionalFileOperation, FileInfo, FileSystem, FileVersion } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -23,6 +24,7 @@ export interface RemovalRetentionPolicy extends ScanScheduling {
   maxBytes?: number
   now?: () => number
   log?: (message: string) => void
+  peerPublications?: PeerPublications
 }
 export interface RemovalPublication {
   kind: 'installation' | 'stage'
@@ -277,7 +279,8 @@ async function prepareCohort(
         removed.add(row.id)
       },
       async () => {},
-      () => options.now?.() ?? Date.now()
+      () => options.now?.() ?? Date.now(),
+      !!options.peerPublications
     )
     running.add(task)
     try {
@@ -542,7 +545,11 @@ async function matches(fs: FileSystem, row: RetainedRemoval): Promise<boolean> {
     (row.expected.identity === undefined || got.identity === row.expected.identity)
   )
 }
-async function restore(fs: FileSystem, row: RetainedRemoval): Promise<boolean> {
+async function restore(
+  fs: FileSystem,
+  row: RetainedRemoval,
+  authorize?: (path: string) => Promise<boolean>
+): Promise<boolean> {
   const current = await version(fs, row.victim)
   if (!current) return true
   // conditional move publishes exclusively; ordinary host move may check then overwrite.
@@ -550,6 +557,7 @@ async function restore(fs: FileSystem, row: RetainedRemoval): Promise<boolean> {
     const to =
       n === 0 ? row.path : `${row.path}.sync-conflict-${row.id}${n === 1 ? '' : `-${n - 1}`}`
     if ((await fs.stat(to)) !== null) continue
+    if (authorize && !(await authorize(to))) return false
     if (
       await fs.conditionalFile?.({
         path: row.victim,
@@ -569,7 +577,13 @@ async function restore(fs: FileSystem, row: RetainedRemoval): Promise<boolean> {
 export async function retainRemoval(
   fs: FileSystem,
   op: ConditionalFileOperation,
-  options: { id?: string; decision?: string; now?: number; clock?: () => number } = {}
+  options: {
+    id?: string
+    decision?: string
+    now?: number
+    clock?: () => number
+    peerAware?: boolean
+  } = {}
 ): Promise<boolean> {
   op = {
     ...op,
@@ -610,7 +624,8 @@ export async function retainRemoval(
           rows.filter((one) => one.id !== id)
         ),
       () => save(fs, rows),
-      () => options.clock?.() ?? options.now ?? Date.now()
+      () => options.clock?.() ?? options.now ?? Date.now(),
+      options.peerAware
     )
   })
 }
@@ -622,10 +637,18 @@ async function executeRetained(
   held: () => Promise<void>,
   dropped: () => Promise<void>,
   committed: () => Promise<void>,
-  clock: () => number
+  clock: () => number,
+  peerAware = false
 ): Promise<boolean> {
   let captured: boolean | undefined
   try {
+    // Bind the object selected for capture to a fresh ownership check. An
+    // equal-byte replacement between the check and the effect must fail the
+    // host's conditional object comparison before it leaves its public name.
+    if (peerAware && (!op.expected?.identity || !op.authorize || !(await op.authorize()))) {
+      await dropped()
+      return false
+    }
     captured = await fs.conditionalFile?.({
       path: op.path,
       expected: op.expected,
@@ -653,7 +676,7 @@ async function executeRetained(
   try {
     accepted = (!op.authorize || (await op.authorize())) && (await matches(fs, row))
   } finally {
-    if (!accepted && (await restore(fs, row))) {
+    if (!accepted && (await restore(fs, row, peerAware ? op.authorize : undefined))) {
       await fs.removeDirectory?.(row.victim.slice(0, row.victim.lastIndexOf('/')))
       await dropped()
     }
@@ -675,7 +698,8 @@ export async function captureRemoval(
   capturedIdentity?: string | null,
   expected: FileVersion = base,
   signal?: AbortSignal,
-  cohort?: RemovalCohort
+  cohort?: RemovalCohort,
+  peers?: PeerPublications
 ): Promise<boolean> {
   base = { ...base }
   expected = { ...expected }
@@ -714,7 +738,7 @@ export async function captureRemoval(
       authorize,
     })
   }
-  await recoverRemovals(fs, state, { signal }, base.path)
+  await recoverRemovals(fs, state, { signal, peerPublications: peers }, base.path)
   checkCancellation(signal)
   if (!(await authorize())) return false
   const id = crypto.randomUUID(),
@@ -745,7 +769,7 @@ export async function captureRemoval(
           effect: { kind: 'remove' },
           authorize,
         },
-        { id, decision: `volatile-removal:${id}`, now }
+        { id, decision: `volatile-removal:${id}`, now, peerAware: !!peers }
       )
       return captured
     } finally {
@@ -771,7 +795,7 @@ export async function captureRemoval(
         effect: { kind: 'remove' },
         authorize,
       },
-      { id, decision: key, now }
+      { id, decision: key, now, peerAware: !!peers }
     )
     return captured
   } finally {
@@ -1025,6 +1049,17 @@ export async function recoverRemovals(
       const raw =
         row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
       const decision = raw ? (JSON.parse(raw) as Decision) : null
+      // Separate connections can share the retention namespace. Only the
+      // ledger that owns an unresolved capture may put its bytes back.
+      if (
+        policy.peerPublications &&
+        row.decision &&
+        !decision &&
+        !live &&
+        row.phase !== 'committed' &&
+        row.phase !== 'restored'
+      )
+        continue
       decisions.set(row.id, { raw, decision, ephemeral })
       if (row.phase !== 'committed' && row.phase !== 'restored') {
         if (row.phase === 'prepared') row.capturedAt = now
@@ -1038,7 +1073,19 @@ export async function recoverRemovals(
           }
         } else if (live?.committed || (decision?.id === row.id && decision.committed))
           row.phase = 'committed'
-        else if (await restore(fs, row)) row.phase = 'restored'
+        else if (
+          await restore(
+            fs,
+            row,
+            state && policy.peerPublications
+              ? (path) =>
+                  peerOwnershipAllowed(policy.peerPublications, state, [{ path }], {
+                    row: path === row.path ? (decision?.base ?? null) : null,
+                  })
+              : undefined
+          )
+        )
+          row.phase = 'restored'
         phaseChanged = true
       }
     }
@@ -1102,7 +1149,17 @@ export async function recoverRemovals(
       )
         continue
       if (!(await matches(fs, row))) {
-        if (!(await restore(fs, row))) continue
+        if (
+          !(await restore(
+            fs,
+            row,
+            state && policy.peerPublications
+              ? (path) =>
+                  peerOwnershipAllowed(policy.peerPublications, state, [{ path }], { row: null })
+              : undefined
+          ))
+        )
+          continue
       } else {
         // The public name is never touched. D-163 accepts writers held open past
         // this final proof/reclamation; earlier writes are preserved above.

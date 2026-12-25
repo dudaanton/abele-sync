@@ -16,6 +16,7 @@ import type { ResumeOptions } from './pusher.js'
 import type { StateEntry, StateStore } from './state.js'
 import { resolveLocalFile } from './localPaths.js'
 import { isRecreatedTarget, sourceRecreation, sourceRecreationKey } from './sourceRecreation.js'
+import { peerOwnershipAllowed, type PeerPublicationKey } from './peerPublications.js'
 
 /**
  * The pusher's view of this disk while it takes a commit's verdicts: where a file lies now,
@@ -45,10 +46,18 @@ export function sentBy(op: CommitOp, previous: StateEntry | null): Content | nul
 
 /** The adapters one push runs over, and the spellings its scan found. */
 export class PushDisk {
-  private async effect(op: ConditionalFileOperation): Promise<boolean> {
+  async owns(base: StateEntry | null, ...paths: string[]): Promise<boolean> {
+    const keys: PeerPublicationKey[] = paths.map((path) => ({ path }))
+    if (base) keys.push({ fileId: base.fileId })
+    return peerOwnershipAllowed(this.opts.peerPublications, this.state, keys, { row: base })
+  }
+
+  private async effect(op: ConditionalFileOperation, base: StateEntry): Promise<boolean> {
     if (op.effect.kind !== 'remove')
       assertHostPath(this.fs, op.effect.kind === 'move' ? op.effect.to : op.path)
     await this.state.setMeta?.(`pull-base:${op.path}`, JSON.stringify({ base: op.expected }))
+    const paths = op.effect.kind === 'move' ? [op.path, op.effect.to] : [op.path]
+    if (!(await this.owns(base, ...paths))) return false
     return (await this.fs.conditionalFile?.(op)) ?? false
   }
   constructor(
@@ -121,6 +130,8 @@ export class PushDisk {
     expected: Content | null = previous,
     retainOldCopy = false
   ): Promise<boolean> {
+    if (!(await this.owns(previous, ...(previous ? [previous.path, target] : [target]))))
+      return false
     if (previous === null || previous.path === target) return true
     const recreated = await sourceRecreation(this.state, previous)
     if (isRecreatedTarget(recreated, target)) {
@@ -140,16 +151,15 @@ export class PushDisk {
         const there = await this.fs.stat(target)
         if (there === null) {
           if (
-            !(await this.effect({
-              path: previous.path,
-              expected,
-              effect: { kind: 'move', to: target },
-            })) &&
+            !(await this.effect(
+              { path: previous.path, expected, effect: { kind: 'move', to: target } },
+              previous
+            )) &&
             !retainOldCopy
           )
             return false
         } else if (caseKey(previous.path) === caseKey(target)) {
-          if (!(await this.respell(previous.path, target, old, there, expected))) return false
+          if (!(await this.respell(previous, target, old, there, expected))) return false
         } else {
           if (
             !(await captureRemoval(
@@ -157,6 +167,7 @@ export class PushDisk {
               this.state,
               previous,
               async () =>
+                (await this.owns(previous, previous.path, target)) &&
                 replayAuthority(
                   previous.fileId,
                   previous,
@@ -166,7 +177,9 @@ export class PushDisk {
               undefined,
               undefined,
               expected,
-              this.opts.signal
+              this.opts.signal,
+              undefined,
+              this.opts.peerPublications
             )) &&
             !retainOldCopy
           )
@@ -178,6 +191,7 @@ export class PushDisk {
         return false
       }
     }
+    if (!(await this.owns(previous, previous.path, target))) return false
     this.opts.expected.clear(previous.path)
     await this.state.delete(previous.path)
     await commitRemoval(this.state, previous, this.fs)
@@ -192,18 +206,19 @@ export class PushDisk {
    * rename the disk refuses (two identical files, case-sensitively) leaves both as they are.
    */
   private async respell(
-    from: string,
+    previous: StateEntry,
     to: string,
     old: { size: number; mtime: number },
     there: { size: number; mtime: number },
     expected: Content
   ): Promise<boolean> {
+    const from = previous.path
     if (old.size !== there.size || old.mtime !== there.mtime) return false
     const a = await this.proof(from)
     const b = await this.proof(to)
     if (a === null || b === null || a.size !== b.size || a.sha !== b.sha) return false
     try {
-      return await this.effect({ path: from, expected, effect: { kind: 'move', to } })
+      return await this.effect({ path: from, expected, effect: { kind: 'move', to } }, previous)
     } catch (error) {
       if (!inTheWay(error)) throw error
       this.opts.log?.(`push: ${from} stays beside ${to}: ${(error as EngineError).message}`)
@@ -234,11 +249,10 @@ export class PushDisk {
     }
     try {
       if (
-        !(await this.effect({
-          path: at,
-          expected: previous,
-          effect: { kind: 'move', to: previous.path },
-        }))
+        !(await this.effect(
+          { path: at, expected: previous, effect: { kind: 'move', to: previous.path } },
+          previous
+        ))
       )
         return
     } catch (error) {

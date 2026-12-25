@@ -309,7 +309,8 @@ export class SyncCycle {
             path === folder.normalize('NFC') || path.startsWith(folder.normalize('NFC') + '/')
         ),
       this.ctx.signal?.(),
-      true
+      true,
+      this.ctx.opts.peerPublications
     )
     if (generationBefore !== (await state.getMeta?.(GENERATION_KEY))) {
       await this.retries.load()
@@ -330,10 +331,25 @@ export class SyncCycle {
     }
     if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
     await fs.recoverConditionalFiles?.()
-    const goneCopies = await recoverCopyMoves(fs, state, this.retries, log, again)
-    await recoverPullEvictions(fs, state, this.ctx.signal?.(), this.retries, client)
+    const goneCopies = await recoverCopyMoves(
+      fs,
+      state,
+      this.retries,
+      log,
+      again,
+      this.ctx.opts.peerPublications
+    )
+    await recoverPullEvictions(
+      fs,
+      state,
+      this.ctx.signal?.(),
+      this.retries,
+      client,
+      this.ctx.opts.peerPublications
+    )
     await recoverRemovals(fs, state, {
       ...this.ctx.opts.removalRetention,
+      peerPublications: this.ctx.opts.peerPublications,
       log,
       signal: this.ctx.signal?.(),
     })
@@ -355,7 +371,7 @@ export class SyncCycle {
       signal: this.ctx.signal?.(),
       retries: this.retries,
     })
-    await recoverOrphanStages(fs, state, log, this.ctx.signal?.())
+    await recoverOrphanStages(fs, state, log, this.ctx.signal?.(), !!this.ctx.opts.peerPublications)
     const common = {
       peerPublications: this.ctx.opts.peerPublications,
       retries: this.retries,
@@ -841,6 +857,7 @@ export class SyncCycle {
     if (!this.ctx.signal?.().aborted)
       await recoverRemovals(fs, state, {
         ...this.ctx.opts.removalRetention,
+        peerPublications: this.ctx.opts.peerPublications,
         log,
         signal: this.ctx.signal?.(),
       })
