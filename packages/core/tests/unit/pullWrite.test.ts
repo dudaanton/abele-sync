@@ -250,3 +250,43 @@ it('refuses protected capture before changing the filesystem without durable met
   ).rejects.toThrow('reconciliation storage unavailable')
   expect(await fs.read(entry.path)).toEqual(bytes)
 })
+
+it('revokes an in-place receipt atomically with an acknowledged departure', async () => {
+  const state = new MemoryStateStore()
+  const fs = new MemoryFileSystem()
+  const bytes = new Uint8Array([5, 6])
+  const incoming = { ...change, sha: await sha256(bytes) }
+  const writes = new PendingPullWrites(state, fs)
+  await writes.prepare(incoming, null, incoming.path, null, undefined, 'departure-receipt')
+  expect(
+    await state.transaction((tx) =>
+      writes.revokeDeparted(tx, incoming.file_id, incoming.seq - 1, null)
+    )
+  ).toBe(false)
+  const key = `pull-write:${incoming.file_id}`
+  const before = await state.getMeta(key)
+  await expect(
+    state.transaction(async (tx) => {
+      expect(await writes.revokeDeparted(tx, incoming.file_id, incoming.seq, null)).toBe(true)
+      expect(await tx.getMeta?.(key)).toBeNull()
+      throw new Error('transaction interrupted')
+    })
+  ).rejects.toThrow('transaction interrupted')
+  expect(await state.getMeta(key)).toBe(before)
+  expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+
+  expect(
+    await state.transaction((tx) => writes.revokeDeparted(tx, incoming.file_id, incoming.seq, null))
+  ).toBe(true)
+  expect(await state.getMeta(key)).toBeNull()
+  expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
+  const discarded: string[] = []
+  fs.discardInstallation = async (id) => {
+    discarded.push(id)
+  }
+  const reopened = new PendingPullWrites(state, fs)
+  await reopened.recoverCleanup()
+  await reopened.flushCleanup()
+  expect(discarded).toEqual(['departure-receipt'])
+  expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+})

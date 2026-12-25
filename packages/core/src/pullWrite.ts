@@ -325,10 +325,7 @@ export class PendingPullWrites {
     if (pending.restriction && restriction === 'release')
       await releaseReconciliation(tx, pending.fileId, pending.restriction)
     if (pending.stageId) pending.retiring = true
-    const key = `pull-cleanup:${crypto.randomUUID()}`
-    const next = await tx.getMeta!('pull-cleanup-head')
-    await tx.setMeta!(key, JSON.stringify({ pending, next }))
-    await tx.setMeta!('pull-cleanup-head', key)
+    const key = await this.enqueueCleanup(tx, pending)
     // Legacy stage replay keeps a retirement alias until discard. With a turn,
     // the cleanup record owns the stage as soon as the ledger acknowledges it.
     if (pending.stageId && !underTurn)
@@ -341,6 +338,42 @@ export class PendingPullWrites {
     afterStateCommit(tx, () => {
       cleanup.acknowledged = true
     })
+  }
+
+  /** Revoke an older in-place installation alongside authoritative scope loss. */
+  async revokeDeparted(
+    tx: StateStore,
+    fileId: string,
+    sequence: number,
+    generation: string | null
+  ): Promise<boolean> {
+    const current = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
+    const pending = await current.read(fileId)
+    if (
+      !pending ||
+      pending.from !== null ||
+      pending.heldOrder !== undefined ||
+      pending.seq === undefined ||
+      pending.seq > sequence ||
+      (await current.refused(fileId)) ||
+      (await generationOf(tx)) !== generation ||
+      parse((await tx.getMeta?.(DEFERRED_KEY)) ?? null).staged.some(
+        ({ change }) => change.file_id === fileId
+      )
+    )
+      return false
+    if (pending.restriction) await releaseReconciliation(tx, fileId, pending.restriction)
+    await this.enqueueCleanup(tx, pending)
+    await tx.setMeta!(keyFor(fileId), null)
+    return true
+  }
+
+  private async enqueueCleanup(tx: StateStore, pending: PendingPullWrite): Promise<string> {
+    const key = `pull-cleanup:${crypto.randomUUID()}`
+    const next = await tx.getMeta!('pull-cleanup-head')
+    await tx.setMeta!(key, JSON.stringify({ pending, next }))
+    await tx.setMeta!('pull-cleanup-head', key)
+    return key
   }
 
   /** One acknowledgement batch per pull, never two extra commits per file. */

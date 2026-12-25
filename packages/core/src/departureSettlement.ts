@@ -197,7 +197,8 @@ export async function dispatchDepartures(
   signal?: AbortSignal,
   limit = 1000,
   retries?: FileRetries,
-  withTurn?: PeerPublicationAccess['withEffectTurn']
+  withTurn?: PeerPublicationAccess['withEffectTurn'],
+  revoke?: (tx: StateStore, row: DepartureObligation) => Promise<void>
 ): Promise<void> {
   const obligations: DepartureObligation[] = []
   const work = new ScanWork({ ...scanScheduling(state), signal })
@@ -273,6 +274,8 @@ export async function dispatchDepartures(
               if ((await tx.getMeta!(key(sequence))) !== raw)
                 throw new Error('departure owner changed')
               if (!(await publish(tx))) return
+              if (!row.supersededBy && (await tx.byFileId(row.event.file_id)) === null)
+                await revoke?.(tx, row)
               if (
                 !(await predatesDeparture(
                   tx,

@@ -34,11 +34,6 @@ rollback recovery buffered rollback effect / source replace`.split('\n'))
   v2Failures.set(cell, 'foreign content SHA / move rollback')
 for (const cell of `rollback recovery streamed absence check / destination edit`.split('\n'))
   v2Failures.set(cell, 'latest not on disk / replay convergence')
-for (const cell of `peer recovery buffered update after install / depart
-peer recovery buffered update before install / depart
-peer recovery streamed update after install / depart
-peer recovery streamed update before install / depart`.split('\n'))
-  v2Failures.set(cell, 'not settled / departed intent remains')
 for (const cell of `peer recovery buffered move after move / depart
 peer recovery buffered move before move / depart
 peer recovery buffered rename after move / depart

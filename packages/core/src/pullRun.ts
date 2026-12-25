@@ -1088,16 +1088,32 @@ export class Puller {
     }
   }
 
-  private dispatchDepartures(): Promise<void> {
+  private async dispatchDepartures(): Promise<void> {
     const peers = this.opts.peerPublications
-    return dispatchDepartures(
+    let revoked = false
+    await dispatchDepartures(
       this.state,
       this.client,
       this.opts.signal,
       1000,
       this.opts.retries,
-      peers?.withEffectTurn?.bind(peers)
+      peers?.withEffectTurn?.bind(peers),
+      async (tx, row) => {
+        if (
+          await this.placer.pending.revokeDeparted(
+            tx,
+            row.event.file_id,
+            row.event.cursor,
+            row.generation
+          )
+        )
+          revoked = true
+      }
     )
+    if (revoked) {
+      await this.placer.pending.recoverCleanup(false)
+      await this.placer.pending.flushCleanup()
+    }
   }
 
   /** A feed can route a permutation through an unoccupied temporary name.
