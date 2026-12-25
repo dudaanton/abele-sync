@@ -159,6 +159,20 @@ export type ReconciliationLookup =
   | { status: 'none' | 'unavailable' }
   | { status: 'unresolved'; records: readonly ReconciliationRecord[] }
 
+/** Unknown or unavailable ledgers require the ordinary per-key checks. */
+export async function hasUnresolvedReconciliation(
+  ledgers: readonly (StateStore | null)[]
+): Promise<boolean> {
+  for (const ledger of ledgers) {
+    try {
+      if (!ledger?.metadataKeys || (await ledger.metadataKeys(prefix)).length) return true
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
 /** Read durable committed ledgers, including stopped connections. An unavailable
  * ledger cannot be treated as an empty one. The host supplies overlapping ledgers
  * in the caller's physical path space, under its shared effect turn for mutations.

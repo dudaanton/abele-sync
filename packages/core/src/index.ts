@@ -52,6 +52,7 @@ export type {
 export { peerEffectQueue } from './peerEffectQueue.js'
 
 export {
+  hasUnresolvedReconciliation,
   lookupReconciliation,
   type ReconciliationLookup,
   type ReconciliationRecord,

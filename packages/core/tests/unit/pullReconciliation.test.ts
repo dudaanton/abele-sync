@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { lookupReconciliation } from '../../src/pullReconciliation.js'
+import { hasUnresolvedReconciliation, lookupReconciliation } from '../../src/pullReconciliation.js'
 import {
   peerPushAllowed,
   peerScanFilter,
@@ -22,6 +22,54 @@ import {
 const original = { sha: 'original', size: 1, fileId: 'file' }
 const received = { sha: 'received', size: 1, fileId: 'file' }
 const local = { sha: 'local', size: 1, fileId: 'file' }
+
+it('skips per-file restriction lookups in an unchanged 30,000-entry vault', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const content = new Uint8Array([1])
+  const sha = await sha256(content)
+  for (let index = 0; index < 30_000; index++) {
+    const path = `note-${index}.bin`
+    await fs.writeAtomic(path, content, 1)
+    await state.put({ path, wirePath: path, fileId: path, versionId: 'v1', size: 1, mtime: 1, sha })
+  }
+  let contentReads = 0
+  const read = fs.read.bind(fs)
+  fs.read = async (path) => {
+    contentReads++
+    return read(path)
+  }
+  let lookups = 0
+  let checks = 0
+  const stopped = new MemoryStateStore()
+  const port = {
+    reconciliationOwner: 'running',
+    lookup: async () => ({ status: 'none' as const }),
+    lookupReconciliation: async (key: { fileId: string } | { path: string }) => {
+      lookups++
+      return lookupReconciliation([stopped], key)
+    },
+    hasUnresolvedReconciliation: async () => {
+      checks++
+      return hasUnresolvedReconciliation([stopped])
+    },
+  }
+  const measure = async (access: PeerPublicationAccess) => {
+    const start = performance.now()
+    const { filter } = await peerScanFilter(access, fs, state, { excluded: () => false }, {})
+    expect((await scan(fs, state, filter)).ops).toEqual([])
+    return Math.round(performance.now() - start)
+  }
+  const baseline = await measure({ ...port, hasUnresolvedReconciliation: undefined })
+  const baselineLookups = lookups
+  lookups = 0
+  const optimized = await measure(port)
+  console.info({ baseline, optimized, baselineLookups, lookups, checks, contentReads })
+  expect(baselineLookups).toBe(60_000)
+  expect(lookups).toBe(0)
+  expect(checks).toBe(1)
+  expect(contentReads).toBe(0)
+}, 120_000)
 const record: ReconciliationRecord = {
   schema: 1,
   connection: 'connection',
@@ -130,6 +178,7 @@ it('fences scanner and fresh pushes using a stopped ledger', async () => {
   const port: PeerPublicationAccess = {
     lookup: async () => ({ status: 'none' }),
     lookupReconciliation: (key) => lookupReconciliation([stopped], key),
+    hasUnresolvedReconciliation: () => hasUnresolvedReconciliation([stopped]),
   }
   const { filter } = await peerScanFilter(port, fs, running, { excluded: () => false }, {})
   expect((await scan(fs, running, filter)).ops).toMatchObject([
@@ -149,4 +198,5 @@ it('fences scanner and fresh pushes using a stopped ledger', async () => {
     )
   ).toBe(false)
   expect(await lookupReconciliation([null], { path: 'new.bin' })).toEqual({ status: 'unavailable' })
+  expect(await hasUnresolvedReconciliation([null])).toBe(true)
 })

@@ -1,5 +1,6 @@
 import {
   currentHeadOwners,
+  hasUnresolvedReconciliation,
   lookupReconciliation,
   reconciliationById,
   type ReconciliationLookup,
@@ -100,6 +101,9 @@ export interface PeerPublicationAccess {
    * if an applicable ledger could not be checked. Never start an engine, read
    * file contents, or acquire the effect turn to answer this lookup. */
   lookupReconciliation?(key: PeerPublicationKey): Promise<ReconciliationLookup>
+  /** Optional scan hint. False requires a successful check of every overlapping
+   * ledger, including stopped peers. Effect authorization still checks each key. */
+  hasUnresolvedReconciliation?(): Promise<boolean>
   /** Called after the filesystem effect, inside the transaction that updates the ledger
    * and acknowledges the intent. Use only tx for state writes and expose the record only
    * after commit. The callback may replay after rollback. Receipt references are available
@@ -172,7 +176,7 @@ export class PeerBaselines {
     private readonly state: StateStore,
     private readonly filter: ScanFilter,
     private readonly signal?: AbortSignal,
-    private readonly scanLocalRestrictions = false
+    private readonly restrictionScan?: { local: boolean; peers: boolean }
   ) {}
 
   blocks(change: Pick<ChangeItem, 'file_id' | 'path' | 'prev_path'>): boolean {
@@ -218,9 +222,9 @@ export class PeerBaselines {
         keys.push({ path: row.path }, { fileId: row.fileId })
       }
       const restrictions: ReconciliationLookup[] = []
-      if (this.port.lookupReconciliation)
+      if (this.port.lookupReconciliation && this.restrictionScan?.peers !== false)
         restrictions.push(await this.port.lookupReconciliation(key))
-      if (this.scanLocalRestrictions && this.port.reconciliationOwner)
+      if (this.restrictionScan?.local)
         restrictions.push(await lookupReconciliation([this.state], key))
       for (const restriction of restrictions) {
         if (restriction.status === 'none') continue
@@ -306,7 +310,7 @@ export class PeerBaselines {
         )
           return false
         if (
-          this.scanLocalRestrictions &&
+          this.restrictionScan &&
           this.port.reconciliationOwner &&
           (await lookupReconciliation([this.state], key)).status !== 'none'
         )
@@ -430,7 +434,10 @@ export async function peerScanFilter(
   const excluded = (path: string, size: number) =>
     protectedPaths.has(caseKey(path)) || filter.excluded(path, size)
   const peers = port
-    ? new PeerBaselines(port, fs, state, filter, scheduling.signal, true)
+    ? new PeerBaselines(port, fs, state, filter, scheduling.signal, {
+        local: !!port.reconciliationOwner && (await hasUnresolvedReconciliation([state])),
+        peers: (await port.hasUnresolvedReconciliation?.().catch(() => true)) ?? true,
+      })
     : undefined
   const unresolved: FileInfo[] = []
   if (peers) {
