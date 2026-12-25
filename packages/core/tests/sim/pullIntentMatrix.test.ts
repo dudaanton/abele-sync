@@ -164,7 +164,15 @@ const cells = [
   })),
 ]
 
-const peerActions = ['nothing', 'complete', 'update', 'move on', 'delete', 'depart'] as const
+const peerActions = [
+  'nothing',
+  'complete',
+  'update',
+  'move on',
+  'delete',
+  'depart',
+  'protect capture',
+] as const
 const peerCuts = {
   create: ['before install', 'after install'],
   update: ['before install', 'after install'],
@@ -179,7 +187,11 @@ const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
       ...(mode === 'streamed' && (intent === 'create' || intent === 'update' || intent === 'move')
         ? (['after allocation', 'after append'] as const)
         : []),
-    ].flatMap((cut) => peerActions.map((action) => ({ mode, intent, cut, action })))
+    ].flatMap((cut) =>
+      peerActions
+        .filter((action) => action !== 'protect capture' || cut === 'after capture')
+        .map((action) => ({ mode, intent, cut, action }))
+    )
   )
 )
 const rollbackCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
@@ -694,6 +706,22 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
         if (peer) {
           peerState = peerState.reopen()
           const scoped = new V2SyncClient(peerToken, server.fetch)
+          if (peer.action === 'protect capture') {
+            await syncPeer()
+            expect(sent.filter((op) => !verifiedNoOps.has(op))).toEqual([])
+            const restriction = await lookupReconciliation([state], { fileId: id })
+            expect(restriction).toMatchObject({
+              status: 'unresolved',
+              records: [{ connection: 'A', fileId: id, paths: [target] }],
+            })
+            expect(
+              [...fs.snapshot()]
+                .filter(([name]) => name.endsWith('/victim'))
+                .map(([, body]) => body)
+            ).toEqual([bytes(base)])
+            return
+          }
+
           if (peer.action !== 'nothing') {
             await syncPeer()
             if (peer.action !== 'complete') {
