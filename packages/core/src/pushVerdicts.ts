@@ -357,7 +357,7 @@ export class VerdictPlanner {
             // Persist ownership before creating a cache on a shared disk.
             // Later runs in a solo transaction rely on host cache enumeration.
             state === this.state && state.metadataKeys && state.setMeta
-              ? (id) => state.setMeta!(`pull-private:${id}`, '1')
+              ? async (id) => state.setMeta!(`pull-private:${id}`, '1')
               : undefined,
             'push-cache'
           )
