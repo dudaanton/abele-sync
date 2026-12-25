@@ -16,10 +16,8 @@ import { EAGER_READ_CAP } from '../../src/fs.js'
 import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
 
-// BUG: After handoff the released client can see a missing tracked path
-// without any recovery record it understands.
 for (const image of releasedPulls.filter(({ phase }) => phase !== 'installed-stage'))
-  it.fails(
+  it(
     'protects missing source from a downgrade after the released ' + image.phase + ' handoff',
     async () => {
       const fs = new MemoryStreamingFS(new SimScheduler(9))
@@ -62,7 +60,8 @@ it.each([
   if (mode === 'startup') expect(getBlob).not.toHaveBeenCalled()
   expect([...fs.snapshot()]).toEqual(before)
   expect(await state.byFileId(image.base.fileId)).toEqual(image.base)
-  expect(await state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
+  const saved = await state.getMeta(`pull-write:${image.base.fileId}`)
+  expect(JSON.parse(saved!)).toMatchObject(JSON.parse(image.intent))
   expect((await currentHeadOwners(state)).has(image.base.fileId)).toBe(true)
   expect(await lookupReconciliation([state], { fileId: image.base.fileId })).toMatchObject({
     status: 'unresolved',
@@ -125,19 +124,17 @@ it.each(releasedPulls)('takes over the released $phase checkpoint', async (image
   expect(getBlob).not.toHaveBeenCalled()
   expect(openVersion).not.toHaveBeenCalled()
   expect(commits).toBe(0)
-  expect(await state.getMeta(`pull-write:${intent.fileId}`)).toBeNull()
-  expect([...fs.snapshot()]).toEqual(before)
   const installed = image.phase === 'installed-stage'
+  const saved = await state.getMeta(`pull-write:${intent.fileId}`)
+  if (installed) expect(saved).toBeNull()
+  else expect(JSON.parse(saved!)).toMatchObject(JSON.parse(image.intent))
+  expect([...fs.snapshot()]).toEqual(before)
   expect(await state.byFileId(intent.fileId)).toMatchObject({
     versionId: installed ? intent.versionId : image.base.versionId,
     path: installed ? intent.target : image.base.path,
   })
   expect((await currentHeadOwners(state)).has(intent.fileId)).toBe(!installed)
-  if (image.phase === 'sealed-move') {
-    expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
-    await recoverPullIntents(fs, state, [])
-  }
-  expect(fs.stages.size).toBe(0)
+  expect(fs.stages.size).toBe(image.phase === 'sealed-move' ? 1 : 0)
 })
 
 async function fixture() {
@@ -230,7 +227,11 @@ describe('normal-pull recovery before engine activation', () => {
     expect(await lookupReconciliation([state], { path: target })).toMatchObject({
       status: 'unresolved',
     })
-    expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
+    expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+    expect(JSON.parse((await state.getMeta('pull-write:file'))!)).toMatchObject({
+      stageId: stage.id,
+      compatibilityHandoff: true,
+    })
     expect(await fs.read(target)).toEqual(old)
     expect(await fs.fileIdentity(target)).toBe(replacement)
     expect(await state.byFileId('file')).toEqual(base)
@@ -342,7 +343,10 @@ describe('normal-pull recovery before engine activation', () => {
         ? recoverPendingPullWrites
         : recoverPullIntents
     await recover(fs, state, ['file'], client)
-    expect(await state.getMeta('pull-write:file')).toBeNull()
+    expect(JSON.parse((await state.getMeta('pull-write:file'))!)).toMatchObject({
+      from: 'old.bin',
+      compatibilityHandoff: true,
+    })
     expect(await state.byFileId('file')).toEqual(base)
     expect([...fs.snapshot()]).toEqual(before)
     expect(await fs.read(at)).toEqual(here)
@@ -391,10 +395,13 @@ describe('normal-pull recovery before engine activation', () => {
         throw new AbeleError('not_found', 'no file in this scope')
       }
       await recoverPullIntents(fs, state, ['file'], { getBlob: gone, openVersion: gone })
-      expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
-      await recoverPullIntents(fs, state, [])
-      expect(await state.getMeta('pull-write:file')).toBeNull()
-      expect(fs.stages.size).toBe(0)
+      expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+      await recoverPullIntents(fs, state, ['file'])
+      expect(JSON.parse((await state.getMeta('pull-write:file'))!)).toMatchObject({
+        stageId: stage.id,
+        compatibilityHandoff: true,
+      })
+      expect(fs.stages.size).toBe(1)
       expect(await state.byFileId('file')).toEqual(base)
       expect([...fs.snapshot()]).toEqual([['new.bin', here]])
       expect((await currentHeadOwners(state)).has('file')).toBe(true)

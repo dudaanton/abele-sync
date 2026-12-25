@@ -28,6 +28,8 @@ export type PullRollback = Pick<StateEntry, 'sha' | 'size' | 'mtime'> & { identi
 
 /** Intent saved before a pull touches the disk, retired atomically with its ledger update. */
 interface PendingPullWrite {
+  format?: 2
+  compatibilityHandoff?: true
   restriction?: string
   sourceIdentity?: string
   moveCompleted?: true
@@ -153,6 +155,7 @@ export class PendingPullWrites {
     }
     const owner = this.state.effectOwner?.()
     const pending: PendingPullWrite = {
+      format: 2,
       ...(sourceIdentity === undefined ? {} : { sourceIdentity }),
       ...(moveCompleted === undefined ? {} : { moveCompleted }),
       ...(this.sequenceKnown ? { seq: change.seq } : {}),
@@ -190,6 +193,7 @@ export class PendingPullWrites {
               ...restriction,
               paths: [...restriction.paths, ...added],
             })
+          await this.retireCompatibilityHandoff(tx, change.file_id)
           await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
           return
         }
@@ -226,6 +230,11 @@ export class PendingPullWrites {
               : { versionId: change.version_id, sha: change.sha, size: change.size },
           artifacts,
         })
+        await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
+      })
+    } else if ((await this.read(change.file_id, true))?.compatibilityHandoff) {
+      await transact(this.state, async (tx) => {
+        await this.retireCompatibilityHandoff(tx, change.file_id)
         await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
       })
     } else await this.state.setMeta(keyFor(change.file_id), JSON.stringify(pending))
@@ -521,7 +530,7 @@ export class PendingPullWrites {
 
   async clear(fileId: string, restricted = false): Promise<void> {
     if (await this.refused(fileId)) return
-    if (restricted) {
+    if (restricted || (await this.read(fileId, true))?.compatibilityHandoff) {
       await transact(this.state, async (tx) => {
         const image = await new PendingPullWrites(
           tx,
@@ -530,9 +539,17 @@ export class PendingPullWrites {
           this.client
         ).read(fileId)
         if (image?.restriction) await releaseReconciliation(tx, fileId, image.restriction)
+        await this.retireCompatibilityHandoff(tx, fileId)
         await tx.setMeta?.(keyFor(fileId), null)
       })
     } else await this.state.setMeta?.(keyFor(fileId), null)
+  }
+
+  async retireCompatibilityHandoff(tx: StateStore, fileId: string): Promise<void> {
+    const pending = await new PendingPullWrites(tx).read(fileId, true)
+    if (!pending?.compatibilityHandoff) return
+    await this.enqueueCleanup(tx, pending)
+    await tx.setMeta?.(keyFor(fileId), null)
   }
 
   /** Private byte cleanup (also used by cache eviction, which keeps its decision).
@@ -897,7 +914,7 @@ export class PendingPullWrites {
     return true
   }
 
-  private async read(fileId: string): Promise<PendingPullWrite | null> {
+  private async read(fileId: string, includeHandoff = false): Promise<PendingPullWrite | null> {
     if (this.state.getMeta === undefined || this.state.setMeta === undefined) return null
     const raw = await this.state.getMeta(keyFor(fileId))
     if (raw === null) return null
@@ -914,7 +931,7 @@ export class PendingPullWrites {
       ) {
         throw new Error('invalid pending pull write')
       }
-      return pending
+      return pending.compatibilityHandoff && !includeHandoff ? null : pending
     } catch (cause) {
       throw new EngineError('io', 'cannot read pending pull write', cause)
     }

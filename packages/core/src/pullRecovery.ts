@@ -25,6 +25,8 @@ import { generationOf } from './pullHistory.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
+  format?: 2
+  compatibilityHandoff?: true
   sourceIdentity?: string
   restriction?: string
   moveCompleted?: true
@@ -297,6 +299,7 @@ async function recoverPullWrites(
     }
     try {
       const intent = decodePullIntent(raw, fileId)
+      if (intent.compatibilityHandoff) continue
       const placer = placerFor(intent.seq !== undefined)
       path = intent.wirePath
       protectedPaths.add(path)
@@ -458,9 +461,15 @@ async function recoverPullWrites(
           })
           owners.set(fileId, revision)
           await saveCurrentHeadOwners(tx, owners)
-          await placer.pending.publishCleanup(tx, change, true, 'retain')
-          if ((await tx.getMeta(owner)) !== null)
-            throw new EngineError('conflict', 'pull intent changed during handoff')
+          if (intent.format === undefined && intent.from !== null) {
+            // The released scanner needs this record until the handoff settles.
+            // Current recovery uses the reconciliation record to select the head.
+            await tx.setMeta(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
+          } else {
+            await placer.pending.publishCleanup(tx, change, true, 'retain')
+            if ((await tx.getMeta(owner)) !== null)
+              throw new EngineError('conflict', 'pull intent changed during handoff')
+          }
           await clearRetries(tx)
           return true
         })

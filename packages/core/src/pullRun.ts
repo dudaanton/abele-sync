@@ -1091,6 +1091,7 @@ export class Puller {
             if (!occupant || occupant.fileId === id) return
           }
           if (record) await releaseReconciliation(tx, id, revision)
+          await this.placer.pending.retireCompatibilityHandoff(tx, id)
           owners.delete(id)
           await saveCurrentHeadOwners(tx, owners)
         })
