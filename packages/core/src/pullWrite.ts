@@ -563,19 +563,15 @@ export class PendingPullWrites {
     reverify: () => Promise<boolean>
   ): Promise<void> {
     const pending = await this.read(entry.fileId)
-    if (
-      !this.fs ||
-      !pending ||
-      pending.target !== entry.path ||
-      (await this.refused(entry.fileId, [entry.path]))
-    )
-      return
+    if (!this.fs || !pending || (await this.refused(entry.fileId, [entry.path]))) return
     const sameVersion = pending.versionId === entry.versionId
     if (sameVersion) {
       if (pending.sha !== entry.sha || pending.size !== entry.size) return
     } else {
       if (pending.seq === undefined || pending.seq >= seq) return
     }
+    const movedBeyondTarget = !sameVersion && pending.from !== null && pending.target !== entry.path
+    if (pending.target !== entry.path && !movedBeyondTarget) return
     const completedRename = async () =>
       isUnreceiptedMove(pending) &&
       pending.sourceIdentity !== undefined &&
@@ -589,7 +585,7 @@ export class PendingPullWrites {
       current.ctime !== observed.ctime
     )
       return
-    if (await completedRename()) {
+    if (!movedBeyondTarget && (await completedRename())) {
       await this.retire(
         pending,
         undefined,
@@ -600,6 +596,7 @@ export class PendingPullWrites {
     }
     if (
       pending.from !== null &&
+      !movedBeyondTarget &&
       (!sameVersion || pending.receiptId !== undefined) &&
       (!pending.sourceIdentity ||
         (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)

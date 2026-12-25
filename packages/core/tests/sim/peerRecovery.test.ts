@@ -278,6 +278,50 @@ it.each(['unpublished buffered download', 'installed stage'] as const)(
   }
 )
 
+it('retires an uninstalled move stage after a peer publishes a later destination', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const state = new MemoryStateStore()
+  const base = await row()
+  const entry = { ...base, path: 'last.bin', wirePath: 'last.bin', versionId: 'v3' }
+  await state.put(base)
+  const stage = await fs.beginAtomicWrite('middle.bin', base.mtime, base)
+  await state.setMeta(
+    'pull-write:f',
+    JSON.stringify({
+      fileId: base.fileId,
+      seq: 2,
+      versionId: 'v2',
+      wirePath: 'middle.bin',
+      target: 'middle.bin',
+      from: base.path,
+      base,
+      sha: base.sha,
+      size: base.size,
+      mtime: base.mtime,
+      stageId: stage.id,
+      moveCompleted: true,
+    })
+  )
+  await fs.writeAtomic(entry.path, bytes, entry.mtime)
+  const observed = (await fs.stat(entry.path))!
+  const { PeerBaselines } = await import('../../src/peerPublications.js')
+  const peers = new PeerBaselines(
+    {
+      lookup: async (key) =>
+        ('fileId' in key ? key.fileId === entry.fileId : key.path === entry.path)
+          ? { status: 'published', entry, observed, seq: 3, generation: null, revision: 'later' }
+          : { status: 'none' },
+    },
+    fs,
+    state,
+    { excluded: () => false }
+  )
+  await peers.reconcile({ fileId: entry.fileId })
+  expect(await state.byFileId(entry.fileId)).toEqual(entry)
+  expect(await state.getMeta('pull-write:f')).toBeNull()
+  expect(fs.stages.size).toBe(0)
+})
+
 it.each([false, true])(
   'recovers competing buffered pulls (preexisting intents: %s)',
   async (preexisting) => {

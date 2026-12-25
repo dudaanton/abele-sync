@@ -685,8 +685,7 @@ export class SyncCycle {
     const heldMoves = this.ctx.opts.peerPublications
       ? first.held.filter((change) => change.op === 'move')
       : []
-    const heldMoveIds = new Set(heldMoves.map((change) => change.file_id))
-    const generation = heldMoveIds.size ? ((await state.getMeta?.(GENERATION_KEY)) ?? null) : null
+    const generation = peerPort ? ((await state.getMeta?.(GENERATION_KEY)) ?? null) : null
     const heldMoveHashes = new Map<string, Set<string>>()
     for (const change of heldMoves) {
       for (const path of [change.prev_path, change.path]) {
@@ -700,26 +699,31 @@ export class SyncCycle {
     for (const op of found.ops) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
-      if (op.op === 'delete' && heldMoveIds.has(op.file_id)) {
+      if (op.op === 'delete' && peerPort) {
         const row = await state.byFileId(op.file_id)
-        const proof = await this.ctx.opts.peerPublications?.lookup({ fileId: op.file_id })
+        const proof = await peerPort.lookup({ fileId: op.file_id })
         if (
           row &&
-          proof?.status === 'published' &&
+          (proof.status === 'published' || proof.status === 'removed') &&
           proof.generation === generation &&
-          proof.entry.fileId === row.fileId &&
-          !(await olderPull(state, { file_id: row.fileId, seq: proof.seq }, row)) &&
-          (proof.entry.path !== row.path ||
-            (proof.observed === null &&
-              proof.entry.versionId === row.versionId &&
-              heldMoves.some(
-                (move) =>
-                  move.file_id === row.fileId &&
-                  [move.prev_path, move.path].some(
-                    (name) =>
-                      name !== null && name !== row.wirePath && found.hashes.get(name) === move.sha
-                  )
-              )))
+          (proof.status === 'removed'
+            ? proof.fileId === row.fileId &&
+              proof.path === row.path &&
+              !(await olderPull(state, { file_id: row.fileId, seq: proof.seq }, row))
+            : proof.entry.fileId === row.fileId &&
+              ((proof.entry.path !== row.path &&
+                !(await olderPull(state, { file_id: row.fileId, seq: proof.seq }, row))) ||
+                (proof.observed === null &&
+                  heldMoves.some(
+                    (move) =>
+                      move.file_id === row.fileId &&
+                      [move.prev_path, move.path].some(
+                        (name) =>
+                          name !== null &&
+                          name !== row.wirePath &&
+                          found.hashes.get(name) === move.sha
+                      )
+                  ))))
         ) {
           found.dirty.delete(row.wirePath)
           continue

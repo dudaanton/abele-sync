@@ -28,16 +28,29 @@ export async function savedPublications(state: StateStore): Promise<StoredPublic
   return rows.sort((a, b) => b.seq - a.seq)
 }
 
-async function publicationPending(state: StateStore, key: PeerPublicationKey): Promise<boolean> {
+async function publicationPending(
+  state: StateStore,
+  key: PeerPublicationKey,
+  effectsOnly = false
+): Promise<boolean> {
   const affects = (id: string, ...paths: (string | null)[]) =>
     'fileId' in key ? key.fileId === id : paths.includes(key.path)
   for (const name of (await state.metadataKeys?.('pull-write:')) ?? []) {
     const raw = await state.getMeta?.(name)
     if (!raw) continue
-    const intent = JSON.parse(raw) as { fileId: string; from: string | null; target: string }
+    const intent = JSON.parse(raw) as {
+      fileId: string
+      from: string | null
+      target: string
+      moveCompleted?: true
+    }
+    // A private download makes no claim under a coordinated turn. A move
+    // already performed makes the host index incomplete until recovery settles.
+    if (effectsOnly && !(intent.from && intent.moveCompleted)) continue
     if (!affects(intent.fileId, intent.from, intent.target)) continue
     return true
   }
+  if (effectsOnly) return false
   for (const name of (await state.metadataKeys?.('removal-decision:')) ?? []) {
     const raw = await state.getMeta?.(name)
     if (!raw) continue
@@ -102,7 +115,7 @@ export async function lookupPublication(
   key: PeerPublicationKey,
   coordinated = false
 ): Promise<PeerPublication> {
-  if (!coordinated && (await publicationPending(peer, key))) return { status: 'unavailable' }
+  if (await publicationPending(peer, key, coordinated)) return { status: 'unavailable' }
   const rows = await savedPublications(peer)
   for (const row of rows) {
     const path = publishedPath(row)

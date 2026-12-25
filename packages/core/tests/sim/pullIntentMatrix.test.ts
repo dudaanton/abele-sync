@@ -121,6 +121,8 @@ const withdrawnAbsences = secondAbsenceCuts.flatMap((cell) =>
       'delete withdrawal peer',
       'delete withdrawal tombstone',
       'delete withdrawal tombstone peer',
+      'delete withdrawal restart',
+      'delete withdrawal peer restart',
     ] as const
   ).map((extra) => ({ ...cell, extra }))
 )
@@ -209,14 +211,18 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
         lookup: (key) => lookupPublication(fs, other(), key),
         record: (tx, publication) => savePublication(fs, tx, publication),
       })
-      const peerPublications =
+      const peerPublications: PeerPublications | undefined =
         extra === 'ordinary peer delete'
-          ? { withEffectTurn, lookup: async () => ({ status: 'none' as const }) }
+          ? {
+              withEffectTurn,
+              lookup: async () => ({ status: 'none' }),
+              record: (tx, publication) => savePublication(fs, tx, publication),
+            }
           : extra?.includes('peer')
             ? port(() => peerState)
             : undefined
       const syncPeer = async () => {
-        if (!peerPublications || extra === 'ordinary peer delete') return
+        if (!peerPublications) return
         const peer = new SyncEngine({
           client: makeClient(),
           fs,
@@ -297,6 +303,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           await fs.remove(path)
           for (let round = 0; round < 3; round++) await engine.sync()
           expect(sent.some((op) => op.op === 'delete' && op.file_id === id)).toBe(true)
+          const report = await engine.sync()
+          expect(report.pull.held).toEqual([])
+          expect(engine.status.waitingFiles ?? []).toEqual([])
+          await syncPeer()
           return
         }
         const interrupted =
