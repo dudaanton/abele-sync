@@ -1,4 +1,5 @@
 import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
+import { MANIFEST_PAGE, readCurrentHeads } from './currentHeadInventory.js'
 import {
   currentHeadOwners,
   reconciliationById,
@@ -164,7 +165,6 @@ export async function resumesScopeRecheck(
 
 /** The largest pages the feed and the manifest hand out. */
 const CHANGES_PAGE = 1000
-const MANIFEST_PAGE = 1000
 
 /** How many blobs one page fetches at a time when the caller names no number. */
 const DEFAULT_CONCURRENCY = 4
@@ -476,29 +476,14 @@ export class Puller {
   private async placeCurrentHead(ids: ReadonlySet<string>): Promise<void> {
     const generation = await generationOf(this.state)
     const head = this.reached
-    const selected = new Map<string, ManifestItem>()
-    const visited = new Set<string>()
-    let cursor: string | null = null
-    do {
-      checkCancellation(this.opts.signal)
-      const page = await this.client.manifest(
-        cursor,
-        MANIFEST_PAGE,
-        this.opts.signal,
-        this.assertClaim
-      )
-      if (page.head_seq !== head || (page.next !== null && visited.has(page.next))) {
-        this.report.currentHeadUnavailable = true
-        return
-      }
-      for (const item of page.items) if (ids.has(item.file_id)) selected.set(item.file_id, item)
-      cursor = page.next
-      if (cursor !== null) visited.add(cursor)
-    } while (cursor !== null)
-    if (
-      (await this.client.state()).head_seq !== head ||
-      (await generationOf(this.state)) !== generation
-    ) {
+    const selected = await readCurrentHeads(
+      this.client,
+      ids,
+      head,
+      this.opts.signal,
+      this.assertClaim
+    )
+    if (selected === null || (await generationOf(this.state)) !== generation) {
       this.report.currentHeadUnavailable = true
       return
     }

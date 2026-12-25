@@ -13,6 +13,7 @@ import { stoppableFileEffects } from './guard.js'
 import { ScanWork, runSteps, scanScheduling, type ScanScheduling } from './scanWork.js'
 import { pool } from './apply.js'
 import { isFileFailure } from './fileRetry.js'
+import { readCurrentHeads, type CurrentHeadClient } from './currentHeadInventory.js'
 
 const SUMMARY = '.abele-sync/retained-removals/summary.json'
 /** Owners changed since the summary was written, for a pull that replaces many files: each one
@@ -27,6 +28,7 @@ export interface RemovalRetentionPolicy extends ScanScheduling {
   now?: () => number
   log?: (message: string) => void
   peerPublications?: PeerPublicationAccess
+  currentHead?: CurrentHeadClient
 }
 export interface RemovalPublication {
   kind: 'installation' | 'stage'
@@ -1110,9 +1112,8 @@ export async function recoverRemovals(
       const ephemeral = row.decision?.startsWith('volatile-removal:') === true
       const live = ephemeral ? volatile.get(row.id) : undefined
       if (row.decision && !state && !ephemeral) continue
-      const raw =
-        row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
-      const decision = raw ? (JSON.parse(raw) as Decision) : null
+      let raw = row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
+      let decision = raw ? (JSON.parse(raw) as Decision) : null
       const rolledBack = row.rollback && row.rollback.owner === owner ? row.rollback.base : null
       // Separate connections can share the retention namespace. Only the
       // ledger that owns an unresolved capture may put its bytes back.
@@ -1126,6 +1127,49 @@ export async function recoverRemovals(
         row.phase !== 'restored'
       )
         continue
+      // An unchanged victim can stay private if the remote identity is gone.
+      // A replacement at the public path belongs to the next inventory.
+      if (
+        state &&
+        policy.currentHead &&
+        !policy.peerPublications &&
+        decision &&
+        !decision.restricted &&
+        !decision.committed &&
+        (row.phase === 'held' || row.phase === 'prepared') &&
+        row.decision === decisionKey(decision.id) &&
+        decision.id === row.id &&
+        decision.base.path === row.path &&
+        (await fs.stat(row.path)) !== null &&
+        (await matches(fs, row))
+      ) {
+        const base = decision.base
+        const generation = await generationOf(state)
+        const client = policy.currentHead
+        const head = (await client.state()).head_seq
+        const heads = await readCurrentHeads(client, new Set([base.fileId]), head, policy.signal)
+        if (heads === null) continue
+        if (!heads.has(base.fileId)) {
+          const settled = await transact(state, async (tx) => {
+            const current = await tx.byFileId(base.fileId)
+            if (
+              !current ||
+              !same(current, base) ||
+              (await tx.getMeta?.(row.decision!)) !== raw ||
+              (await tx.getMeta?.(pointerKey(base))) !== row.id ||
+              (await generationOf(tx)) !== generation
+            )
+              return false
+            checkCancellation(policy.signal)
+            await tx.delete(base.path)
+            await commitRemoval(tx, base, fs)
+            return true
+          })
+          if (!settled) continue
+          decision = { ...decision, committed: true }
+          raw = JSON.stringify(decision)
+        }
+      }
       decisions.set(row.id, { raw, decision, ephemeral })
       if (row.phase !== 'committed' && row.phase !== 'restored') {
         if (row.phase === 'prepared') row.capturedAt = now

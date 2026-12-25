@@ -15,6 +15,34 @@ import {
 
 const DAY = 86400000
 
+it('keeps the captured baseline private when the current head confirms deletion', async () => {
+  const { fs, state, base, bytes } = await fixture()
+  expect(await captureRemoval(fs, state, base, async () => true)).toBe(true)
+  const replacement = new Uint8Array([9])
+  await fs.writeAtomic(base.path, replacement, 2)
+  await recoverRemovals(fs, state, {
+    currentHead: {
+      state: async () => ({ head_seq: 3 }),
+      manifest: async () => ({ head_seq: 2, items: [], next: null }),
+    },
+  })
+  expect(await state.byFileId(base.fileId)).toEqual(base)
+  expect(await state.metadataKeys('removal-decision:')).toHaveLength(1)
+  await recoverRemovals(fs, state, {
+    currentHead: {
+      state: async () => ({ head_seq: 2 }),
+      manifest: async () => ({ head_seq: 2, items: [], next: null }),
+    },
+  })
+  expect(await state.byFileId(base.fileId)).toBeNull()
+  expect(await state.metadataKeys('removal-decision:')).toEqual([])
+  const [row] = await retentionSnapshot(fs)
+  expect(row?.phase).toBe('committed')
+  expect(await fs.read(row!.victim)).toEqual(bytes)
+  expect(await fs.stat(`${base.path}.sync-conflict-${row!.id}`)).toBeNull()
+  expect(await fs.read(base.path)).toEqual(replacement)
+})
+
 it('retains an interrupted receiptless replacement without publishing a spurious conflict', async () => {
   const { fs, base, bytes } = await fixture()
   await fs.move(base.path, 'displaced')
