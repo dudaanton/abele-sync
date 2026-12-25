@@ -101,6 +101,19 @@ Return `none` after a successful lookup with no applicable evidence. Keep
 unavailable results scoped to affected files.
 Lookups can run inside conditional filesystem effects. They must be read-only
 and complete without acquiring placement locks or waiting on another engine.
+
+If several changes permute occupied paths, a connection with the old ledger
+checks the peer publications for the whole group, including any member that
+was removed or whose path was reused. It reassigns the rows in a single
+transaction after rechecking the evidence. A member without proof holds the
+group until a later pull can verify it. This adoption leaves the files in
+place. Later changes act on the proven placement. When a connection is the
+first to receive a pure move cycle, it preserves the feed move through an
+empty temporary path so it can apply the final moves with ordinary recovery.
+Recovery can settle an interrupted buffered rename when its intent binds the
+source object and the destination still contains that object with verified
+bytes. Without this evidence, the interrupted move remains a recovery
+obligation and the affected paths wait.
 The consuming state store needs durable metadata to record the adopted versions
 alongside the reassigned ledger entries before the feed cursor advances.
 

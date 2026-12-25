@@ -21,6 +21,7 @@ import { replayAuthority } from './replayAuthority.js'
 import { isFileFailure } from './fileRetry.js'
 import {
   AbeleError,
+  caseKey,
   type ChangeItem,
   type ManifestItem,
   type ManifestResponse,
@@ -53,6 +54,7 @@ interface TakeAttempt {
   placer: PullPlacer
   report: PullReport
   held: boolean
+  moveOnly: boolean
   settle: () => Promise<void>
 }
 const MANIFEST_PROGRESS = 'pull-manifest-progress'
@@ -254,6 +256,7 @@ export class Puller {
   private feedCache: {
     since: number
     items: ChangeItem[]
+    moves: ChangeItem[]
     head: number
     firsts: Map<string, number>
     complete: boolean
@@ -730,10 +733,14 @@ export class Puller {
       this.feedCache = null
       this.latestSnapshot = page.complete
       this.coverage = page.firsts
-      await this.page(await this.unwalked(await this.undecided(page.items)), async (change) => {
-        this.reached = Math.max(this.reached, change.seq)
-        await this.save()
-      })
+      await this.page(
+        await this.unwalked(await this.undecided(page.items)),
+        async (change) => {
+          this.reached = Math.max(this.reached, change.seq)
+          await this.save()
+        },
+        page.moves
+      )
       this.coverage.clear()
       this.reached = page.head
       await this.save()
@@ -794,6 +801,7 @@ export class Puller {
 
   private async readFeed(since: number): Promise<{
     items: ChangeItem[]
+    moves: ChangeItem[]
     head: number
     firsts: Map<string, number>
     complete: boolean
@@ -808,11 +816,98 @@ export class Puller {
     const complete =
       page.next_since >= page.head_seq || (page.items.length === 0 && page.next_since <= since)
     if (!complete && page.next_since <= since) throw new Error('feed made no progress')
+    const ordered = [...page.items].sort((a, b) => a.seq - b.seq)
     return {
-      items: newest([...page.items].sort((a, b) => a.seq - b.seq)),
+      items: newest(ordered),
+      moves: this.opts.peerPublications ? ordered.filter((change) => change.op === 'move') : [],
       head: page.next_since,
       firsts,
       complete,
+    }
+  }
+
+  /** A feed can route a permutation through an unoccupied temporary name.
+   * Keep that departure when coalescing would deadlock ordinary guarded moves.
+   * Peer adoption runs first, so an already published permutation never replays
+   * its temporary names. These writes use the normal durable pull intents. */
+  private async releaseMoveCycles(
+    changes: ChangeItem[],
+    moves: ChangeItem[],
+    peers: PeerBaselines
+  ): Promise<void> {
+    if (moves.length === 0) return
+    const finals = new Map(
+      changes.filter((change) => change.op === 'move').map((change) => [change.file_id, change])
+    )
+    const departures = moves.filter((move) => move.seq < (finals.get(move.file_id)?.seq ?? 0))
+    if (departures.length === 0) return
+    const pathKey = (path: string) => this.fs.pathKey?.(path) ?? caseKey(path)
+    const destinations = new Set(
+      changes.filter((change) => change.op !== 'delete').map((change) => pathKey(change.path))
+    )
+    const next = new Map<string, string>()
+    for (const [id, change] of finals) {
+      if (peers.blocks(change) || !this.acceptable(change) || this.passedOver(change)) continue
+      const base = await this.state.byFileId(id)
+      if (
+        base === null ||
+        base.sha !== change.sha ||
+        this.isDirty(change, base) ||
+        this.isNoted(change, base) ||
+        touchesDeferred(this.opts.defer, change.path, change.prev_path, base.wirePath) ||
+        (await this.changeRefusal(change))
+      )
+        continue
+      const owner = await pathOccupant(this.fs, this.state, change.path, id)
+      if (owner && owner.fileId !== id && finals.has(owner.fileId)) next.set(id, owner.fileId)
+    }
+    const visited = new Set<string>()
+    const cyclic = new Set<string>()
+    for (const id of next.keys()) {
+      const chain = new Set<string>()
+      let member: string | undefined = id
+      while (member !== undefined && !visited.has(member)) {
+        chain.add(member)
+        visited.add(member)
+        member = next.get(member)
+      }
+      if (member === undefined || !chain.has(member)) continue
+      const start = member
+      do {
+        cyclic.add(member)
+        member = next.get(member)!
+      } while (member !== start)
+    }
+    for (const move of departures) {
+      if (
+        !cyclic.has(move.file_id) ||
+        peers.blocks(move) ||
+        destinations.has(pathKey(move.path)) ||
+        !this.acceptable(move)
+      )
+        continue
+      const final = finals.get(move.file_id)!
+      const base = await this.state.byFileId(move.file_id)
+      if (
+        base === null ||
+        base.wirePath !== move.prev_path ||
+        base.sha !== move.sha ||
+        base.sha !== final.sha ||
+        this.passedOver(move) ||
+        this.isDirty(move, base) ||
+        this.isNoted(move, base) ||
+        touchesDeferred(this.opts.defer, move.path, move.prev_path, base.wirePath) ||
+        (await this.changeRefusal(move)) ||
+        (await pathOccupant(this.fs, this.state, move.path, move.file_id)) !== null ||
+        (await this.fs.stat(move.path)) !== null
+      )
+        continue
+      try {
+        await this.pageItems([move], peers, undefined, true)
+      } finally {
+        // Only the final obligations advance the feed frontier.
+        this.lastCompleted = null
+      }
     }
   }
 
@@ -825,7 +920,8 @@ export class Puller {
    */
   private async page(
     changes: ChangeItem[],
-    completed?: (change: ChangeItem) => Promise<void>
+    completed?: (change: ChangeItem) => Promise<void>,
+    moves: ChangeItem[] = []
   ): Promise<void> {
     this.lastCompleted = null
     const peers = this.opts.peerPublications
@@ -846,6 +942,7 @@ export class Puller {
         if (change.prev_path) await peers.reconcile({ path: change.prev_path })
       }
       if (peers.changed) this.localReuseIndex = undefined
+      await this.releaseMoveCycles(changes, moves, peers)
     }
     const bases: StateEntry[] = []
     const work = new ScanWork(scanScheduling(this.state))
@@ -881,7 +978,8 @@ export class Puller {
   private async pageItems(
     changes: ChangeItem[],
     peers: PeerBaselines | undefined,
-    completed?: (change: ChangeItem) => Promise<void>
+    completed?: (change: ChangeItem) => Promise<void>,
+    moveOnly = false
   ): Promise<void> {
     checkCancellation(this.opts.signal)
     if (changes.length === 0) return
@@ -1003,7 +1101,7 @@ export class Puller {
         : downloads(change)
     for (const run of runsWithin(taking, retainedBytes, budget)) {
       checkCancellation(this.opts.signal)
-      const fetched = await this.prefetch(run, local)
+      const fetched = moveOnly ? new Map<string, Uint8Array>() : await this.prefetch(run, local)
       const footprints =
         (this.opts.placementConcurrency ?? 1) === 1
           ? new Map(run.map((change) => [change, { paths: [], identities: [], exclusive: true }]))
@@ -1030,6 +1128,7 @@ export class Puller {
           const attempt: TakeAttempt = {
             report,
             held: false,
+            moveOnly,
             settle,
             placer: new PullPlacer(
               this.client,
@@ -1221,13 +1320,15 @@ export class Puller {
     }
     if (
       this.opts.peerPublications &&
-      (!(await peerPullAllowed(this.opts.peerPublications, this.state, change, entry)) ||
-        (await attempt.placer.pending.unsettledMove(change)))
+      !(await peerPullAllowed(this.opts.peerPublications, this.state, change, entry))
     ) {
       attempt.held = true
       return
     }
-    await attempt.placer.pending.superseded(change)
+    if (!(await attempt.placer.pending.superseded(change, !!this.opts.peerPublications))) {
+      attempt.held = true
+      return
+    }
     if (this.stagedReplay && change.op !== 'delete') {
       let target: string
       try {
@@ -1271,7 +1372,8 @@ export class Puller {
       attempt.report.applied++
       return
     }
-    const adoption = await attempt.placer.adoptExisting(change, entry, this.latestSnapshot)
+    const adoption =
+      !attempt.moveOnly && (await attempt.placer.adoptExisting(change, entry, this.latestSnapshot))
     if (adoption === 'held') {
       // An untracked equal file may be an offline edit. Only the actual head can
       // acknowledge it; an intermediate page cannot establish its clean base.
@@ -1346,7 +1448,14 @@ export class Puller {
       attempt.held = true
       return
     }
-    const placed = await attempt.placer.place(change, change.sha, entry, fetched, local)
+    const placed = await attempt.placer.place(
+      change,
+      change.sha,
+      entry,
+      fetched,
+      local,
+      attempt.moveOnly
+    )
     if (placed === 'aside') attempt.report.skipped++
     else if (placed) {
       attempt.report.applied++

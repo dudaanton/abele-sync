@@ -167,18 +167,6 @@ export class PendingPullWrites {
     return pending
   }
 
-  /** A later event cannot safely retire a move whose disk outcome is unknown. */
-  async unsettledMove(change: ChangeItem): Promise<boolean> {
-    const pending = await this.read(change.file_id)
-    return (
-      !!this.fs &&
-      pending !== null &&
-      pending.versionId !== change.version_id &&
-      isUnreceiptedMove(pending) &&
-      ((await this.fs.stat(pending.from)) === null || (await this.fs.stat(pending.target)) !== null)
-    )
-  }
-
   /** A saved action must not become fresh work merely because its base no longer
    * matches. Check every adoption/placement path, and again inside publication. */
   async authorizes(change: ChangeItem, base: StateEntry | null, target: string): Promise<boolean> {
@@ -505,10 +493,20 @@ export class PendingPullWrites {
     await this.retire(pending)
   }
 
-  async superseded(change: ChangeItem): Promise<void> {
-    if (await this.refused(change.file_id, [change.path, change.prev_path])) return
+  async superseded(change: ChangeItem, preserveMove = false): Promise<boolean> {
+    if (await this.refused(change.file_id, [change.path, change.prev_path])) return true
     const pending = await this.read(change.file_id)
-    if (!pending) return
+    if (!pending) return true
+    // Keep a move whose disk outcome cannot yet be established.
+    if (
+      preserveMove &&
+      this.fs &&
+      !pending.retiring &&
+      pending.versionId !== change.version_id &&
+      isUnreceiptedMove(pending) &&
+      ((await this.fs.stat(pending.from)) === null || (await this.fs.stat(pending.target)) !== null)
+    )
+      return false
     const newer =
       pending.versionId !== change.version_id &&
       pending.seq !== undefined &&
@@ -516,6 +514,7 @@ export class PendingPullWrites {
     if (pending.retiring) await this.retire(pending)
     else if (newer)
       await this.retireDecision({ file_id: pending.fileId, version_id: pending.versionId })
+    return true
   }
 
   /** Only the atomic owner transition may publish a retirement marker. */

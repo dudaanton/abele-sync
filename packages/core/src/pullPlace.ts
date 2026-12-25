@@ -546,7 +546,8 @@ export class PullPlacer {
     sha: string,
     entry: StateEntry | null,
     fetched: Map<string, Uint8Array>,
-    local: Map<string, StateEntry>
+    local: Map<string, StateEntry>,
+    moveOnly = false
   ): Promise<boolean | 'aside'> {
     if (await this.refusal(change, entry)) return false
     // The spelling on disk: the entry's own where it is the same path — an NFD disk keeps
@@ -580,6 +581,14 @@ export class PullPlacer {
     // must not become the new baseline merely because the download has not begun yet.
     const firstTarget = await this.fs.stat(target)
     const beforeFrom = from === null ? null : await this.fs.stat(from)
+    if (
+      moveOnly &&
+      (!this.fs.conditionalFile ||
+        entry?.sha !== sha ||
+        beforeFrom === null ||
+        firstTarget !== null)
+    )
+      return false
     // A durable stage is authorized by this exact version and unchanged ledger base.
     // Recover it before ordinary clearance: a crash may already have moved the old name.
     const pending = await this.pending.matching(change, entry)
@@ -642,6 +651,7 @@ export class PullPlacer {
       // the offline move and the independent create. Do not split that evidence.
       if (
         change.op !== 'move' ||
+        moveOnly ||
         (await sourceRecreation(this.state, entry)) !== null ||
         from === null ||
         pending !== null ||
@@ -715,6 +725,7 @@ export class PullPlacer {
     assertHostPath(this.fs, target)
     if (!state.removed && !sameStat(firstTarget, beforeTarget)) return false
     const streaming =
+      !moveOnly &&
       this.fs.beginAtomicWrite &&
       this.fs.reopenStage &&
       this.client.openVersion &&
@@ -840,6 +851,7 @@ export class PullPlacer {
         wrote = { size: entry.size, mtime: entry.mtime }
         placed = movedBaseVerified
       } else {
+        if (moveOnly) return false
         bytes ??= await this.bytesOf(sha, fetched, local)
         if (bytes === null) return false
         // The fallback above can await a download too, after a move. A newly

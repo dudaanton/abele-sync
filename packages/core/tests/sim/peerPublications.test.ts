@@ -30,6 +30,13 @@ it.each([
   'swap-delete',
   'swap-both',
   'paged-swap',
+  'batch-swap',
+  'batch-swap-restart',
+  'batch-cycle',
+  'batch-unavailable',
+  'batch-unproven',
+  'batch-replacement',
+  'batch-onward',
   'equal-content',
   'cycle',
   'random',
@@ -44,8 +51,9 @@ it.each([
   const scheduler = new SimScheduler(3)
   const states = [new DurableStateStore(scheduler), new DurableStateStore(scheduler)]
   const lines: string[] = []
-  const publisher = story === 'swap-both' ? 1 : 0
+  const publisher = story === 'swap-both' || story === 'batch-cycle' ? 1 : 0
   const consumer = 1 - publisher
+  const batch = story.startsWith('batch-')
   let unavailableId: string | null = null
   const clients = states.map(() => new V2EngineClient(server.token, { fetch: server.fetch }))
   const makeEngine = (index: number) =>
@@ -64,7 +72,7 @@ it.each([
             unavailableId !== null &&
             ('path' in key ? key.path === 'a.bin' : key.fileId === unavailableId)
           )
-            return { status: 'unavailable' }
+            return { status: story === 'batch-unproven' ? 'none' : 'unavailable' }
           return lookupPublication(fs, states[1 - index]!, key)
         },
       },
@@ -72,9 +80,12 @@ it.each([
   let first = makeEngine(publisher)
   let second = makeEngine(consumer)
   const firstCommit = vi.spyOn(clients[publisher]!, 'commitRaw')
+  const firstDownload = vi.spyOn(clients[publisher]!, 'openVersion')
+  const firstBlob = vi.spyOn(clients[publisher]!, 'getBlob')
   const commit = vi.spyOn(clients[consumer]!, 'commitRaw')
   const download = vi.spyOn(clients[consumer]!, 'openVersion')
   const blob = vi.spyOn(clients[consumer]!, 'getBlob')
+  const fileEffect = vi.spyOn(fs, 'conditionalFile')
   if (story === 'paged-swap') {
     const client = clients[consumer]!
     const changes = client.changes.bind(client)
@@ -101,11 +112,13 @@ it.each([
   try {
     const a = await create('a.bin', 'aaa')
     const b = await create('b.bin', story === 'equal-content' ? 'aaa' : 'bbb')
-    const c = story === 'cycle' ? await create('e.bin', 'ccc') : null
+    const c = ['cycle', 'batch-cycle'].includes(story) ? await create('e.bin', 'ccc') : null
 
     await first.sync()
     await second.sync()
     firstCommit.mockClear()
+    firstDownload.mockClear()
+    firstBlob.mockClear()
     commit.mockClear()
     download.mockClear()
     blob.mockClear()
@@ -157,18 +170,32 @@ it.each([
       await move(b, 'c.bin')
     } else {
       await move(a, 'c.bin')
-      await first.sync()
+      if (!batch) await first.sync()
       await move(b, 'a.bin')
-      await first.sync()
+      if (!batch) await first.sync()
       if (c) {
         await move(c, 'b.bin')
-        await first.sync()
+        if (!batch) await first.sync()
       }
       await move(a, c ? 'e.bin' : 'b.bin')
       await first.sync()
-      await move(a, 'd.bin')
+      if (batch) {
+        expect(firstDownload).not.toHaveBeenCalled()
+        expect(firstBlob).not.toHaveBeenCalled()
+        expect(await fs.read(c ? 'e.bin' : 'b.bin')).toEqual(new TextEncoder().encode('aaa'))
+        if (story === 'batch-replacement') {
+          await drop(b)
+          await move(a, 'a.bin')
+          await create('b.bin', 'replacement')
+          await first.sync()
+        }
+        if (story === 'batch-onward') {
+          await drop(b)
+          await move(a, 'a.bin')
+        }
+      } else await move(a, 'd.bin')
       if (story === 'swap-delete') await drop(b)
-      if (story === 'swap-both' || c) await move(b, 'f.bin')
+      if (story === 'swap-both' || story === 'cycle') await move(b, 'f.bin')
     }
     if (story === 'edit') {
       // The simulated editor attributes its atomic save to the object it replaced.
@@ -185,31 +212,41 @@ it.each([
         })
       )
     }
-    if (story === 'unavailable') {
+    if (['unavailable', 'batch-unavailable', 'batch-unproven'].includes(story)) {
       unavailableId = b
       await remote.create('unrelated.bin', 'unrelated')
     }
     const before = await remote.manifest()
     expect(firstCommit).not.toHaveBeenCalled()
-    await first.stop()
-    await second.stop()
-    scheduler.crash()
-    for (const [index, state] of states.entries()) states[index] = state.reopen()
-    first = makeEngine(publisher)
-    second = makeEngine(consumer)
+    if (!batch || story.endsWith('-restart')) {
+      await first.stop()
+      await second.stop()
+      scheduler.crash()
+      for (const [index, state] of states.entries()) states[index] = state.reopen()
+      first = makeEngine(publisher)
+      second = makeEngine(consumer)
+    }
     if (story === 'edit-delete')
       expect(await savedPublications(states[publisher]!)).toContainEqual(
         expect.objectContaining({ status: 'removed', fileId: a, path: 'a.bin' })
       )
-    if (story === 'unavailable') {
-      await second.sync()
+    if (unavailableId !== null) {
+      const waiting = await second.sync()
       expect(await fs.stat('unrelated.bin')).not.toBeNull()
       expect(commit).not.toHaveBeenCalled()
+      if (batch) {
+        expect(new Set(waiting.pull.held.map((change) => change.file_id))).toEqual(new Set([a, b]))
+        expect(await states[consumer]!.byFileId(a)).toMatchObject({ path: 'a.bin' })
+        expect(await states[consumer]!.byFileId(b)).toMatchObject({ path: 'b.bin' })
+      }
       unavailableId = null
       download.mockClear()
       blob.mockClear()
     }
+    fileEffect.mockClear()
     const report = story === 'rescan' ? await second.rescan() : await second.sync()
+    if (['batch-swap', 'batch-swap-restart', 'batch-cycle'].includes(story))
+      expect(fileEffect).not.toHaveBeenCalled()
     if (story === 'edit') {
       expect(commit).toHaveBeenCalledExactlyOnceWith(
         [expect.objectContaining({ op: 'modify', file_id: b })],
@@ -222,8 +259,12 @@ it.each([
     }
     expect(download).not.toHaveBeenCalled()
     expect(blob).not.toHaveBeenCalled()
+    if (story === 'batch-onward' || story === 'batch-replacement')
+      expect(await states[consumer]!.byFileId(b)).toBeNull()
     for (const file of before.items) {
       if (file.kind === 'directory') continue
+      if (batch)
+        expect(await states[consumer]!.byFileId(file.file_id)).toMatchObject({ path: file.path })
       expect(await fs.read(file.path), JSON.stringify({ report, lines })).toEqual(
         new Uint8Array(await remote.content(file.file_id))
       )
