@@ -1266,6 +1266,16 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
           ).toEqual([])
           if (local === 'nothing') expect(sent).toEqual([])
+          if (
+            movesSource &&
+            local === 'recreate equal' &&
+            (event === 'update' || event === 'withdrawal')
+          )
+            expect(
+              [...fs.snapshot()]
+                .filter(([name]) => !name.startsWith('.abele-sync/'))
+                .map(([, body]) => body)
+            ).toContainEqual(bytes(equal))
           if (local === 'edit' || local === 'recreate different' || beforeMove) {
             const bodies = []
             for (const [name, body] of fs.snapshot()) {

@@ -4,7 +4,11 @@ import { GENERATION_KEY, reconcileGeneration } from '../../src/restoreGeneration
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { SimScheduler } from '../sim/scheduler.js'
 import { PendingPullWrites } from '../../src/pullWrite.js'
-import { lookupReconciliation } from '../../src/pullReconciliation.js'
+import {
+  lookupReconciliation,
+  saveCurrentHeadOwners,
+  writeReconciliation,
+} from '../../src/pullReconciliation.js'
 import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
@@ -16,6 +20,26 @@ import { SyncEngine } from '../../src/engine.js'
 import { selectiveDefaults } from '../../src/selective.js'
 import type { EngineClient } from '../../src/engineClient.js'
 import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
+
+async function seedCurrentHeadHandoff(state: MemoryStateStore, entries: Record<string, string>) {
+  const owners = new Map<string, string>()
+  for (const [fileId, path] of Object.entries(entries)) {
+    const revision = `handoff-${fileId}`
+    await writeReconciliation(state, fileId, {
+      schema: 1,
+      fileId,
+      paths: [path],
+      connection: 'local',
+      generation: null,
+      revision,
+      baseline: await state.byFileId(fileId),
+      incoming: null,
+      artifacts: [],
+    })
+    owners.set(fileId, revision)
+  }
+  await saveCurrentHeadOwners(state, owners)
+}
 
 it.each([1, 4])('D-015 resumes a buffered move before a %i-byte replacement', async (size) => {
   const f = await fixture()
@@ -280,10 +304,8 @@ it('re-places a same-version file from a complete current manifest', async () =>
   await pull(f.client, f.fs, f.state, options)
   expect(manifests).toBe(0)
   expect(await f.fs.stat(f.change.path)).toBeNull()
-  const report = await pull(f.client, f.fs, f.state, {
-    ...options,
-    testCurrentHeadPlacement: new Set([f.change.file_id, 'gone']),
-  })
+  await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path, gone: 'gone.bin' })
+  const report = await pull(f.client, f.fs, f.state, options)
   expect(manifests).toBe(2)
   expect(report.currentHeadAbsent).toEqual(['gone'])
   expect(await f.state.byFileId('gone')).toBeNull()
@@ -307,11 +329,11 @@ it('does not place a version from a manifest whose last page changed heads', asy
         ? { items: [f.change], next: 'last', head_seq: 5 }
         : { items: [], next: null, head_seq: 6 },
   })
+  await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path })
   const report = await pull(f.client, f.fs, f.state, {
     filter: { excluded: () => false },
     expected: new ExpectedWrites(),
     dirty: new Set<string>(),
-    testCurrentHeadPlacement: new Set([f.change.file_id]),
   })
   expect(report.currentHeadUnavailable).toBe(true)
   expect(report.currentHeadAbsent).toBeUndefined()
@@ -351,12 +373,14 @@ it.each([0, 5])(
       protectMissing: true,
       prefetchBytes: 0,
     }
-    const interrupted = await pull(f.client, f.fs, f.state, {
-      ...options,
-      testCurrentHeadPlacement: new Set([f.change.file_id]),
-    })
+    await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path })
+    const interrupted = await pull(f.client, f.fs, f.state, options)
     expect(interrupted.currentHeadUnavailable).toBe(true)
     expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+    Object.assign(f.client, {
+      state: async () => ({ head_seq: 6 }),
+      manifest: async () => ({ items: [{ ...f.change, seq: 6 }], next: null, head_seq: 6 }),
+    })
     await pull(f.client, f.fs, f.state, options)
     expect(await f.state.byFileId(f.change.file_id)).toMatchObject({
       versionId: f.change.version_id,
@@ -486,11 +510,11 @@ it('settles a selected feed hold when the complete head confirms an untracked id
     manifest: async () => ({ items: [], next: null, head_seq: 7 }),
     state: async () => ({ head_seq: 7 }),
   })
+  await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path })
   const report = await pull(f.client, f.fs, f.state, {
     filter: { excluded: () => false },
     expected: new ExpectedWrites(),
     dirty: new Set<string>(),
-    testCurrentHeadPlacement: new Set([f.change.file_id]),
   })
   expect(report.currentHeadAbsent).toEqual([f.change.file_id])
   expect(report.held).toEqual([])

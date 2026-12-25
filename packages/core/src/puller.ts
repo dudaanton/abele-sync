@@ -26,8 +26,6 @@ import type { StateStore } from './state.js'
  */
 
 export interface PullOptions {
-  /** Internal experiment. Re-place missing IDs after a complete current-head walk. */
-  testCurrentHeadPlacement?: ReadonlySet<string>
   peerPublications?: import('./peerPublications.js').PeerPublications
   /** Refresh and verify the host's claim while manifest work is making progress. */
   stillHeld?: () => boolean

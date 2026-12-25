@@ -17,15 +17,10 @@ for (const cell of `peer recovery buffered move after install / delete
 peer recovery buffered move after install / depart
 peer recovery buffered move before install / delete
 peer recovery buffered move before install / depart
-peer recovery buffered removal before capture / complete
-peer recovery buffered removal before capture / delete
-peer recovery buffered removal before capture / depart
 peer recovery streamed move after install / delete
 peer recovery streamed move after install / depart
 peer recovery streamed move before install / delete
-peer recovery streamed move before install / depart
-peer recovery streamed removal before capture / complete
-peer recovery streamed removal before capture / delete`.split('\n'))
+peer recovery streamed move before install / depart`.split('\n'))
   v2Failures.set(cell, 'fixture precondition / peer removal blocked')
 for (const cell of `peer recovery buffered move after move / depart
 peer recovery buffered move before move / depart
@@ -35,7 +30,6 @@ peer recovery streamed move after allocation / depart
 peer recovery streamed move after move / depart
 peer recovery streamed move after append / depart
 peer recovery streamed move before move / depart
-peer recovery streamed removal before capture / depart
 peer recovery streamed rename after move / depart
 peer recovery streamed rename before move / depart`.split('\n'))
   v2Failures.set(cell, 'not settled / departure retry remains')

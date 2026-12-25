@@ -283,7 +283,7 @@ export class Puller {
   private recoveryOwners = new Map<string, string>()
 
   private wantsCurrentHead(id: string): boolean {
-    return this.recoveryOwners.has(id) || this.opts.testCurrentHeadPlacement?.has(id) === true
+    return this.recoveryOwners.has(id)
   }
   private stagedReplay = false
   private lastCompleted: ChangeItem | null = null
@@ -427,10 +427,7 @@ export class Puller {
     }
     if (this.opts.protectMissing && (await this.state.getMeta?.('pull-rewind-frontier')) != null)
       await this.state.setMeta?.('pull-rewind-frontier', null)
-    const selected = new Set([
-      ...this.recoveryOwners.keys(),
-      ...(this.opts.testCurrentHeadPlacement ?? []),
-    ])
+    const selected = new Set(this.recoveryOwners.keys())
     for (const change of this.heldFiles.values()) {
       if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
       const predecessor = await this.replacementCapture(change)
@@ -746,9 +743,14 @@ export class Puller {
           this.opts.log?.(`pull: retained obsolete moved bytes from ${path}`)
           continue
         }
+        if (!row || (row.sha === proof.sha && row.size === proof.size)) continue
+        // A recreated destination can match an old version byte for byte
+        // without belonging to the ledger. Preserve it when placing the head
+        // would otherwise overwrite that untracked object.
+        const occupiesHead = caseKey(path) === caseKey(row.path) && base?.path !== path
         if (
-          !row ||
-          [record.baseline, record.incoming, row].some(
+          !occupiesHead &&
+          [record.baseline, record.incoming].some(
             (item) => item?.sha === proof.sha && item.size === proof.size
           )
         )
@@ -1445,10 +1447,7 @@ export class Puller {
     history: ChangeItem[] = []
   ): Promise<void> {
     this.lastCompleted = null
-    if (
-      !this.currentHeadPlacement &&
-      (this.recoveryOwners.size || this.opts.testCurrentHeadPlacement?.size)
-    ) {
+    if (!this.currentHeadPlacement && this.recoveryOwners.size) {
       for (const change of changes) {
         if (!this.wantsCurrentHead(change.file_id) || changeProblem(change) !== null) continue
         this.seen.add(change.file_id)
