@@ -1,4 +1,3 @@
-import { modelFailures } from './recoveryKnownFailures.js'
 import { AbeleError, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import { expect, it } from 'vitest'
 import {
@@ -45,14 +44,7 @@ const local = new Uint8Array([7, 8, 9])
 
 /** Rebuild the interrupted image for each interleaving. The server model accepts
  * the same operations the real-transport matrix checks, and retains its feed. */
-async function trial(
-  kind: Kind,
-  mode: Mode,
-  start: Start,
-  mutation?: Mutation,
-  currentHead = false,
-  crashAt?: string
-) {
+async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation, crashAt?: string) {
   const schedule = new SimScheduler(1)
   let fs = new MemoryStreamingFS(schedule)
   let state = new DurableStateStore(schedule)
@@ -111,15 +103,15 @@ async function trial(
   let head = current.seq
   const client = {
     state: async () => {
-      if (currentHead) await schedule.point('remote.state')
+      await schedule.point('remote.state')
       return { head_seq: head, settings: { max_file_bytes: 4096, quota_bytes: null } }
     },
     manifest: async () => {
-      if (currentHead) await schedule.point('remote.manifest')
+      await schedule.point('remote.manifest')
       return { items: [...heads.values()], next: null, head_seq: head }
     },
     changes: async (cursor: number) => {
-      if (currentHead) await schedule.point('remote.changes')
+      await schedule.point('remote.changes')
       return {
         items: feed.filter((event) => cursor < event.seq),
         next_since: head,
@@ -318,26 +310,24 @@ async function trial(
     }
   }
   const recover = async () => {
-    if (kind === 'delete')
-      await recoverRemovals(fs, state, currentHead ? { currentHead: client } : {})
+    if (kind === 'delete') await recoverRemovals(fs, state, { currentHead: client })
     else {
-      if (currentHead) await recoverRemovals(fs, state, { now: schedule.now })
+      await recoverRemovals(fs, state, { now: schedule.now })
       const retries = new FileRetries(state, schedule.now, () => {})
       await recoverPendingPullWrites(fs, state, [base.fileId], client, {
         retries,
-        ...(currentHead ? { currentHeadConnection: 'A', currentHeadMoves: true } : {}),
+        currentHeadConnection: 'A',
+        currentHeadMoves: true,
       })
     }
-    if (currentHead) {
-      const report = await pull(client, fs, state, {
-        expected: new ExpectedWrites(),
-        filter: { excluded: () => false },
-        dirty: new Set(),
-        ...(mode === 'staged' ? { prefetchBytes: 0 } : {}),
-      })
-      expect(report.currentHeadUnavailable).toBeUndefined()
-      if (kind === 'delete') await recoverRemovals(fs, state)
-    }
+    const report = await pull(client, fs, state, {
+      expected: new ExpectedWrites(),
+      filter: { excluded: () => false },
+      dirty: new Set(),
+      ...(mode === 'staged' ? { prefetchBytes: 0 } : {}),
+    })
+    expect(report.currentHeadUnavailable).toBeUndefined()
+    if (kind === 'delete') await recoverRemovals(fs, state)
   }
   const recoveryEpoch = schedule.epoch
   try {
@@ -359,7 +349,7 @@ async function trial(
     schedule.hook = undefined
   }
   if (crashAt) expect(schedule.epoch).toBe(recoveryEpoch + 1)
-  if (currentHead && !mutation) {
+  if (!mutation) {
     if (!crashAt)
       expect(openedVersions).toEqual(
         start === 'installed' || kind === 'rename' || kind === 'delete' ? [] : [current.version_id]
@@ -467,7 +457,10 @@ const shardCount = 32
 // deletions, the rollback and recapture trace (171 cuts, 1,026 cells per mode)
 // is replaced by victim verification, manifest verification, ledger settlement
 // and retention cleanup (83 cuts, 498 cells per mode).
-// The historical replay matrix still runs below.
+// Retired historical replay families include withdrawn-version requests,
+// replayed writes and installations, move undo, and deletion rollback and
+// recapture. Each workload above traces its replacement with the same transfer
+// modes, mutation locations and actions. Peer cuts are in pullIntentMatrix.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
   ['create', 'buffered', 'prepared'],
@@ -495,7 +488,7 @@ for (const [kind, mode, start] of [
 ] as const) {
   const scenario = `${kind} ${mode} ${start}`
   let baseline: Promise<string[]> | undefined
-  const trace = () => (baseline ??= trial(kind, mode, start, undefined, true))
+  const trace = () => (baseline ??= trial(kind, mode, start, undefined))
   it(`discovers current-head cuts for ${scenario}`, async () => {
     const points = await trace()
     if (kind === 'delete')
@@ -509,7 +502,7 @@ for (const [kind, mode, start] of [
     }
     for (const point of points) {
       try {
-        await trial(kind, mode, start, undefined, true, point)
+        await trial(kind, mode, start, undefined, point)
       } catch (error) {
         throw new Error(`${scenario} did not settle after ${point}: ${String(error)}`, {
           cause: error,
@@ -530,7 +523,7 @@ for (const [kind, mode, start] of [
         for (const location of locations) {
           for (const action of actions) {
             try {
-              await trial(kind, mode, start, { point, location, action }, true)
+              await trial(kind, mode, start, { point, location, action })
             } catch (error) {
               failures.push(`${point} ${location} ${action}: ${String(error)}`)
             }
@@ -539,51 +532,5 @@ for (const [kind, mode, start] of [
       }
       expect(failures).toEqual([])
     }, 120_000)
-  }
-}
-for (const kind of Object.keys(starts) as Kind[]) {
-  for (const mode of modes) {
-    if (kind === 'withdrawn move' && mode === 'staged') continue
-    for (const start of starts[kind]) {
-      let baseline: Promise<string[]> | undefined
-      for (let shard = 0; shard < shardCount; shard++) {
-        const shardName = `${kind} ${mode} ${start} shard ${shard + 1}`
-        it(`recovery awaits ${shardName}`, async ({ skip }) => {
-          baseline ??= trial(kind, mode, start)
-          const points = await baseline
-          expect(points.length).toBeLessThanOrEqual(pointsPerShard * shardCount)
-          const batch = points.slice(shard * pointsPerShard, (shard + 1) * pointsPerShard)
-          if (!batch.length) return skip()
-          const failures: string[] = []
-          let expectedFailures = 0
-          for (const point of batch) {
-            for (const location of locations) {
-              for (const action of actions) {
-                const cell = `${shardName} — ${point} ${location} ${action}`
-                const known = modelFailures.get(cell)
-                try {
-                  await trial(kind, mode, start, { point, location, action })
-                } catch (error) {
-                  if (!known || !String(error).split('\n', 1)[0]?.includes(known))
-                    failures.push(`${cell}: ${String(error)}`)
-                  else {
-                    expectedFailures++
-                    console.info(`${cell} [BUG: ${known}] ${String(error)}`)
-                  }
-                  continue
-                }
-                if (known) failures.push(`${cell}: unexpectedly passed [BUG: ${known}]`)
-              }
-            }
-          }
-          const total = batch.length * locations.length * actions.length
-          if (process.env.PULL_RECOVERY_MATRIX_COUNTS === '1')
-            console.info(
-              `recovery cells: ${total}; expected failures: ${expectedFailures}; mismatches: ${failures.length}`
-            )
-          expect(failures, `${failures.length} failing of ${total} cells`).toEqual([])
-        }, 120_000)
-      }
-    }
   }
 }
