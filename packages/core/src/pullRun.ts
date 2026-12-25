@@ -574,8 +574,17 @@ export class Puller {
         if (!stat) continue
         if (this.opts.filter.excluded(path.normalize('NFC'), stat.size)) return false
         const occupant = await pathOccupant(this.fs, this.state, path, id)
-        if (occupant && occupant.fileId !== id) return false
         const base = await this.state.byFileId(id)
+        if (occupant && occupant.fileId !== id) {
+          if (
+            occupant.path === path &&
+            base?.versionId === row.version_id &&
+            base.wirePath === row.path &&
+            caseKey(path) !== caseKey(base.path)
+          )
+            continue
+          return false
+        }
         if (
           !(await peerOwnershipAllowed(peers, this.state, [{ fileId: id }, { path }], {
             row: base,
@@ -715,8 +724,8 @@ export class Puller {
               (await this.fs.stat(path)) !== null
             ) {
               // A separately published identity can own this path after the
-              // original in-place intent settles at the current head.
-              if (!record || record.interruptedMove) return
+              // original intent settles at the current head.
+              if (!record || (record.interruptedMove && !entry)) return
               const occupant = await tx.get(path)
               if (!occupant || occupant.fileId === id) return
             }
