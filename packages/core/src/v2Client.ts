@@ -1,3 +1,4 @@
+import { readCurrentHeads } from './currentHeadInventory.js'
 import { expiredManifestCursor } from './continuation.js'
 import {
   peerOwnershipAllowed,
@@ -606,12 +607,56 @@ export class V2EngineClient implements EngineClient {
       row.generation !== (this.http.observedGeneration ?? null)
     )
       return false as const
-    const { state, fs, peers } = this.ports
+    const { state, fs, peers: port } = this.ports
     const { event, base } = row
     if (row.supersededBy) {
       if (row.supersededBy.file_id !== event.file_id || row.supersededBy.cursor <= event.cursor)
         throw new Error('invalid departure supersession proof')
       return async (_tx: StateStore) => true
+    }
+    let peers = port
+    if (base && port?.lookupReconciliation) {
+      const lookup = await port.lookupReconciliation({ path: base.path })
+      const capture =
+        lookup.status === 'unresolved' && lookup.records.length === 1
+          ? lookup.records[0]
+          : undefined
+      if (
+        capture &&
+        capture.fileId !== base.fileId &&
+        capture.generation === row.generation &&
+        capture.paths.length === 1 &&
+        capture.paths[0] === base.path &&
+        capture.artifacts.some((artifact) => artifact.kind === 'capture') &&
+        !(await state.byFileId(capture.fileId))
+      ) {
+        const head = (await this.state()).head_seq
+        const heads = await readCurrentHeads(
+          this,
+          new Set([capture.fileId, base.fileId]),
+          head,
+          signal
+        )
+        if (head >= event.cursor && heads && !heads.size) {
+          peers = {
+            ...port,
+            lookup: port.lookup.bind(port),
+            withEffectTurn: port.withEffectTurn.bind(port),
+            record: port.record?.bind(port),
+            lookupReconciliation: async (key) => {
+              const found = await port.lookupReconciliation!(key)
+              return found.status === 'unresolved' &&
+                found.records.length === 1 &&
+                found.records[0]?.fileId === capture.fileId &&
+                found.records[0].revision === capture.revision &&
+                found.records[0].generation === (this.http.observedGeneration ?? null) &&
+                !(await state.byFileId(capture.fileId))
+                ? { status: 'none' }
+                : found
+            },
+          }
+        }
+      }
     }
     const handleHost = async (peerCompleted = false) => {
       signal?.throwIfAborted()

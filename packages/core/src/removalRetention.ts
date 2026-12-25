@@ -645,9 +645,20 @@ export async function retainRemoval(
   if (op.effect.kind !== 'remove') throw new EngineError('protocol', 'expected removal')
   return exclusive(async () => {
     const rows = await retentionSnapshot(fs)
+    // A sequenced replacement can have its own victim at a path already
+    // captured for a different identity. The effect still checks authorization.
     if (
       rows.some(
-        (row) => row.path === op.path && row.phase !== 'committed' && row.phase !== 'restored'
+        (row) =>
+          row.path === op.path &&
+          row.phase !== 'committed' &&
+          row.phase !== 'restored' &&
+          !(
+            options.peerAware &&
+            row.expected.identity &&
+            op.expected?.identity &&
+            row.expected.identity !== op.expected.identity
+          )
       )
     )
       return false
@@ -1132,9 +1143,7 @@ export async function recoverRemovals(
       if (
         state &&
         policy.currentHead &&
-        !policy.peerPublications &&
         decision &&
-        !decision.restricted &&
         !decision.committed &&
         (row.phase === 'held' || row.phase === 'prepared') &&
         row.decision === decisionKey(decision.id) &&

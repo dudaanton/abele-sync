@@ -273,7 +273,12 @@ export class Puller {
   private followedCheckpoint = false
   private latestSnapshot = false
   private currentHeadPlacement = false
-  private peerCapturePlacement: { fileId: string; revision: string; target: string } | null = null
+  private peerCapturePlacement: {
+    fileId: string
+    revision: string
+    target: string
+    replacing: boolean
+  } | null = null
   private recoveryOwners = new Map<string, string>()
 
   private wantsCurrentHead(id: string): boolean {
@@ -316,7 +321,11 @@ export class Puller {
             return record &&
               this.peerCapturePlacement?.fileId === record.fileId &&
               this.peerCapturePlacement.revision === record.revision &&
-              (record.paths[0] === this.peerCapturePlacement.target ||
+              record.generation === (await generationOf(this.state)) &&
+              (!this.peerCapturePlacement.replacing ||
+                !(await this.state.byFileId(record.fileId))) &&
+              (this.peerCapturePlacement.replacing ||
+                record.paths[0] === this.peerCapturePlacement.target ||
                 (record.paths[0] !== undefined && (await this.fs.stat(record.paths[0])) === null))
               ? { status: 'none' }
               : result
@@ -421,10 +430,37 @@ export class Puller {
     ])
     for (const change of this.heldFiles.values()) {
       if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
+      const predecessor = await this.replacementCapture(change)
+      if (predecessor) {
+        selected.add(predecessor.fileId)
+        selected.add(change.file_id)
+      }
     }
     if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
+  }
+
+  private async replacementCapture(change: ChangeItem, generation?: string | null) {
+    const peers = this.opts.peerPublications
+    if (!peers?.record || !peers.lookupReconciliation) return null
+    const entry = await this.state.byFileId(change.file_id)
+    if (change.op === 'delete' && !entry) return null
+    const path = entry?.path ?? change.path
+    const lookup = await peers.lookupReconciliation({ path })
+    if (lookup.status !== 'unresolved' || lookup.records.length !== 1) return null
+    const [record] = lookup.records
+    if (
+      !record ||
+      record.fileId === change.file_id ||
+      record.paths.length !== 1 ||
+      record.paths[0] !== path ||
+      record.generation !==
+        (generation === undefined ? await generationOf(this.state) : generation) ||
+      !record.artifacts.some((artifact) => artifact.kind === 'capture')
+    )
+      return null
+    return record
   }
 
   private async peerCaptureRevision(change: ChangeItem, generation?: string | null) {
@@ -498,7 +534,7 @@ export class Puller {
     this.report.currentHeadAbsent = [...ids].filter((id) => !selected.has(id))
     const items = [...selected.values()]
     const changes: ChangeItem[] = []
-    const captures: { change: ChangeItem; revision: string }[] = []
+    const captures: { change: ChangeItem; fileId: string; revision: string }[] = []
     for (const row of items) {
       const change = asCreate(row)
       const revision = await this.peerCaptureRevision(change, generation)
@@ -508,9 +544,14 @@ export class Puller {
         (!entry || (await this.fs.stat(entry.path)) === null) &&
         (await this.fs.stat(row.path)) === null
       )
-        captures.push({ change, revision })
-      else if (await this.preserveMoveEdits(row.file_id, row, generation)) changes.push(change)
-      else this.hold(change)
+        captures.push({ change, fileId: change.file_id, revision })
+      else {
+        const predecessor = await this.replacementCapture(change, generation)
+        if (predecessor && ids.has(predecessor.fileId) && !selected.has(predecessor.fileId))
+          captures.push({ change, fileId: predecessor.fileId, revision: predecessor.revision })
+        else if (await this.preserveMoveEdits(row.file_id, row, generation)) changes.push(change)
+        else this.hold(change)
+      }
     }
     let clearedAbsentHold = false
     for (const id of this.report.currentHeadAbsent) {
@@ -521,6 +562,22 @@ export class Puller {
         continue
       }
       const entry = await this.state.byFileId(id)
+      if (
+        held &&
+        (held.change.op === 'delete' || this.passedOver(held.change)) &&
+        held.change.seq > 0 &&
+        held.change.seq <= head
+      ) {
+        const predecessor = await this.replacementCapture(held.change, generation)
+        if (predecessor && ids.has(predecessor.fileId) && !selected.has(predecessor.fileId)) {
+          captures.push({
+            change: held.change,
+            fileId: predecessor.fileId,
+            revision: predecessor.revision,
+          })
+          continue
+        }
+      }
       // An absent head confirms a held tombstone. Without a tombstone the
       // inventory alone can only retire a baseline whose path is missing.
       if (
@@ -545,8 +602,22 @@ export class Puller {
     this.currentHeadPlacement = true
     try {
       if (changes.length) await this.page(changes)
-      for (const { change, revision } of captures) {
-        this.peerCapturePlacement = { fileId: change.file_id, revision, target: change.path }
+      for (const { change, fileId, revision } of captures) {
+        if (
+          fileId !== change.file_id &&
+          ((await this.state.byFileId(fileId)) ||
+            (!(await this.state.byFileId(change.file_id)) &&
+              (await this.fs.stat(change.path)) !== null))
+        ) {
+          this.hold(change)
+          continue
+        }
+        this.peerCapturePlacement = {
+          fileId,
+          revision,
+          target: change.path,
+          replacing: fileId !== change.file_id,
+        }
         try {
           await this.page([change])
         } finally {
