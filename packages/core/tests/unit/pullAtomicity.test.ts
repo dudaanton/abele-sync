@@ -4,7 +4,8 @@ import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem, MemoryStateStore, sha256, ExpectedWrites } from '../../src/index.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import { ScopeMarks } from '../../src/scope.js'
-import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
+import { recoverPendingPullWrites, recoverPullIntents } from '../../src/pullRecovery.js'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import { reconcileGeneration } from '../../src/restoreGeneration.js'
 import { pull } from '../../src/puller.js'
 import { StagedChanges } from '../../src/defer.js'
@@ -321,7 +322,27 @@ it('does not turn a post-move path metadata read failure into a retired collisio
     failure
   )
   expect(await f.state.getMeta('pull-write:file')).not.toBeNull()
-  await recoverPendingPullWrites(f.fs, f.state, ['file'], { getBlob: async () => f.b })
+  let downloads = 0
+  const client = {
+    state: async () => ({ head_seq: change.seq }),
+    manifest: async () => ({ items: [change], next: null, head_seq: change.seq }),
+    changes: async () => ({ items: [], next_since: change.seq, head_seq: change.seq }),
+    getBlob: async () => {
+      downloads++
+      return f.b
+    },
+  } as unknown as EngineClient
+  await recoverPullIntents(f.fs, f.state, ['file'], client)
+  expect(downloads).toBe(0)
+  expect(await f.fs.read('new.bin')).toEqual(f.a)
+  for (const path of ['old.bin', 'new.bin'])
+    expect(await lookupReconciliation([f.state], { path })).toMatchObject({ status: 'unresolved' })
+  await f.state.setCursor(change.seq)
+  await pull(client, f.fs, f.state, {
+    filter: { excluded: () => false },
+    dirty: new Set(),
+    expected: new ExpectedWrites(),
+  })
   expect(await f.fs.read('new.bin')).toEqual(f.b)
   expect(await f.state.getMeta('pull-write:file')).toBeNull()
 })
