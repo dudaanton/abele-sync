@@ -239,9 +239,19 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
-  // The 180 create and update cells exercise current-head placement through V2.
+  // Current-head recovery covers 180 create/update cells and 24 move/rename
+  // installations superseded by an update or withdrawal.
   const recoverFromHead =
-    !peer && !extra && (intent === 'create' || intent === 'update' || intent === 'installed update')
+    !peer &&
+    !extra &&
+    checkpoint === 'install' &&
+    (intent === 'create' ||
+      intent === 'update' ||
+      intent === 'installed update' ||
+      ((intent === 'move' || intent === 'rename') &&
+        (event === 'update' || event === 'withdrawal') &&
+        local !== 'edit' &&
+        local !== 'recreate different'))
   const run = known ? it.fails : it
   run(
     known ? `${cell} [BUG: ${known}]` : cell,
@@ -1176,6 +1186,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           if (recoverFromHead)
             await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
               currentHeadConnection: 'A',
+              currentHeadMoves: true,
             })
           engine = open()
           let held = 0
