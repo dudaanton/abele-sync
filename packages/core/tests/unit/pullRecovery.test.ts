@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import { scan } from '../../src/scanner.js'
 import { AbeleError } from '@abele/sync-protocol'
 import {
   MemoryFileSystem,
@@ -16,7 +15,10 @@ import { EAGER_READ_CAP } from '../../src/fs.js'
 import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
 
-it('hands off a released buffered move during startup without requesting its old version', async () => {
+it.each([
+  ['startup', recoverPullIntents],
+  ['legacy withdrawal', recoverPendingPullWrites],
+] as const)('hands off a released buffered move (%s)', async (mode, recover) => {
   const image = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
   const fs = new MemoryStreamingFS(new SimScheduler(9))
   const state = new MemoryStateStore()
@@ -29,9 +31,9 @@ it('hands off a released buffered move during startup without requesting its old
     throw new AbeleError('not_found', 'version withdrawn')
   })
 
-  await recoverPullIntents(fs, state, [image.base.fileId], { getBlob })
+  await recover(fs, state, [image.base.fileId], { getBlob })
 
-  expect(getBlob).not.toHaveBeenCalled()
+  if (mode === 'startup') expect(getBlob).not.toHaveBeenCalled()
   expect([...fs.snapshot()]).toEqual(before)
   expect(await state.byFileId(image.base.fileId)).toEqual(image.base)
   expect(await state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
@@ -91,26 +93,25 @@ it.each(releasedPulls)('takes over the released $phase checkpoint', async (image
     }
     return stage
   }
-  const report = await recoverPendingPullWrites(fs, state, [intent.fileId], {
-    getBlob,
-    openVersion: withdrawn ? undefined : openVersion,
-  })
+  const before = [...fs.snapshot()]
+  const report = await recoverPullIntents(fs, state, [intent.fileId], { getBlob, openVersion })
   expect(report.held).toEqual([])
-  expect(getBlob).toHaveBeenCalledTimes(withdrawn ? 1 : 0)
+  expect(getBlob).not.toHaveBeenCalled()
   expect(openVersion).not.toHaveBeenCalled()
-  expect(commits).toBe(image.phase === 'sealed-move' ? 1 : 0)
+  expect(commits).toBe(0)
   expect(await state.getMeta(`pull-write:${intent.fileId}`)).toBeNull()
-  expect(fs.stages.size).toBe(0)
+  expect([...fs.snapshot()]).toEqual(before)
+  const installed = image.phase === 'installed-stage'
   expect(await state.byFileId(intent.fileId)).toMatchObject({
-    versionId: withdrawn ? image.base.versionId : intent.versionId,
-    path: withdrawn ? image.base.path : intent.target,
+    versionId: installed ? intent.versionId : image.base.versionId,
+    path: installed ? intent.target : image.base.path,
   })
-  expect([...fs.snapshot()]).toEqual([
-    [
-      withdrawn ? image.base.path : intent.target,
-      Uint8Array.from(withdrawn ? image.files[0]!.bytes : image.bytes),
-    ],
-  ])
+  expect((await currentHeadOwners(state)).has(intent.fileId)).toBe(!installed)
+  if (image.phase === 'sealed-move') {
+    expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
+    await recoverPullIntents(fs, state, [])
+  }
+  expect(fs.stages.size).toBe(0)
 })
 
 async function fixture() {
@@ -245,7 +246,7 @@ describe('normal-pull recovery before engine activation', () => {
     'legacy already moved',
     'legacy edited at target',
     'legacy not moved yet',
-  ] as const)('gives up a move whose version the server no longer has (%s)', async (where) => {
+  ] as const)('protects both names of an interrupted move during handoff (%s)', async (where) => {
     const fs = new MemoryFileSystem(),
       state = new MemoryStateStore(),
       bytes = new Uint8Array([1, 2, 3])
@@ -292,45 +293,18 @@ describe('normal-pull recovery before engine activation', () => {
         throw new AbeleError('not_found', 'no file in this scope')
       },
     }
-    if (where === 'legacy edited at target') {
-      const report = await recoverPendingPullWrites(fs, state, ['file'], client)
-      expect(report.held).toHaveLength(1)
-      expect(await state.getMeta('pull-write:file')).toBe(JSON.stringify(intent))
-      expect(await state.byFileId('file')).toEqual(base)
-      expect(await fs.stat('old.bin')).toBeNull()
-      expect(await fs.read('new.bin')).toEqual(here)
-      return
-    }
-    if (noConditionalMove) {
-      Object.defineProperty(fs, 'conditionalFile', { value: undefined })
-      await expect(recoverPendingPullWrites(fs, state, ['file'], client)).rejects.toThrow()
-      expect(await state.getMeta('pull-write:file')).toBe(JSON.stringify(intent))
-      expect(await fs.stat('old.bin')).toBeNull()
-      expect(await fs.read('new.bin')).toEqual(here)
-      return
-    }
-    await recoverPendingPullWrites(fs, state, ['file'], client)
+    if (noConditionalMove) Object.defineProperty(fs, 'conditionalFile', { value: undefined })
+    const before = [...fs.snapshot()]
+    await recoverPullIntents(fs, state, ['file'], client)
     expect(await state.getMeta('pull-write:file')).toBeNull()
     expect(await state.byFileId('file')).toEqual(base)
-    // Return the moved bytes to the tracked path, including any local edit.
-    const kept = 'old.bin'
-    expect(await fs.read(kept)).toEqual(here)
-    if (noIdentity) {
-      expect((await scan(fs, state, { excluded: () => false })).ops).toEqual([
-        {
-          op: 'modify',
-          file_id: base.fileId,
-          base_version_id: base.versionId,
-          sha: await sha256(here),
-          size: here.length,
-          mtime: base.mtime,
-        },
-      ])
-    }
-    expect(await fs.stat('new.bin')).toBeNull()
+    expect([...fs.snapshot()]).toEqual(before)
+    expect(await fs.read(at)).toEqual(here)
+    for (const path of ['old.bin', 'new.bin'])
+      expect(await lookupReconciliation([state], { path })).toMatchObject({ status: 'unresolved' })
   })
   it.each(['edited', 'touched', 'its own move'] as const)(
-    'gives up a withdrawn move with an unfinished download beside what is at its target (%s)',
+    'hands off a partial stage while preserving what is at its target (%s)',
     async (what) => {
       const fs = new MemoryStreamingFS(new SimScheduler(9)),
         state = new MemoryStateStore(),
@@ -370,12 +344,14 @@ describe('normal-pull recovery before engine activation', () => {
       const gone = async () => {
         throw new AbeleError('not_found', 'no file in this scope')
       }
-      await recoverPendingPullWrites(fs, state, ['file'], { getBlob: gone, openVersion: gone })
+      await recoverPullIntents(fs, state, ['file'], { getBlob: gone, openVersion: gone })
+      expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
+      await recoverPullIntents(fs, state, [])
       expect(await state.getMeta('pull-write:file')).toBeNull()
       expect(fs.stages.size).toBe(0)
       expect(await state.byFileId('file')).toEqual(base)
-      const kept = what === 'touched' ? 'new.bin' : 'old.bin'
-      expect([...fs.snapshot()]).toEqual([[kept, here]])
+      expect([...fs.snapshot()]).toEqual([['new.bin', here]])
+      expect((await currentHeadOwners(state)).has('file')).toBe(true)
     }
   )
   it.each([false, true])(

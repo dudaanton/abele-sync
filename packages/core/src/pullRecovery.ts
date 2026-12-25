@@ -9,13 +9,7 @@ import { AbeleError, normalisePath, validatePath, type ChangeItem } from '@abele
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
-import {
-  changedUnderRead,
-  freshFingerprintFile,
-  proveAgain,
-  pullFingerprintFile,
-  type FileSystem,
-} from './fs.js'
+import { changedUnderRead, freshFingerprintFile, proveAgain, type FileSystem } from './fs.js'
 import type { EngineClient } from './engineClient.js'
 import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -29,7 +23,7 @@ import { pathOccupant } from './pathOccupant.js'
 import { pullRecheckPrefix } from './scanHints.js'
 import type { ScanFilter } from './scanner.js'
 import { transact } from './stateTransaction.js'
-import { generationOf, recordPull } from './pullHistory.js'
+import { generationOf } from './pullHistory.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
@@ -146,47 +140,6 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
     return value
   } catch (cause) {
     throw new ExternalStateError('recovery-required', { cause })
-  }
-}
-/**
- * Put the moved base back. An absent destination is not proof of rollback:
- * the source ledger must not survive as evidence of a local deletion.
- */
-async function undoMove(
-  fs: FileSystem,
-  { from, target, base, sourceIdentity }: Intent,
-  authorize: () => boolean | Promise<boolean>,
-  allowLegacy: boolean
-): Promise<'done' | 'absent' | 'held'> {
-  if (from === null || (await fs.stat(from)) !== null) return 'done'
-  if ((await fs.stat(target)) === null) return 'absent'
-  if (base === null) return 'held'
-  if (fs.fileIdentity && sourceIdentity === undefined && !allowLegacy) return 'held'
-  if (!(await authorize())) return 'held'
-  if (
-    await fs.conditionalFile?.({
-      path: target,
-      expected: {
-        sha: base.sha,
-        size: base.size,
-        mtime: base.mtime,
-        ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
-      },
-      effect: { kind: 'move', to: from },
-    })
-  )
-    return 'done'
-  const there = await fs.stat(target)
-  if (there === null) return 'absent'
-  try {
-    // Equal bytes can go through normal rename pairing. Unequal bytes need
-    // the same provenance check as a save found at the start of recovery.
-    return (await proveAgain(() => pullFingerprintFile(fs, target, base, sha256))).sha === base.sha
-      ? 'done'
-      : 'held'
-  } catch (error) {
-    if (changedUnderRead(error)) throw new FileOperationError(target, error)
-    throw error
   }
 }
 /** Bind the proof to one complete snapshot; a retry must take a new snapshot. */
@@ -723,51 +676,8 @@ async function recoverPullWrites(
               const current = await placer.pending.matching(change, await state.byFileId(fileId))
               if (!current) return
               if (gone) {
-                if (!(await peerAuthority())) {
-                  report.held.push(change)
-                  return
-                }
-                const absent = async () =>
-                  (intent.from !== null
-                    ? (await fs.stat(intent.from)) === null
-                    : intent.base === null) && (await fs.stat(intent.target)) === null
-                const outcome = (await absent())
-                  ? 'absent'
-                  : await undoMove(fs, intent, peerAuthority, !peers)
-                if (outcome === 'held') {
-                  if (!(await peerAuthority())) {
-                    report.held.push(change)
-                    return
-                  }
-                  throw error
-                }
-                const image = JSON.stringify(current)
-                const retiring = JSON.stringify({ ...current, retiring: true })
-                await transact(state, async (tx) => {
-                  const ledger = await tx.byFileId(fileId)
-                  const writes = new PendingPullWrites(tx, fs, true, client)
-                  if (
-                    JSON.stringify(await writes.matching(change, ledger)) !== image ||
-                    (await writes.refused(fileId)) ||
-                    !(await peerAuthority())
-                  )
-                    return
-                  const missing = await absent()
-                  if (outcome === 'absent' && !missing) return
-                  if (missing && ledger) await tx.delete(ledger.path)
-                  if (missing || !ledger) await recordPull(tx, change, true)
-                  await tx.setMeta?.(owner, retiring)
-                  await clearRetries(tx)
-                })
-                if ((await state.getMeta?.(owner)) !== retiring) {
-                  report.held.push(change)
-                  opts.log?.(
-                    `pull: retrying withdrawal settlement for ${path} after its paths changed`
-                  )
-                  return
-                }
-                opts.log?.(`pull: dropping the unfinished download of ${path}: ${error.message}`)
-                await retire(retiring)
+                const converted = await recoverPullIntents(fs, state, [fileId], client, opts)
+                report.held.push(...converted.held)
                 return
               }
               for (const id of new Set([intent.stageId, current.stageId]))
