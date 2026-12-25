@@ -26,7 +26,7 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
 const sourceRecoveryCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
-  (['recreate source equal', 'exclude both paths'] as const).map(
+  (['recreate source equal', 'exclude both paths', 'host installation proof'] as const).map(
     (local) =>
       ({
         intent: 'rename',
@@ -1150,6 +1150,29 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             expect(sent.filter((op) => op.op === 'delete')).toEqual([])
             return
           }
+        }
+        if (local === 'host installation proof') {
+          const read = fs.read.bind(fs)
+          const identity = await fs.fileIdentity(target)
+          Object.assign(fs, {
+            boundedReadAvailable: async (name: string) => name !== target,
+            verifiedInstallation: async (name: string, expected: { sha: string; size: number }) =>
+              name === target &&
+              expected.sha === (await sha256(bytes(base))) &&
+              expected.size === bytes(base).length &&
+              (await fs.fileIdentity(target)) === identity,
+          })
+          fs.read = async (name) => {
+            if (name === target) throw new EngineError('io', 'content exceeds eager read cap')
+            return read(name)
+          }
+          engine = open()
+          await engine.sync()
+          expect(await currentHeadOwners(state)).toEqual(new Map())
+          expect(await state.byFileId(id)).toMatchObject({ versionId: interrupted.version_id })
+          expect(await read(target)).toEqual(bytes(base))
+          expect(sent).toEqual([])
+          return
         }
         // A tombstone must be restored before it can be updated, moved or deleted again.
         if (local === 'recreate source equal') {

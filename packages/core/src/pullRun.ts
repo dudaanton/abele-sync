@@ -911,13 +911,20 @@ export class Puller {
         )
           return false
         const identity = (await this.fs.fileIdentity?.(path)) ?? undefined
-        const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal).catch(
-          async (error: unknown) => {
-            if (!(error instanceof EngineError) || error.code !== 'io') throw error
-            if (!(await this.fs.stat(path))) return null
-            throw new ConflictCopyError(error.message)
-          }
-        )
+        const fingerprint = async () => {
+          if (this.fs.verifiedInstallation)
+            for (const candidate of [row, record.baseline, record.incoming]) {
+              if (!candidate?.sha || candidate.size !== stat.size) continue
+              const expected = { sha: candidate.sha, size: candidate.size }
+              if (await this.fs.verifiedInstallation(path, expected)) return expected
+            }
+          return freshFingerprintFile(this.fs, path, this.hash, this.opts.signal)
+        }
+        const proof = await fingerprint().catch(async (error: unknown) => {
+          if (!(error instanceof EngineError) || error.code !== 'io') throw error
+          if (!(await this.fs.stat(path))) return null
+          throw new ConflictCopyError(error.message)
+        })
         if (!proof) continue
         if (
           record.generation === generation &&
