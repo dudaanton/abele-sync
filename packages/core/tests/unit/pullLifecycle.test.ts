@@ -21,7 +21,11 @@ import { selectiveDefaults } from '../../src/selective.js'
 import type { EngineClient } from '../../src/engineClient.js'
 import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
 
-async function seedCurrentHeadHandoff(state: MemoryStateStore, entries: Record<string, string>) {
+async function seedCurrentHeadHandoff(
+  state: MemoryStateStore,
+  entries: Record<string, string>,
+  interruptedMove?: true
+) {
   const owners = new Map<string, string>()
   for (const [fileId, path] of Object.entries(entries)) {
     const revision = `handoff-${fileId}`
@@ -33,6 +37,7 @@ async function seedCurrentHeadHandoff(state: MemoryStateStore, entries: Record<s
       generation: null,
       revision,
       baseline: await state.byFileId(fileId),
+      interruptedMove,
       incoming: null,
       artifacts: [],
     })
@@ -519,6 +524,29 @@ it('settles a selected feed hold when the complete head confirms an untracked id
   expect(report.currentHeadAbsent).toEqual([f.change.file_id])
   expect(report.held).toEqual([])
   expect(await f.state.getCursor()).toBe(7)
+})
+
+it('releases a departed handoff while leaving excluded bytes in place', async () => {
+  const f = await fixture()
+  await f.state.setCursor(5)
+  await f.fs.writeAtomic(f.change.path, f.bytes, 1)
+  await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path }, true)
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+    manifest: async () => ({ items: [], next: null, head_seq: 5 }),
+    state: async () => ({ head_seq: 5 }),
+  })
+
+  await pull(f.client, f.fs, f.state, {
+    filter: { excluded: (path) => path === f.change.path },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+  })
+
+  expect(await lookupReconciliation([f.state], { fileId: f.change.file_id })).toEqual({
+    status: 'none',
+  })
+  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
 })
 
 it('hands a private in-place receipt to the current head without replaying it', async () => {

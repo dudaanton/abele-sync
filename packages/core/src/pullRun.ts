@@ -611,6 +611,7 @@ export class Puller {
       } else if (entry && (await this.fs.stat(entry.path)) === null)
         changes.push(goneFrom(entry, head))
       else if (!entry) {
+        if (!(await this.preserveMoveEdits(id, null, generation))) continue
         const held = this.holds.records.get(id)
         if (held && held.change.seq <= head) {
           this.holds.resolve(held.change)
@@ -676,9 +677,12 @@ export class Puller {
         this.assertClaim()
         const stat = await this.fs.stat(path)
         if (!stat) continue
-        if (this.opts.filter.excluded(path.normalize('NFC'), stat.size)) return false
-        const occupant = await pathOccupant(this.fs, this.state, path, id)
         const base = await this.state.byFileId(id)
+        if (this.opts.filter.excluded(path.normalize('NFC'), stat.size)) {
+          if (!row && !base) continue
+          return false
+        }
+        const occupant = await pathOccupant(this.fs, this.state, path, id)
         if (occupant && occupant.fileId !== id) {
           if (
             !row ||
@@ -710,7 +714,7 @@ export class Puller {
           identity !== undefined &&
           record.movedObject?.target === path &&
           record.movedObject.identity === identity &&
-          record.baseline?.versionId === base?.versionId &&
+          (record.baseline?.versionId === base?.versionId || (!row && !base)) &&
           record.baseline?.sha === proof.sha &&
           record.baseline.size === proof.size &&
           (!row ||
@@ -831,18 +835,17 @@ export class Puller {
             (!entry || entry.wirePath !== row.path || (await this.fs.stat(entry.path)) === null)
           )
             return
-          for (const path of record?.paths ?? [])
-            if (
-              path !== entry?.path &&
-              !record?.preservedCopies?.includes(path) &&
-              (await this.fs.stat(path)) !== null
-            ) {
-              // A separately published identity can own this path after the
-              // original intent settles at the current head.
-              if (!record) return
-              const occupant = await tx.get(path)
-              if (!occupant || occupant.fileId === id) return
-            }
+          for (const path of record?.paths ?? []) {
+            if (path === entry?.path || record?.preservedCopies?.includes(path)) continue
+            const info = await this.fs.stat(path)
+            if (!info) continue
+            // A completed departure leaves excluded public bytes in place.
+            if (!row && this.opts.filter.excluded(path.normalize('NFC'), info.size)) continue
+            // A separately published identity can own this path after the
+            // original intent settles at the current head.
+            const occupant = await tx.get(path)
+            if (!occupant || occupant.fileId === id) return
+          }
           if (record) await releaseReconciliation(tx, id, revision)
           owners.delete(id)
           await saveCurrentHeadOwners(tx, owners)
