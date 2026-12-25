@@ -413,7 +413,7 @@ export class SyncCycle {
       if (!peerPort) await client.settleDirectory?.()
       return { common, goneCopies }
     }
-    const { common, goneCopies } = await runPeerStartup(peerPort, async () => {
+    const startup = async () => {
       if (connectionPrepared) await client.prepareConnection?.(scheduling.signal)
       const recovered = await runPeerRecovery(peerPort, recover, scheduling.signal)
       if (peerPort) {
@@ -421,7 +421,8 @@ export class SyncCycle {
         await client.settleDirectory?.()
       }
       return recovered
-    })
+    }
+    const { common, goneCopies } = await runPeerStartup(peerPort, startup, scheduling.signal)
 
     // Read before a rescan winds the cursor back: only a device that has not joined yet joins.
     // A join a process started and did not finish is marked in the state, so a restart after

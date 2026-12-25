@@ -89,3 +89,34 @@ it('cancels a queued turn without releasing the active turn and continues after 
   await expect(third).resolves.toBe(3)
   expect(cancelledEffect).not.toHaveBeenCalled()
 })
+
+it.each(['startup', 'recovery'] as const)(
+  'lets a stopped connection leave the %s barrier while its peer is still pending',
+  async (phase) => {
+    const peers: PeerPublicationAccess = {
+      withEffectTurn: peerEffectQueue(),
+      lookup: async () => ({ status: 'none' }),
+    }
+    const run = phase === 'startup' ? runPeerStartup : runPeerRecovery
+    const controller = new AbortController()
+    let release!: () => void
+    const pause = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let stopped = false
+    const fast = run(peers, async () => {}, controller.signal).catch(() => {
+      stopped = true
+    })
+    const slow = run(peers, () => pause)
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(stopped).toBe(false)
+      controller.abort()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(stopped).toBe(true)
+    } finally {
+      release()
+      await Promise.all([fast, slow])
+    }
+  }
+)

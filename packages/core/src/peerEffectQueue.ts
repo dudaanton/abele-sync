@@ -1,4 +1,5 @@
 import type { PeerEffectTurn, PeerPublicationAccess } from './peerPublications.js'
+import { checkCancellation } from './cancellation.js'
 
 const recoveryBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
 const startupBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
@@ -6,6 +7,7 @@ const startupBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
 async function awaitRecoveries<T>(
   turn: PeerEffectTurn,
   result: Promise<T>,
+  signal?: AbortSignal,
   batches = recoveryBatches
 ): Promise<T> {
   const pending = batches.get(turn) ?? new Set<Promise<void>>()
@@ -19,17 +21,33 @@ async function awaitRecoveries<T>(
   try {
     return await result
   } finally {
-    while (pending.size) await Promise.all(pending)
+    if (!signal) {
+      while (pending.size) await Promise.all(pending)
+    } else {
+      let abort!: () => void
+      const cancelled = new Promise<void>((resolve) => {
+        abort = resolve
+      })
+      signal.addEventListener('abort', abort, { once: true })
+      try {
+        while (pending.size && !signal.aborted)
+          await Promise.race([Promise.all(pending), cancelled])
+        checkCancellation(signal)
+      } finally {
+        signal.removeEventListener('abort', abort)
+      }
+    }
   }
 }
 
 export function runPeerStartup<T>(
   peers: PeerPublicationAccess | undefined,
-  work: () => Promise<T>
+  work: () => Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
   const turn = peers?.withEffectTurn
   if (!turn) return work()
-  return awaitRecoveries(turn, Promise.resolve().then(work), startupBatches)
+  return awaitRecoveries(turn, Promise.resolve().then(work), signal, startupBatches)
 }
 
 /** Custom host turns can share a barrier by supplying the same callable. */
@@ -41,7 +59,7 @@ export function runPeerRecovery<T>(
   if (!peers?.withEffectTurn) return work()
   const turn = peers.withEffectTurn
   if (turn.recover) return turn.recover(work, signal)
-  return awaitRecoveries(turn, peers.withEffectTurn(work, signal))
+  return awaitRecoveries(turn, peers.withEffectTurn(work, signal), signal)
 }
 
 /** Create one queue per server and vault. Share it across the host's peer ports. */
@@ -69,6 +87,6 @@ export function peerEffectQueue(): PeerEffectTurn & { recover: PeerEffectTurn } 
       })
     })
   const recover = <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
-    awaitRecoveries(turn, turn(work, signal))
+    awaitRecoveries(turn, turn(work, signal), signal)
   return Object.assign(turn, { recover })
 }
