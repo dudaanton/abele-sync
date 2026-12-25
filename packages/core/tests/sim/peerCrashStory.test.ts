@@ -55,7 +55,7 @@ function traceSaves<T extends object>(
     get(target, key) {
       const value = Reflect.get(target, key)
       if (typeof value !== 'function') return value
-      if (assertTurn && (key === 'beginAtomicWrite' || key === 'reopenStage'))
+      if (kind === 'disk' && (key === 'beginAtomicWrite' || key === 'reopenStage'))
         return async (...args: unknown[]) => {
           const stage = (await Reflect.apply(value, target, args)) as AtomicStage
           return {
@@ -64,7 +64,7 @@ function traceSaves<T extends object>(
               return stage.offset
             },
             commit: async (signal?: AbortSignal) => {
-              assertTurn()
+              assertTurn?.()
               await stage.commit(signal)
               await scheduler.point('saved.disk.stage.commit', epoch)
             },
@@ -941,6 +941,84 @@ async function concurrentStory(
   }
 }
 
+it.each([1, 2, 3, 4, 5, 6])(
+  'recovers an interrupted standalone update without a peer port (seed %i)',
+  async (seed) => {
+    const scheduler = new SimScheduler(seed)
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    const remote = new V2SyncClient(server.token, server.fetch)
+    let fs = new MemoryStreamingFS(scheduler)
+    let state = new DurableStateStore(scheduler)
+    const prefetchBytes = [0, 3, 64][(seed - 1) % 3]!
+    const sent: CommitOp[] = []
+    const open = () => {
+      const client = new V2EngineClient(server.token, { fetch: server.fetch })
+      const commit = client.commitRaw.bind(client)
+      client.commitRaw = (...args) => {
+        sent.push(...args[0])
+        return commit(...args)
+      }
+      const observed = traceSaves(fs, scheduler, diskSaves, 'disk')
+      return new SyncEngine({
+        client,
+        fs:
+          seed < 4
+            ? observed
+            : new Proxy(observed, {
+                get: (target, key) =>
+                  key === 'fileIdentity' ? undefined : Reflect.get(target, key),
+              }),
+        state: traceSaves(state, scheduler, stateSaves, 'state'),
+        prefetchBytes,
+        selective: selectiveDefaults(),
+        deleteGuard: false,
+      })
+    }
+    let engine = open()
+    try {
+      const created = await remote.create('note.bin', 'old')
+      if (created.status !== 'applied') throw new Error('test create failed')
+      const update = async (version: string, text: string) => {
+        const reply = await remote.commit([
+          {
+            op: 'modify',
+            file_id: created.file_id,
+            base_version_id: version,
+            ...(await remote.upload(Buffer.from(text))),
+            mtime: scheduler.now(),
+          },
+        ])
+        const result = reply.results[0]
+        if (result?.status !== 'applied') throw new Error('test update failed')
+        return result.version_id
+      }
+      await engine.sync()
+      const interrupted = await update(created.version_id, 'interrupted')
+      const effect = prefetchBytes < 'interrupted'.length ? 'stage.commit' : 'conditionalFile'
+      const boundary = `saved.disk.${effect}#`
+      scheduler.cut = boundary + (1 + scheduler.points.filter((p) => p.startsWith(boundary)).length)
+      await expect(engine.sync()).rejects.toThrow()
+      expect(scheduler.epoch).toBe(1)
+      await engine.stop()
+      scheduler.cut = undefined
+      fs = fs.reopen()
+      state = state.reopen()
+      expect(await state.metadataKeys('pull-write:')).toHaveLength(1)
+      const latest = await update(interrupted, 'latest')
+      engine = open()
+      const report = await engine.sync()
+      expect(report.pull.held).toEqual([])
+      expect(await state.metadataKeys('pull-write:')).toEqual([])
+      expect(await state.byFileId(created.file_id)).toMatchObject({ versionId: latest })
+      expect(await fs.read('note.bin')).toEqual(new TextEncoder().encode('latest'))
+      expect(sent).toEqual([])
+    } finally {
+      await engine.stop()
+      await server.close()
+    }
+  },
+  120_000
+)
 const concurrentStart = Number(process.env.PEER_CONCURRENT_START ?? 1)
 const concurrentCount = Number(process.env.PEER_CONCURRENT_COUNT ?? 4)
 const concurrentShards = Array.from({ length: Math.ceil(concurrentCount / 20) }, (_, index) => {
