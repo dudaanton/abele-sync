@@ -76,6 +76,13 @@ export type PeerPublicationRecord =
  * successful lookup that found no applicable evidence. Lookups can run during conditional
  * filesystem effects, so they must neither acquire placement locks nor wait on an engine. */
 export interface PeerPublications {
+  /**
+   * Shared FIFO turn for overlapping engines in the same server and vault.
+   * Abort while queued. Once admitted, retain exclusion until work settles,
+   * even if its signal aborts. The callback must not take another turn.
+   */
+  withEffectTurn?<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>
+
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
   /** Called after the filesystem effect, inside the transaction that updates the ledger
    * and acknowledges the intent. Use only tx for state writes and expose the record only

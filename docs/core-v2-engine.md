@@ -110,15 +110,29 @@ ledger transaction. A matching peer tombstone can acknowledge a scope
 departure that needs no host callback. The acknowledgement checks the
 tombstone again inside its transaction and leaves the physical path alone.
 
-A general ordering rule needs a host decision that distinguishes an
-unexecuted intent from an uncertain or active effect. Among conflicting
-unexecuted intents, an atomic grant to the lowest ledger ID makes waits
-between contenders point from a higher ID to a lower one. A granted
-owner must finish or yield without waiting on another contender. The
-strictly descending edges cannot form a cycle, including across three
-ledgers. The lookup result `unavailable`
-currently carries neither that distinction nor a turn grant. It continues
-to block effects with uncertain ownership.
+Hosts can share `peerEffectQueue()` as the `withEffectTurn` port for
+overlapping engines on the same server and vault. The queue is FIFO.
+Cancellation removes a waiter's right to run. Once a callback starts, it
+holds the turn until it settles, including on failure or cancellation.
+
+Buffered pull writes and moves use the turn when both the new content
+and any tracked source are at most 1 MiB. Pull removals use it for
+tracked files of at most 1 MiB. This bounds the payload presented to
+these paths. Conditional file operations and publication checks can
+still read local bytes. Transfers are prepared outside the turn, and
+the final push authority check persists the exact attempted journal
+before releasing the turn and issuing the request.
+
+A complete effect-turn protocol must also separate private staging from
+public effect intents and cover startup recovery, departures and
+conflict effects. A large file needs a sealed private stage prepared
+outside the turn and a bounded host publication operation, such as a
+conditional rename. Copying or hashing the whole file under the turn
+would make other engines wait for work proportional to its size. Once all effects use one queue and do not request
+another turn while holding it, the active effect cannot wait on a
+queued peer. FIFO then lets each queued engine advance after the prior
+callback finishes. Until that coverage is in place, an unresolved
+intent can still block a peer.
 
 If several changes permute occupied paths, a connection with the old ledger
 checks the peer publications for the whole group, including any member that

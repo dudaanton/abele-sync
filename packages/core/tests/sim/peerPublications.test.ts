@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
   MemoryFileSystem,
+  peerEffectQueue,
   SyncEngine,
   V2EngineClient,
   selectiveDefaults,
@@ -31,6 +32,7 @@ it.each([
   'swap-both',
   'paged-swap',
   'batch-swap',
+  'batch-turn-swap',
   'batch-swap-restart',
   'batch-cycle',
   'batch-unavailable',
@@ -61,6 +63,9 @@ it.each([
   const batch = story.startsWith('batch-')
   const editedSwap = story.startsWith('batch-edit')
   const portless = story === 'batch-edit-portless'
+  const withEffectTurn = ['batch-turn-swap', 'queued'].includes(story)
+    ? peerEffectQueue()
+    : undefined
   let unavailableId: string | null = null
   const clients = states.map(() => new V2EngineClient(server.token, { fetch: server.fetch }))
   const makeEngine = (index: number) =>
@@ -74,6 +79,7 @@ it.each([
       peerPublications: portless
         ? undefined
         : {
+            withEffectTurn,
             record: (tx, publication) => savePublication(fs, tx, publication),
             async lookup(key) {
               if (

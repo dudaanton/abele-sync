@@ -4,6 +4,7 @@ import {
   ExpectedWrites,
   MemoryStateStore,
   pull,
+  peerEffectQueue,
   recoverPendingPullWrites,
   sha256,
   type EngineClient,
@@ -256,19 +257,23 @@ it('adopts a peer placement over an unpublished buffered download', async () => 
   expect(await state.getMeta('pull-write:f')).toBeNull()
 })
 
-it('recovers two buffered pulls interrupted at competing durable intents', async () => {
+it.each([false, true])('recovers competing buffered pulls (shared turn: %s)', async (turns) => {
   const fs = new MemoryStreamingFS(new SimScheduler(1))
   let resume!: () => void
   const bothDurable = new Promise<void>((resolve) => {
     resume = resolve
   })
   let ready = 0
-  let gate = true
+  let gate = !turns
   const pending = 'pull-write:f'
   class Ledger extends MemoryStateStore {
     private arrived = false
     override async transaction<T>(fn: (tx: StateStore) => Promise<T>): Promise<T> {
       const result = await super.transaction(fn)
+      if (turns && (await this.getMeta(pending))) {
+        const peer = states.find((ledger) => ledger !== this)!
+        expect(await peer.getMeta(pending)).toBeNull()
+      }
       if (gate && !this.arrived && (await this.getMeta(pending))) {
         this.arrived = true
         if (++ready === 2) resume()
@@ -293,7 +298,9 @@ it('recovers two buffered pulls interrupted at competing durable intents', async
     changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
     getBlob: async () => bytes,
   } as unknown as EngineClient
+  const withEffectTurn = turns ? peerEffectQueue() : undefined
   const ports: PeerPublications[] = states.map((_, index) => ({
+    withEffectTurn,
     lookup: async () => ({
       status: ready === 2 && (await states[1 - index]!.getMeta(pending)) ? 'unavailable' : 'none',
     }),
@@ -306,8 +313,13 @@ it('recovers two buffered pulls interrupted at competing durable intents', async
       filter: { excluded: () => false },
     })
   const reports = await Promise.all(states.map((_, index) => sync(index)))
-  expect(reports.map((report) => report.held.length)).toEqual([1, 1])
-  expect(await fs.stat(file.path)).toBeNull()
+  if (turns) {
+    expect(await fs.read(file.path)).toEqual(bytes)
+    for (const state of states) expect(await state.getMeta(pending)).toBeNull()
+  } else {
+    expect(reports.map((report) => report.held.length)).toEqual([1, 1])
+    expect(await fs.stat(file.path)).toBeNull()
+  }
   gate = false
   await Promise.all(
     states.map((state, index) =>

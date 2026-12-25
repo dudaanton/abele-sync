@@ -47,3 +47,5 @@ export type {
   PeerPublicationKey,
   PeerPublicationRecord,
 } from './peerPublications.js'
+
+export { peerEffectQueue } from './peerEffectQueue.js'

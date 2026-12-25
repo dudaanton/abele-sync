@@ -404,32 +404,40 @@ export class PullPlacer {
         ))
       )
     }
-    if (!(await authorized(this.state))) return false
-    if (!(await this.clearPath(entry.path, entry, () => authorized(this.state)))) return false
-    if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
-    let recorded = false
-    await commitAppliedSettlement(
-      this.state,
-      async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
-      async (tx) => {
-        if (!(await authorized(tx)) || (await this.fs.stat(entry.path)) !== null) return
-        await tx.delete(entry.path)
-        await commitRemoval(tx, entry, this.fs)
-        if (change) {
-          await recordPull(tx, change, true)
-          await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
-            status: 'removed',
-          })
+    const remove = async () => {
+      if (!(await authorized(this.state))) return false
+      if (!(await this.clearPath(entry.path, entry, () => authorized(this.state)))) return false
+      if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+      let recorded = false
+      await commitAppliedSettlement(
+        this.state,
+        async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
+        async (tx) => {
+          if (!(await authorized(tx)) || (await this.fs.stat(entry.path)) !== null) return
+          await tx.delete(entry.path)
+          await commitRemoval(tx, entry, this.fs)
+          if (change) {
+            await recordPull(tx, change, true)
+            await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
+              status: 'removed',
+            })
+          }
+          await tx.setMeta?.(scanHintKey(entry.path), null)
+          await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
+            entry.fileId
+          )
+          if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+          afterStateCommit(tx, () => this.opts.expected.clear(entry.path))
+          recorded = true
         }
-        await tx.setMeta?.(scanHintKey(entry.path), null)
-        await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
-          entry.fileId
-        )
-        if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
-        afterStateCommit(tx, () => this.opts.expected.clear(entry.path))
-        recorded = true
-      }
-    )
+      )
+      return recorded
+    }
+    const peers = this.opts.peerPublications
+    const recorded =
+      peers?.withEffectTurn && entry.size <= MAX_CHUNK_BYTES
+        ? await peers.withEffectTurn(remove, this.opts.signal)
+        : await remove()
     if (!recorded) return false
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
     if (!this.opts.signal?.aborted)
@@ -755,21 +763,27 @@ export class PullPlacer {
     // One acknowledged preparation contains the exact base and installation
     // receipt. A move still has separate source/destination effect boundaries.
     const receipt = crypto.randomUUID()
-    if (from === null) {
-      await transact(this.state, async (tx) => {
-        await tx.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
-        await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).prepare(
-          change,
-          entry,
-          target,
-          from,
-          undefined,
-          receipt
-        )
-      })
-    } else {
-      await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
+    const prepareBuffered = async () => {
+      if (from === null)
+        await transact(this.state, async (tx) => {
+          await tx.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
+          await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).prepare(
+            change,
+            entry,
+            target,
+            from,
+            undefined,
+            receipt
+          )
+        })
+      else await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
     }
+    const useTurn =
+      peers?.withEffectTurn !== undefined &&
+      change.size !== null &&
+      change.size <= MAX_CHUNK_BYTES &&
+      (entry?.size ?? 0) <= MAX_CHUNK_BYTES
+    if (!useTurn) await prepareBuffered()
     if (bytes === null && bufferVersion) {
       bytes = await this.smallBytes(
         await this.client.openVersion!(
@@ -795,114 +809,160 @@ export class PullPlacer {
     // Even a same-size, same-mtime write while the download was in flight is local work.
     if (entry !== null && (await this.edited(entry, target))) return false
 
-    // What the file will be once this is done: as it was, or exactly what gets written.
-    let wrote: { size: number; mtime: number }
-    let placed: FileInfo | null = null
-    checkCancellation(this.opts.signal)
-    try {
-      if (from !== null && (await this.fs.stat(from)) !== null) {
-        const sourceIdentity =
-          this.opts.peerPublications && entry?.sha === sha
-            ? ((await this.fs.fileIdentity?.(from)) ?? undefined)
-            : undefined
-        await this.pending.prepare(
-          change,
-          entry,
-          target,
-          from,
-          undefined,
-          undefined,
-          sourceIdentity
-        )
+    const install = async () => {
+      if (useTurn) {
         if (
-          !sameStat(beforeFrom, await this.fs.stat(from)) ||
+          !(await peerAuthority?.()) ||
           !sameStat(beforeTarget, await this.fs.stat(target)) ||
-          (entry !== null && (await this.edited(entry, target)))
-        ) {
-          await this.pending.clear(change.file_id)
+          (from !== null && !sameStat(beforeFrom, await this.fs.stat(from))) ||
+          !replayAuthority(
+            change.file_id,
+            entry,
+            await this.state.byFileId(change.file_id),
+            await pathOccupant(this.fs, this.state, target, change.file_id)
+          )
+        )
+          return false
+        await prepareBuffered()
+        if (from === null && (await this.pending.receiptId(change)) !== receipt) return false
+      }
+      // What the file will be once this is done: as it was, or exactly what gets written.
+      let wrote: { size: number; mtime: number }
+      let placed: FileInfo | null = null
+      let moved = false
+      checkCancellation(this.opts.signal)
+      try {
+        if (from !== null && (await this.fs.stat(from)) !== null) {
+          const sourceIdentity =
+            this.opts.peerPublications && (useTurn || entry?.sha === sha)
+              ? ((await this.fs.fileIdentity?.(from)) ?? undefined)
+              : undefined
+          await this.pending.prepare(
+            change,
+            entry,
+            target,
+            from,
+            undefined,
+            undefined,
+            sourceIdentity
+          )
+          if (
+            !sameStat(beforeFrom, await this.fs.stat(from)) ||
+            !sameStat(beforeTarget, await this.fs.stat(target)) ||
+            (entry !== null && (await this.edited(entry, target)))
+          ) {
+            await this.pending.clear(change.file_id)
+            return false
+          }
+          if (
+            entry === null ||
+            !(await this.effect(
+              {
+                path: from,
+                expected: {
+                  ...entry,
+                  ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+                },
+                effect: { kind: 'move', to: target },
+              },
+              false,
+              peerAuthority
+            ))
+          ) {
+            if (useTurn) await this.pending.clear(change.file_id)
+            return false
+          }
+          moved = true
+        }
+        // A host move can yield while an editor saves at the destination, including
+        // when the remote version carries the old bytes and no replacement is planned.
+        if (entry !== null && (await this.edited(entry, target))) {
+          if (!useTurn || !moved) await this.pending.clear(change.file_id)
           return false
         }
-        if (
-          entry === null ||
-          !(await this.effect(
-            {
-              path: from,
-              expected: {
-                ...entry,
-                ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+        const have = await this.fs.stat(target)
+        const current =
+          entry !== null &&
+          entry.sha === sha &&
+          have !== null &&
+          have.size === entry.size &&
+          have.mtime === entry.mtime
+        if (current) {
+          wrote = { size: entry.size, mtime: entry.mtime }
+          placed = movedBaseVerified
+        } else {
+          if (moveOnly) return false
+          if (useTurn && bytes === null) {
+            if (!moved) await this.pending.clear(change.file_id)
+            return false
+          }
+          bytes ??= await this.bytesOf(sha, fetched, local)
+          if (bytes === null) return false
+          // The fallback above can await a download too, after a move. A newly
+          // created or edited target belongs to the user, not to this old plan.
+          // Saving intent is awaited too; a local edit made during it is not ours to overwrite.
+          if (
+            !sameStat(have, await this.fs.stat(target)) ||
+            (entry !== null && (await this.edited(entry, target)))
+          ) {
+            await this.pending.clear(change.file_id)
+            return false
+          }
+          await this.recheckTarget(change.path, target)
+          if (from !== null)
+            await this.pending.prepare(change, entry, target, from, undefined, receipt)
+          this.opts.expected.expect(target, sha)
+          if (
+            !(await this.effect(
+              {
+                path: target,
+                expected:
+                  have === null
+                    ? null
+                    : { size: have.size, mtime: have.mtime, sha: entry?.sha ?? sha },
+                effect: { kind: 'write', bytes, mtime: change.mtime ?? 0, receipt },
               },
-              effect: { kind: 'move', to: target },
-            },
-            false,
-            peerAuthority
-          ))
-        )
-          return false
-      }
-      // A host move can yield while an editor saves at the destination, including
-      // when the remote version carries the old bytes and no replacement is planned.
-      if (entry !== null && (await this.edited(entry, target))) {
+              from === null,
+              peerAuthority
+            ))
+          ) {
+            this.opts.expected.clear(target)
+            if (useTurn && !moved) await this.pending.clear(change.file_id)
+            return false
+          }
+          wrote = { size: bytes.length, mtime: change.mtime ?? 0 }
+          placed = await this.fs.stat(target)
+        }
+      } catch (error) {
+        // Operational failure can follow installation (for example its durability
+        // barrier). Preserve intent/evidence until recovery establishes the outcome.
+        this.opts.expected.clear(target)
+        if (!this.inTheWay(error)) throw error
         await this.pending.clear(change.file_id)
+        this.opts.log?.(`pull: ${target} cannot be written: ${(error as Error).message}`)
         return false
       }
-      const have = await this.fs.stat(target)
-      const current =
-        entry !== null &&
-        entry.sha === sha &&
-        have !== null &&
-        have.size === entry.size &&
-        have.mtime === entry.mtime
-      if (current) {
-        wrote = { size: entry.size, mtime: entry.mtime }
-        placed = movedBaseVerified
-      } else {
-        if (moveOnly) return false
-        bytes ??= await this.bytesOf(sha, fetched, local)
-        if (bytes === null) return false
-        // The fallback above can await a download too, after a move. A newly
-        // created or edited target belongs to the user, not to this old plan.
-        // Saving intent is awaited too; a local edit made during it is not ours to overwrite.
-        if (
-          !sameStat(have, await this.fs.stat(target)) ||
-          (entry !== null && (await this.edited(entry, target)))
-        ) {
-          await this.pending.clear(change.file_id)
-          return false
-        }
-        await this.recheckTarget(change.path, target)
-        if (from !== null)
-          await this.pending.prepare(change, entry, target, from, undefined, receipt)
-        this.opts.expected.expect(target, sha)
-        if (
-          !(await this.effect(
-            {
-              path: target,
-              expected:
-                have === null
-                  ? null
-                  : { size: have.size, mtime: have.mtime, sha: entry?.sha ?? sha },
-              effect: { kind: 'write', bytes, mtime: change.mtime ?? 0, receipt },
-            },
-            from === null,
-            peerAuthority
-          ))
-        ) {
-          this.opts.expected.clear(target)
-          return false
-        }
-        wrote = { size: bytes.length, mtime: change.mtime ?? 0 }
-        placed = await this.fs.stat(target)
-      }
-    } catch (error) {
-      // Operational failure can follow installation (for example its durability
-      // barrier). Preserve intent/evidence until recovery establishes the outcome.
-      this.opts.expected.clear(target)
-      if (!this.inTheWay(error)) throw error
-      await this.pending.clear(change.file_id)
-      this.opts.log?.(`pull: ${target} cannot be written: ${(error as Error).message}`)
-      return false
+      return this.remember(
+        change,
+        sha,
+        target,
+        wrote,
+        from,
+        entry,
+        null,
+        undefined,
+        placed,
+        !useTurn
+      )
     }
-    return this.remember(change, sha, target, wrote, from, entry, null, undefined, placed)
+    if (useTurn) {
+      // Preserve the placement wave's settlement order before joining the host queue.
+      await this.settlement()
+      const installed = await peers.withEffectTurn!(install, this.opts.signal)
+      if (installed) await this.notifyInstalled(change, from)
+      return installed
+    }
+    return install()
   }
 
   private async streamPlace(
@@ -1271,7 +1331,8 @@ export class PullPlacer {
     base: StateEntry | null,
     freshReplacement: StateEntry | null = null,
     liveStage?: AtomicStage,
-    verifiedObservation: FileInfo | null = null
+    verifiedObservation: FileInfo | null = null,
+    notify = true
   ): Promise<boolean> {
     await this.settlement()
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
@@ -1358,6 +1419,11 @@ export class PullPlacer {
         else await discardPullStage(this.fs, id)
       })
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+    if (notify) await this.notifyInstalled(change, from)
+    return true
+  }
+
+  private async notifyInstalled(change: ChangeItem, from: string | null): Promise<void> {
     const source = change.prev_path ?? (from === null ? undefined : from.normalize('NFC'))
     if (!this.opts.signal?.aborted)
       await notifyApplied(this.opts, {
@@ -1367,7 +1433,6 @@ export class PullPlacer {
         origin: 'remote',
         fileId: change.file_id,
       })
-    return true
   }
 
   /** The bytes for a sha: prefetched, a local file that still holds them, or the server. */

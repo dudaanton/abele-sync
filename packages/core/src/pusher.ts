@@ -844,17 +844,27 @@ class Pusher {
     // Path refusals filter fresh work before journaling. An uncertain old request
     // must replay unchanged, even if a later mkdir was refused for its parent.
     const sendable = await this.sendable(uploading, false)
-    const sending = canFilter && this.opts.peerPublications ? await checkPeers(sendable) : sendable
-    if (sending.length === 0) {
-      await this.state.setJournal(null)
-      return
+    const authorizeSend = async () => {
+      const sending =
+        canFilter && this.opts.peerPublications ? await checkPeers(sendable) : sendable
+      if (sending.length === 0) {
+        await this.state.setJournal(null)
+        return sending
+      }
+      if (sending.length !== ops.length) await this.state.setJournal({ ...journal, ops: sending })
+      // Persist uncertainty before issuing the request. The network stays outside
+      // the local effect turn; replay still uses this exact idempotency key.
+      await this.state.setJournal({ ...journal, ops: sending, commitAttempted: true })
+      return sending
     }
-    if (sending.length !== ops.length) await this.state.setJournal({ ...journal, ops: sending })
+    const peers = this.opts.peerPublications
+    const sending =
+      canFilter && peers?.withEffectTurn
+        ? await peers.withEffectTurn(authorizeSend, this.opts.signal)
+        : await authorizeSend()
+    if (sending.length === 0) return
 
     let outcome: CommitOutcome
-    // Persist uncertainty BEFORE the request, including its cancellation/transport awaits.
-    // Replay can never change an operation under a key that might have reached the server.
-    await this.state.setJournal({ ...journal, ops: sending, commitAttempted: true })
     try {
       outcome = await this.client.commitRaw(sending, key)
     } catch (error) {
