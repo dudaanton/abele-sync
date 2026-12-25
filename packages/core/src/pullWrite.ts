@@ -590,7 +590,9 @@ export class PendingPullWrites {
       pending,
       undefined,
       undefined,
-      async () => (await this.provenUninstalled(pending)) && (await reverify())
+      async () =>
+        ((sameVersion && pending.from === null) || (await this.provenUninstalled(pending))) &&
+        (await reverify())
     )
   }
 

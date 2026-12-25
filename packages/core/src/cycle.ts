@@ -679,12 +679,55 @@ export class SyncCycle {
       if (checkpoint) await checkpoint
       if (!peers?.blocked.has(path)) reported.delete(path)
     }
+    // A peer may have placed an intermediate received move while this ledger
+    // still holds its later placement. Do not send that move as a local edit.
+    const heldMoves = this.ctx.opts.peerPublications
+      ? first.held.filter((change) => change.op === 'move')
+      : []
+    const heldMoveIds = new Set(heldMoves.map((change) => change.file_id))
+    const heldMoveHashes = new Map<string, Set<string>>()
+    for (const change of heldMoves) {
+      for (const path of [change.prev_path, change.path]) {
+        if (path === null || change.sha === null) continue
+        const hashes = heldMoveHashes.get(path) ?? new Set<string>()
+        hashes.add(change.sha)
+        heldMoveHashes.set(path, hashes)
+      }
+    }
+    const ops = []
+    for (const op of found.ops) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      if (op.op === 'delete' && heldMoveIds.has(op.file_id)) {
+        const row = await state.byFileId(op.file_id)
+        if (row) found.dirty.delete(row.wirePath)
+        continue
+      }
+      const path =
+        op.op === 'create'
+          ? op.path
+          : op.op === 'move'
+            ? op.to_path
+            : op.op === 'modify' && heldMoveHashes.size
+              ? (await state.byFileId(op.file_id))?.wirePath
+              : undefined
+      const sha = path === undefined ? undefined : found.hashes.get(path)
+      if (path !== undefined && sha !== undefined && heldMoveHashes.get(path)?.has(sha)) {
+        found.dirty.delete(path)
+        if (op.op === 'move') {
+          const row = await state.byFileId(op.file_id)
+          if (row) found.dirty.delete(row.wirePath)
+        }
+        continue
+      }
+      ops.push(op)
+    }
     this.unscanned = false
     const unsettled = await work.set(found.dirty)
     for (const path of peers?.blocked ?? [])
       if (this.unsettled.has(path) || this.kept.has(path)) unsettled.add(path)
     this.unsettled = unsettled
-    const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), confirmed)
+    const judged = await this.gate.judge(await this.staging.settleDeletes(ops), confirmed)
     this.ctx.set({ pending: judged.length })
     await this.noteCollisions(found.collisions, work)
     this.noteUnsyncable(found.unsyncable ?? [])
