@@ -131,3 +131,22 @@ it.each([1, 2])(
     expect(await fs.read(old.path)).toEqual(recreated)
   }
 )
+
+it('leaves no synthetic history when rechecking a missing manifest member without peers', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  await fs.writeAtomic('x.bin', bytes, 1)
+  await state.put(await row())
+  const client = {
+    manifest: async () => ({ items: [], head_seq: 2, next: null }),
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+  } as unknown as EngineClient
+  await pull(client, fs, state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+    recheck: new Set(['f']),
+  })
+  expect(await state.byFileId('f')).toBeNull()
+  expect(await state.getMeta('pull-applied:f')).toBeNull()
+})
