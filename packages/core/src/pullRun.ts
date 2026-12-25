@@ -1221,7 +1221,8 @@ export class Puller {
     }
     if (
       this.opts.peerPublications &&
-      !(await peerPullAllowed(this.opts.peerPublications, this.state, change, entry))
+      (!(await peerPullAllowed(this.opts.peerPublications, this.state, change, entry)) ||
+        (await attempt.placer.pending.unsettledMove(change)))
     ) {
       attempt.held = true
       return

@@ -1,5 +1,13 @@
 import { expect, it } from 'vitest'
-import { MemoryStateStore, recoverPendingPullWrites, sha256 } from '../../src/index.js'
+import type { ChangeItem } from '@abele/sync-protocol'
+import {
+  ExpectedWrites,
+  MemoryStateStore,
+  pull,
+  recoverPendingPullWrites,
+  sha256,
+  type EngineClient,
+} from '../../src/index.js'
 import type { PeerPublications } from '../../src/peerPublications.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { SimScheduler } from './scheduler.js'
@@ -61,4 +69,61 @@ it('defers recovery when the source ownership is unavailable', async () => {
   expect(await fs.stat('y.bin')).toBeNull()
   expect(await state.getMeta('pull-write:f')).toBe(raw)
   expect(fs.stages.has(stage.id)).toBe(true)
+})
+
+it('retains a moved source and its intent when the host cannot prove the relocation', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const state = new MemoryStateStore()
+  const base = await row()
+  await state.put(base)
+  await state.setCursor(1)
+  const raw = JSON.stringify({
+    fileId: base.fileId,
+    seq: 2,
+    versionId: 'v2',
+    wirePath: 'temporary.bin',
+    target: 'temporary.bin',
+    from: base.path,
+    base,
+    sha: base.sha,
+    size: base.size,
+    mtime: base.mtime,
+  })
+  await state.setMeta('pull-write:f', raw)
+  await fs.writeAtomic('temporary.bin', bytes, 1)
+  const peerPublications: PeerPublications = { lookup: async () => ({ status: 'none' }) }
+  const final: ChangeItem = {
+    file_id: base.fileId,
+    seq: 3,
+    version_id: 'v3',
+    path: 'destination.bin',
+    prev_path: 'temporary.bin',
+    op: 'move',
+    sha: base.sha,
+    size: base.size,
+    mtime: base.mtime,
+    actor: { kind: 'system', id: 'test', name: 'test' },
+    kind: 'attachment',
+    at: '',
+  }
+  const client = {
+    changes: async () => ({ items: [final], next_since: 3, head_seq: 3 }),
+    getBlob: async () => {
+      throw new Error('an ambiguous move needs ownership evidence')
+    },
+  } as unknown as EngineClient
+  await expect(
+    recoverPendingPullWrites(fs, state, ['f'], client, { peerPublications })
+  ).rejects.toThrow('recovery-required')
+  const result = await pull(client, fs, state, {
+    peerPublications,
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+  })
+  expect(result.held).toEqual([final])
+  expect(await state.getMeta('pull-write:f')).toBe(raw)
+  expect(await state.byFileId('f')).toEqual(base)
+  expect(await fs.read('temporary.bin')).toEqual(bytes)
+  expect(await fs.stat('destination.bin')).toBeNull()
 })

@@ -41,6 +41,18 @@ const ENTRY_FIELDS = ['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 
 const sameEntry = (a: StateEntry | null, b: StateEntry | null): boolean =>
   a === null || b === null ? a === b : ENTRY_FIELDS.every((key) => a[key] === b[key])
 
+export function isUnreceiptedMove(
+  pending: PendingPullWrite
+): pending is PendingPullWrite & { from: string; base: StateEntry } {
+  return (
+    pending.from !== null &&
+    pending.stageId === undefined &&
+    pending.receiptId === undefined &&
+    pending.base !== null &&
+    pending.base.sha === pending.sha
+  )
+}
+
 type Decision = Pick<ChangeItem, 'file_id' | 'version_id'>
 export interface DecisionRetirement {
   held: Decision[]
@@ -153,6 +165,18 @@ export class PendingPullWrites {
     )
       return null
     return pending
+  }
+
+  /** A later event cannot safely retire a move whose disk outcome is unknown. */
+  async unsettledMove(change: ChangeItem): Promise<boolean> {
+    const pending = await this.read(change.file_id)
+    return (
+      !!this.fs &&
+      pending !== null &&
+      pending.versionId !== change.version_id &&
+      isUnreceiptedMove(pending) &&
+      ((await this.fs.stat(pending.from)) === null || (await this.fs.stat(pending.target)) !== null)
+    )
   }
 
   /** A saved action must not become fresh work merely because its base no longer

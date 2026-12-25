@@ -23,7 +23,7 @@ import {
   type AtomicStage,
 } from './streaming.js'
 import type { PullOptions } from './puller.js'
-import { PendingPullWrites } from './pullWrite.js'
+import { isUnreceiptedMove, PendingPullWrites } from './pullWrite.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, resolveLocalFile } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
@@ -177,6 +177,7 @@ export class PullPlacer {
     if ((await this.paths(change.path)).blocked(change.path)) return false
     const pending = await this.pending.matching(change, entry)
     if (pending === null) return false
+    const peerMove = this.opts.peerPublications && isUnreceiptedMove(pending) ? pending : null
     try {
       const resolved = await resolveLocalFile(this.fs, this.state, change.path, pending.target)
       if (resolved !== pending.target) return false
@@ -187,6 +188,12 @@ export class PullPlacer {
     }
     const notWritten = async (): Promise<false> => {
       if (pending.stageId !== undefined) return false
+      if (
+        peerMove &&
+        ((await this.fs.stat(peerMove.from)) === null ||
+          (await this.fs.stat(pending.target)) !== null)
+      )
+        return false
       // Once the planned result is absent or edited, the intent cannot authorize a later save.
       await this.pending.clear(change.file_id)
       return false
@@ -222,7 +229,11 @@ export class PullPlacer {
     if (sha !== change.sha && pending.from !== null && pending.base?.sha === sha) return false
     if (sha !== change.sha || fingerprint.size !== have.size || have.size !== change.size)
       return notWritten()
-    if (!installed) return notWritten()
+    const moved =
+      peerMove &&
+      pending.sourceIdentity !== undefined &&
+      (await this.fs.fileIdentity?.(pending.target)) === pending.sourceIdentity
+    if (!installed && !moved) return notWritten()
     const after = await this.fs.stat(pending.target)
     if (!sameStat(have, after)) return notWritten()
     return this.remember(
@@ -581,6 +592,10 @@ export class PullPlacer {
     if (pending) {
       const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
       if (!replayAuthority(change.file_id, pending.base, entry, occupant)) return false
+      // Only adoption can settle an interrupted same-content rename whose
+      // source is gone. Keep its exact intent while ownership is uncertain.
+      if (beforeFrom === null && this.opts.peerPublications && isUnreceiptedMove(pending))
+        return false
     }
     if (pending?.stageId) {
       // A saved private stage cannot be replaced by a fresh buffered write or
@@ -770,7 +785,19 @@ export class PullPlacer {
     checkCancellation(this.opts.signal)
     try {
       if (from !== null && (await this.fs.stat(from)) !== null) {
-        await this.pending.prepare(change, entry, target, from)
+        const sourceIdentity =
+          this.opts.peerPublications && entry?.sha === sha
+            ? ((await this.fs.fileIdentity?.(from)) ?? undefined)
+            : undefined
+        await this.pending.prepare(
+          change,
+          entry,
+          target,
+          from,
+          undefined,
+          undefined,
+          sourceIdentity
+        )
         if (
           !sameStat(beforeFrom, await this.fs.stat(from)) ||
           !sameStat(beforeTarget, await this.fs.stat(target)) ||
@@ -782,7 +809,14 @@ export class PullPlacer {
         if (
           entry === null ||
           !(await this.effect(
-            { path: from, expected: entry, effect: { kind: 'move', to: target } },
+            {
+              path: from,
+              expected: {
+                ...entry,
+                ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+              },
+              effect: { kind: 'move', to: target },
+            },
             false,
             peerAuthority
           ))
