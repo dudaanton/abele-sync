@@ -599,12 +599,15 @@ async function matches(fs: FileSystem, row: RetainedRemoval): Promise<boolean> {
 async function restore(
   fs: FileSystem,
   row: RetainedRemoval,
-  authorize?: (path: string) => Promise<boolean>
+  authorize?: (path: string) => Promise<boolean>,
+  editedOrphan = false
 ): Promise<boolean> {
   const current = await version(fs, row.victim)
-  if (!current) return true
+  if (!current) return !editedOrphan
+  if (editedOrphan && current.sha === row.expected.sha && current.size === row.expected.size)
+    return false
   // conditional move publishes exclusively; ordinary host move may check then overwrite.
-  for (let n = 0; n < 100; n++) {
+  for (let n = editedOrphan ? 1 : 0; n < 100; n++) {
     const to =
       n === 0 ? row.path : `${row.path}.sync-conflict-${row.id}${n === 1 ? '' : `-${n - 1}`}`
     if ((await fs.stat(to)) !== null) continue
@@ -1133,7 +1136,7 @@ export async function recoverRemovals(
       const rolledBack = row.rollback && row.rollback.owner === owner ? row.rollback.base : null
       // Separate connections can share the retention namespace. Only the
       // ledger that owns an unresolved capture may put its bytes back.
-      if (
+      const ownerUnknown =
         policy.peerPublications &&
         row.decision &&
         !decision &&
@@ -1141,8 +1144,10 @@ export async function recoverRemovals(
         !rolledBack &&
         row.phase !== 'committed' &&
         row.phase !== 'restored'
-      )
-        continue
+      // Released records can lack durable attribution after a rollback.
+      // Publish edited bytes under a conflict name without claiming the source.
+      const editedOrphan = !!ownerUnknown && !!state && !row.rollback && !row.replacement
+      if (ownerUnknown && !editedOrphan) continue
       // An unchanged victim can stay private if the remote identity is gone.
       // A replacement at the public path belongs to the next inventory.
       if (
@@ -1226,7 +1231,8 @@ export async function recoverRemovals(
                       row: path === row.path ? (decision?.base ?? rolledBack ?? null) : null,
                     }
                   )
-              : undefined
+              : undefined,
+            editedOrphan
           )
         )
           row.phase = 'restored'

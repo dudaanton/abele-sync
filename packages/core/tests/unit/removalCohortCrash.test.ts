@@ -272,3 +272,33 @@ it('never downgrades a durable handover published by another summary reader', as
   expect(row.phase).toBe('committed')
   expect(await fs.read(row.victim)).toEqual(bytes)
 })
+
+it.each([false, true])(
+  'publishes an edited legacy orphan capture with public replacement: %s',
+  async (replacement) => {
+    const { fs, state, bases } = await fixture()
+    const base = bases[0]!
+    // Released captures wrote a decision key without a rollback owner.
+    expect(
+      await retention.retainRemoval(
+        fs,
+        {
+          path: base.path,
+          expected: base,
+          effect: { kind: 'remove' },
+        },
+        { id: 'legacy', decision: 'removal-decision:legacy' }
+      )
+    ).toBe(true)
+    const [row] = await retention.retentionSnapshot(fs)
+    const edited = new Uint8Array([8])
+    await fs.writeAtomic(row!.victim, edited, 2)
+    if (replacement) await fs.writeAtomic(base.path, new Uint8Array([9]), 3)
+    const peers = { lookup: async () => ({ status: 'none' as const }) }
+    await retention.recoverRemovals(fs, state, { peerPublications: peers })
+    expect(await fs.read(base.path + '.sync-conflict-legacy')).toEqual(edited)
+    expect(await retention.retentionSnapshot(fs)).toEqual([])
+    if (replacement) expect(await fs.read(base.path)).toEqual(new Uint8Array([9]))
+    else expect(await fs.stat(base.path)).toBeNull()
+  }
+)
