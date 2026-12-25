@@ -86,12 +86,13 @@ export interface PeerPublicationAccess {
   withEffectTurn?: PeerEffectTurn
 
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
-  /** Optional index over other overlapping durable ledgers, including stopped
-   * engines. Paths are physical paths in the caller's vault. Read committed
-   * rows without acquiring the effect turn. A single-connection host omits it.
-   */
-  /** Enables atomic registration in this ledger. Stable across engine restarts. */
+  /** Stable connection ID enabling atomic registration in this ledger.
+   * A host with one connection can omit both reconciliation ports. */
   reconciliationOwner?: string
+  /** Read committed restrictions from other overlapping ledgers, including
+   * stopped connections, in the caller's physical path space. Return unavailable
+   * if an applicable ledger could not be checked. Never start an engine, read
+   * file contents, or acquire the effect turn to answer this lookup. */
   lookupReconciliation?(key: PeerPublicationKey): Promise<ReconciliationLookup>
   /** Called after the filesystem effect, inside the transaction that updates the ledger
    * and acknowledges the intent. Use only tx for state writes and expose the record only
