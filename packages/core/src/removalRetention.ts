@@ -1162,6 +1162,11 @@ export async function recoverRemovals(
             checkCancellation(policy.signal)
             await tx.delete(base.path)
             await commitRemoval(tx, base, fs)
+            const eviction = `pull-evict:${base.fileId}`
+            if ((await tx.getMeta?.(eviction)) === JSON.stringify(base)) {
+              checkCancellation(policy.signal)
+              await tx.setMeta?.(eviction, null)
+            }
             return true
           })
           if (!settled) continue

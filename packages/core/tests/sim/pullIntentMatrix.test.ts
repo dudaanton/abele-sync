@@ -16,6 +16,7 @@ import {
   selectiveDefaults,
 } from '../../src/index.js'
 import { PullPlacer } from '../../src/pullPlace.js'
+import { recoverRemovals } from '../../src/removalRetention.js'
 import { sha256 } from '../../src/hash.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
@@ -194,8 +195,10 @@ const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
     )
   )
 )
-const rollbackCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
-  (['absence check', 'rollback effect'] as const).flatMap((boundary) =>
+// The 24 legacy absence/undo cells are replaced by 24 manifest-read and
+// head-recheck cells, with the same modes, paths and local mutations.
+const recoveryCutCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
+  (['manifest read', 'head recheck'] as const).flatMap((boundary) =>
     (['source', 'destination'] as const).flatMap((location) =>
       (['remove', 'replace', 'edit'] as const).map((action) => ({
         mode,
@@ -207,8 +210,8 @@ const rollbackCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
   )
 )
 
-for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollback } of [
-  ...cells.map((one) => ({ ...one, peer: null, rollback: null })),
+for (const { intent, mode, event, local, checkpoint, large, extra, peer, recoveryCut } of [
+  ...cells.map((one) => ({ ...one, peer: null, recoveryCut: null })),
   ...peerCells.map((peer) => ({
     intent: peer.intent,
     mode: peer.mode,
@@ -218,32 +221,31 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
     large: false,
     extra: null,
     peer,
-    rollback: null,
+    recoveryCut: null,
   })),
-  ...rollbackCells.map((rollback) => ({
+  ...recoveryCutCells.map((recoveryCut) => ({
     intent: 'move' as const,
-    mode: rollback.mode,
+    mode: recoveryCut.mode,
     checkpoint: 'move' as const,
     event: 'withdrawal' as const,
     local: 'nothing' as const,
     large: false,
     extra: null,
     peer: null,
-    rollback,
+    recoveryCut,
   })),
 ]) {
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}${checkpoint === 'move' ? ' at the move boundary' : ''}${large ? ' above the eager read limit' : ''}${extra ? ` (${extra})` : ''}`
   const cell = peer
     ? `peer recovery ${mode} ${intent} ${peer.cut} / ${peer.action}`
-    : rollback
-      ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
+    : recoveryCut
+      ? `current-head recovery ${mode} ${recoveryCut.boundary} / ${recoveryCut.location} ${recoveryCut.action}`
       : name
   const known = v2Failures.get(cell)
-  // Current-head recovery covers 180 create/update and 120 move/rename installation cells.
+  // Ordinary installs and move boundaries use the current-head handoff.
   const recoverFromHead =
     !peer &&
-    !extra &&
-    checkpoint === 'install' &&
+    (!extra || extra === 'recovery crash') &&
     (intent === 'create' ||
       intent === 'update' ||
       intent === 'installed update' ||
@@ -378,7 +380,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           // restart, when later remote events may require new bytes.
           prefetchBytes:
             mode === 'buffered' || (intent === 'rename' && scheduler.epoch === 0) ? 64 : 0,
-          ...(peer || rollback ? { now: () => scheduler.time } : {}),
+          ...(peer || recoveryCut ? { now: () => scheduler.time } : {}),
           selective: selectiveDefaults(),
           deleteGuard: false,
           peerPublications,
@@ -510,7 +512,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
             applied &&
             moving &&
             checkpoint === 'move' &&
-            !rollback &&
+            !recoveryCut &&
             !extra?.startsWith('delete')
           )
             crash()
@@ -630,64 +632,49 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
         fs = fs.reopen()
         state = state.reopen()
         const key = `pull-write:${id}`
-        if (rollback) {
+        if (recoveryCut) {
           expect(await fs.stat(path)).toBeNull()
           expect(await fs.read(target)).toEqual(bytes(base))
           await update(interrupted.version_id, 'latest')
-          // A sealed stage replays without opening the withdrawn version. Exercise
-          // its conditional installation, and exercise undo on the buffered path.
-          if (mode === 'buffered') withdrawn = interrupted.version_id
-          const changed = rollback.location === 'source' ? path : target
+          withdrawn = interrupted.version_id
+          const changed = recoveryCut.location === 'source' ? path : target
           let fired = false
           let saved = false
           const alter = async () => {
             fired = true
-            if (rollback.action === 'remove') await fs.remove(changed)
-            if (rollback.action === 'replace') {
+            if (recoveryCut.action === 'remove') await fs.remove(changed)
+            if (recoveryCut.action === 'replace') {
               await fs.writeAtomic(changed, bytes(edited), scheduler.now())
               saved = true
             }
-            if (rollback.action === 'edit' && fs.snapshot().has(changed)) {
+            if (recoveryCut.action === 'edit' && fs.snapshot().has(changed)) {
               await fs.editInPlace(changed, bytes(edited), scheduler.now())
               saved = true
             }
           }
-          const stat = fs.stat.bind(fs)
-          fs.stat = async (name) => {
-            const observed = await stat(name)
-            if (
-              rollback.boundary === 'absence check' &&
-              (mode === 'streamed' || withdrawalObserved) &&
-              !fired &&
-              name === target
-            )
-              await alter()
-            return observed
+          const client = makeClient(peerToken)
+          await client.prepare(fs, state)
+          await recoverPendingPullWrites(fs, state, [id], client, {
+            currentHeadConnection: 'A',
+            currentHeadMoves: true,
+          })
+          const manifest = client.manifest.bind(client)
+          client.manifest = async (...args) => {
+            if (!fired && recoveryCut.boundary === 'manifest read') await alter()
+            return manifest(...args)
           }
-          const effect = fs.conditionalFile.bind(fs)
-          fs.conditionalFile = async (op) => {
-            if (
-              rollback.boundary === 'rollback effect' &&
-              withdrawalObserved &&
-              !fired &&
-              op.path === target &&
-              op.effect.kind === 'move' &&
-              op.effect.to === path
-            )
-              await alter()
-            return effect(op)
+          const readHead = client.state.bind(client)
+          client.state = async () => {
+            if (!fired && recoveryCut.boundary === 'head recheck') await alter()
+            return readHead()
           }
-          const reopen = fs.reopenStage.bind(fs)
-          fs.reopenStage = async (id) => {
-            const stage = await reopen(id)
-            const commit = stage.commit
-            stage.commit = async (signal) => {
-              if (mode === 'streamed' && rollback.boundary === 'rollback effect' && !fired)
-                await alter()
-              await commit(signal)
-            }
-            return stage
-          }
+          await pull(client, fs, state, {
+            expected: new ExpectedWrites(),
+            filter: { excluded: () => false },
+            dirty: new Set(),
+            prefetchBytes: mode === 'buffered' ? 64 : 0,
+          })
+          expect(withdrawalObserved).toBe(false)
           engine = open()
           let held = 0
           for (let round = 0; round < 4; round++) {
@@ -758,6 +745,12 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
               expect.soft(observed, 'peer settled the removal before restart').toBeNull()
             }
           }
+          if (intent !== 'removal')
+            await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+              currentHeadConnection: 'A',
+              currentHeadMoves: true,
+              peerPublications,
+            })
           engine = open()
           let held = 0
           for (let round = 0; round < 4; round++) {
@@ -770,6 +763,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           // version and an unchanged manifest row for that identity.
           expect(sent.filter((op) => !verifiedNoOps.has(op))).toEqual([])
           expect(await state.getMeta(key)).toBeNull()
+          expect(await currentHeadOwners(state)).toEqual(new Map())
           expect(await state.metadataKeys('removal-decision:')).toEqual([])
           expect(fs.stages.size).toBe(0)
           expect(held).toBe(0)
@@ -958,6 +952,15 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
               peerState = peerState.reopen()
               expect(await state.getMeta(key)).not.toBeNull()
             }
+            if (
+              extra === 'delete' ||
+              extra === 'delete withdrawal' ||
+              extra === 'delete withdrawal tombstone'
+            )
+              await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+                currentHeadConnection: 'A',
+                currentHeadMoves: true,
+              })
             engine = open()
             const recovery = await engine.sync()
             expect(recovery.pull.held.filter((change) => change.op === 'delete')).toEqual([])
@@ -1093,27 +1096,35 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           )
 
         if (extra === 'recovery crash') {
-          const recoverMove = fs.conditionalFile.bind(fs)
+          // Replace the single crash after undo with a crash after preserving
+          // the local edit, before current-head placement finishes.
+          const client = makeClient(peerToken)
+          await client.prepare(fs, state)
+          await recoverPendingPullWrites(fs, state, [id], client, {
+            currentHeadConnection: 'A',
+            currentHeadMoves: true,
+          })
+          const conditional = fs.conditionalFile.bind(fs)
           fs.conditionalFile = async (op) => {
-            const applied = await recoverMove(op)
-            if (
-              applied &&
-              op.path === target &&
-              op.effect.kind === 'move' &&
-              op.effect.to === path
-            ) {
+            const applied = await conditional(op)
+            if (applied && op.path === target && op.effect.kind === 'move') {
               scheduler.crash()
-              throw new Error('interrupted during recovery')
+              throw new Error('interrupted during recovery preservation')
             }
             return applied
           }
-          await expect(recoverPendingPullWrites(fs, state, [id], initialClient)).rejects.toThrow(
-            'interrupted during recovery'
-          )
+          await expect(
+            pull(client, fs, state, {
+              expected: new ExpectedWrites(),
+              filter: { excluded: () => false },
+              dirty: new Set(),
+              prefetchBytes: 0,
+            })
+          ).rejects.toThrow('interrupted during recovery preservation')
           fs = fs.reopen()
           state = state.reopen()
-          expect(await fs.read(path)).toEqual(bytes(edited))
-          expect(await state.getMeta(key)).not.toBeNull()
+          expect([...fs.snapshot().values()]).toContainEqual(bytes(edited))
+          expect((await currentHeadOwners(state)).has(id)).toBe(true)
         }
         if (extra === 'retry snapshot') {
           const openRead = fs.openRead.bind(fs)
@@ -1181,6 +1192,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
             : 1);
           restart++
         ) {
+          if (!extra && (intent === 'eviction' || intent === 'removal')) {
+            const client = makeClient(peerToken)
+            await client.prepare(fs, state)
+            await recoverRemovals(fs, state, { currentHead: client })
+          }
           if (recoverFromHead)
             await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
               currentHeadConnection: 'A',

@@ -466,7 +466,7 @@ const shardCount = 32
 // Delete: 161 prepared cuts (966 cells) per mode. For confirmed captured
 // deletions, the rollback and recapture trace (171 cuts, 1,026 cells per mode)
 // is replaced by victim verification, manifest verification, ledger settlement
-// and retention cleanup (82 cuts, 492 cells per mode).
+// and retention cleanup (83 cuts, 498 cells per mode).
 // The historical replay matrix still runs below.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],

@@ -27,13 +27,6 @@ peer recovery streamed move before install / depart
 peer recovery streamed removal before capture / complete
 peer recovery streamed removal before capture / delete`.split('\n'))
   v2Failures.set(cell, 'fixture precondition / peer removal blocked')
-for (const cell of `rollback recovery buffered absence check / destination edit
-rollback recovery buffered absence check / source replace
-rollback recovery buffered rollback effect / destination edit
-rollback recovery buffered rollback effect / source replace`.split('\n'))
-  v2Failures.set(cell, 'foreign content SHA / move rollback')
-for (const cell of `rollback recovery streamed absence check / destination edit`.split('\n'))
-  v2Failures.set(cell, 'latest not on disk / replay convergence')
 for (const cell of `peer recovery buffered move after move / depart
 peer recovery buffered move before move / depart
 peer recovery buffered rename after move / depart
@@ -46,14 +39,6 @@ peer recovery streamed removal before capture / depart
 peer recovery streamed rename after move / depart
 peer recovery streamed rename before move / depart`.split('\n'))
   v2Failures.set(cell, 'not settled / departure retry remains')
-for (const cell of `rollback recovery buffered absence check / destination replace
-rollback recovery buffered rollback effect / destination replace
-rollback recovery streamed absence check / destination replace`.split('\n'))
-  v2Failures.set(cell, 'not settled / rollback owner remains')
-for (const cell of `rollback recovery streamed rollback effect / destination edit
-rollback recovery streamed rollback effect / destination remove
-rollback recovery streamed rollback effect / destination replace`.split('\n'))
-  v2Failures.set(cell, 'unasked delete / move rollback')
 export const modelFailures = new Map<string, string>()
 for (const cell of `delete buffered captured shard 1 — fs.fileIdentity#5 destination replace
 delete buffered captured shard 1 — fs.fileIdentity#5 source replace
