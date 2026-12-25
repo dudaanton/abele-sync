@@ -204,6 +204,11 @@ export class PendingPullWrites {
           revision: pending.restriction,
           fileId: change.file_id,
           paths: [...new Set([target, base.path, ...(from === null ? [] : [from])])],
+          ...(from !== null &&
+            sourceIdentity !== undefined && {
+              interruptedMove: true as const,
+              movedObject: { target, identity: sourceIdentity },
+            }),
           baseline: base,
           incoming:
             change.sha === null || change.size === null

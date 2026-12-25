@@ -1,17 +1,5 @@
 // Baseline of individually reproduced recovery failures, indexed by generated cell name.
 export const v2Failures = new Map<string, string>()
-for (const cell of `peer recovery buffered move before install / complete
-peer recovery buffered move before install / move on
-peer recovery buffered move before install / update
-peer recovery streamed move before install / complete
-peer recovery streamed move before install / move on
-peer recovery streamed move before install / update`.split('\n'))
-  v2Failures.set(cell, 'fixture precondition / peer installation blocked')
-for (const cell of `peer recovery buffered move before install / delete
-peer recovery buffered move before install / depart
-peer recovery streamed move before install / delete
-peer recovery streamed move before install / depart`.split('\n'))
-  v2Failures.set(cell, 'fixture precondition / peer removal blocked')
 for (const cell of `peer recovery buffered move after move / depart
 peer recovery buffered move before move / depart
 peer recovery buffered rename after move / depart

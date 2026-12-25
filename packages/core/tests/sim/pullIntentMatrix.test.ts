@@ -337,7 +337,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         // B can read A's capture claim before or after bytes enter retention.
         ...(peer &&
         (intent === 'eviction' ||
-          (intent === 'move' && peer.cut === 'after install') ||
+          (intent === 'move' && peer.cut.endsWith('install')) ||
           (intent === 'removal' && peer.cut === 'after capture'))
           ? {
               reconciliationOwner: connection,
@@ -746,6 +746,12 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
             const head = (await scoped.manifest()).items.find((row) => row.file_id === id)
             const observed = await peerState.byFileId(id)
+            if (intent === 'move' && peer.cut === 'before install' && peer.action === 'complete')
+              expect(
+                [...fs.snapshot()]
+                  .filter(([name]) => name.endsWith('/victim'))
+                  .map(([, body]) => body)
+              ).toContainEqual(bytes(base))
             if (head) {
               expect.soft(observed, 'peer installed the chosen head before restart').toMatchObject({
                 versionId: head.version_id,
