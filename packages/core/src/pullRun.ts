@@ -911,6 +911,22 @@ export class Puller {
             continue
           return false
         }
+        // A peer may have placed the head after our preservation move and
+        // before this restart. Leave that installation for page() to adopt
+        // through its normal publication and filesystem rechecks.
+        if (peers && row && row.path === path) {
+          const publication = await peers.lookup({ fileId: id })
+          if (
+            publication.status === 'published' &&
+            publication.generation === generation &&
+            publication.entry.path === path &&
+            publication.entry.versionId === row.version_id &&
+            publication.entry.sha === row.sha &&
+            publication.entry.size === row.size &&
+            publication.observed?.path === path
+          )
+            continue
+        }
         if (
           !(await peerOwnershipAllowed(peers, this.state, [{ fileId: id }, { path }], {
             row: base,

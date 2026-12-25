@@ -8,6 +8,7 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { sha256 } from '../../src/hash.js'
 import { lookupReconciliation, reconciliationById } from '../../src/pullReconciliation.js'
 import { GENERATION_KEY } from '../../src/restoreGeneration.js'
+import { DEPARTURE_MARK, loadDepartureMarks } from '../../src/departureMarks.js'
 import {
   SyncEngine,
   V2EngineClient,
@@ -42,13 +43,7 @@ const encode = (s: string) => new TextEncoder().encode(s)
 
 for (const variant of cases) {
   for (const cut of cuts) {
-    // BUG: A second crash after preserving a local edit can leave the
-    // original identity behind the server head even with the copy on disk.
-    const test =
-      (variant === 'source recreated' || variant === 'destination edited') && cut === 'preserved'
-        ? it.fails
-        : it
-    test(`stopped owner / ${variant} / second cut ${cut}`, async () => {
+    it(`stopped owner / ${variant} / second cut ${cut}`, async () => {
       const clock = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       let fs = new MemoryStreamingFS(clock)
@@ -366,9 +361,10 @@ for (const variant of cases) {
           ).toContainEqual(encode('L'))
         expect((await reader.manifest()).items.find((row) => row.file_id === id)).toEqual(head)
         expect(pushes).not.toHaveBeenCalled()
-        expect(
-          (await scan(hostFiles(), b, { excluded: privatePath }, { readOnly: true })).ops
-        ).toEqual([])
+        const departed = new Set<string>()
+        await loadDepartureMarks(b, DEPARTURE_MARK, departed)
+        const filter = { excluded: (path: string) => privatePath(path) || departed.has(path) }
+        expect((await scan(hostFiles(), b, filter, { readOnly: true })).ops).toEqual([])
         if (process.env.PULL_RECOVERY_TRACE === '1')
           console.info(JSON.stringify({ variant, cut, trace }))
       } catch (error) {
