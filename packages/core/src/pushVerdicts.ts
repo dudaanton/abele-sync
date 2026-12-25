@@ -314,6 +314,7 @@ export class VerdictPlanner {
     for (const [at, stage] of verdicts.stages) {
       try {
         await stage.discard()
+        await this.state.setMeta?.(`pull-private:${stage.id}`, null)
         verdicts.stages.delete(at)
       } catch (error) {
         failures.push(error)
@@ -353,7 +354,11 @@ export class VerdictPlanner {
             target,
             result.mtime,
             base,
-            undefined,
+            // Persist ownership before creating a cache on a shared disk.
+            // Later runs in a solo transaction rely on host cache enumeration.
+            state === this.state && state.metadataKeys && state.setMeta
+              ? (id) => state.setMeta!(`pull-private:${id}`, '1')
+              : undefined,
             'push-cache'
           )
           try {
@@ -385,6 +390,8 @@ export class VerdictPlanner {
             verdicts.stages.set(at, stage)
           } catch (error) {
             await stage.discard()
+            if (state === this.state && state.metadataKeys)
+              await state.setMeta?.(`pull-private:${stage.id}`, null)
             throw error
           }
         } catch (error) {

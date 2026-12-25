@@ -51,7 +51,8 @@ function traceSaves<T extends object>(
   scheduler: SimScheduler,
   saves: ReadonlySet<PropertyKey>,
   kind: 'disk' | 'state',
-  assertTurn?: () => void
+  assertTurn?: () => void,
+  tracePushCache = false
 ): T {
   const epoch = scheduler.epoch
   return new Proxy(adapter, {
@@ -59,8 +60,8 @@ function traceSaves<T extends object>(
       const value = Reflect.get(target, key)
       if (typeof value !== 'function') return value
       if (kind === 'disk' && (key === 'beginAtomicWrite' || key === 'reopenStage'))
-        return async (...args: unknown[]) => {
-          const stage = (await Reflect.apply(value, target, args)) as AtomicStage
+        return async (...argsOfStage: unknown[]) => {
+          const stage = (await Reflect.apply(value, target, argsOfStage)) as AtomicStage
           if (key === 'beginAtomicWrite' && saves.has(key))
             await scheduler.point('saved.disk.stage.allocate', epoch)
           return {
@@ -75,7 +76,11 @@ function traceSaves<T extends object>(
             },
             append: async (...args: Parameters<AtomicStage['append']>) => {
               await stage.append(...args)
-              await scheduler.point('saved.disk.stage.append', epoch)
+              const point =
+                tracePushCache && argsOfStage[4] === 'push-cache'
+                  ? 'saved.disk.push-cache.append'
+                  : 'saved.disk.stage.append'
+              await scheduler.point(point, epoch)
             },
             seal: async (...args: Parameters<AtomicStage['seal']>) => {
               await stage.seal(...args)
@@ -1124,7 +1129,7 @@ it.each(reviewShards)(
   120_000
 )
 
-async function recoveryMutationStory(seed: number) {
+async function recoveryMutationStory(seed: number, pushCacheCut = false) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
   const effect = pick(['create', 'update', 'move', 'case rename', 'remove', 'depart'])
@@ -1210,7 +1215,7 @@ async function recoveryMutationStory(seed: number) {
         sent.push(...args[0])
         return commitRaw(...args)
       }
-      const disk = new Proxy(traceSaves(fs, clock, stageSaves, 'disk'), {
+      const disk = new Proxy(traceSaves(fs, clock, stageSaves, 'disk', undefined, pushCacheCut), {
         get(target, key) {
           if (!identity && key === 'fileIdentity') return undefined
           if (!bounded && key === 'boundedReadAvailable') return async () => false
@@ -1348,7 +1353,9 @@ async function recoveryMutationStory(seed: number) {
       if (remoteAction === 'depart') current = await move('departed.bin')
     }
     if (topology === 'running peer') await sync(1)
-    await crashDuringSync(undefined, topology === 'running peer')
+    const pushCacheAppend = /^saved\.disk\.push-cache\.append#/
+    await crashDuringSync(pushCacheCut ? pushCacheAppend : undefined, topology === 'running peer')
+    if (pushCacheCut) expect(cuts[1]).toMatch(pushCacheAppend)
     for (let round = 0; round < 6; round++) {
       clock.time += 300_001
       for (const index of ledgers.keys()) {
@@ -1442,12 +1449,12 @@ it(
 )
 it(
   'preserves the offline edit and clears stages with a stopped peer (seed 4745)',
-  () => recoveryMutationStory(4745),
+  () => recoveryMutationStory(4745, true),
   120_000
 )
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
-    recoveryMutationStory,
+    (seed) => recoveryMutationStory(seed),
     120_000
   )

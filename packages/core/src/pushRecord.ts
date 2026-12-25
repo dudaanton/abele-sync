@@ -268,6 +268,7 @@ export class VerdictRecorder {
           !(await this.disk.owns(previous, target))
         ) {
           await stage.discard()
+          await this.state.setMeta?.(`pull-private:${stage.id}`, null)
           verdicts.stages.delete(at)
           await this.keepBase(op, result, previous, target)
           this.count(result)
@@ -282,6 +283,7 @@ export class VerdictRecorder {
         }
         placed = (await this.fs.stat(target)) ?? undefined
         await stage.discard()
+        await this.state.setMeta?.(`pull-private:${stage.id}`, null)
         verdicts.stages.delete(at)
       }
       const bytes = verdicts.fetched.get(incoming)
