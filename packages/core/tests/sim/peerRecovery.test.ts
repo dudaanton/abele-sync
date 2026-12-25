@@ -7,6 +7,7 @@ import {
   recoverPendingPullWrites,
   sha256,
   type EngineClient,
+  type StateStore,
 } from '../../src/index.js'
 import type { PeerPublications } from '../../src/peerPublications.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
