@@ -424,8 +424,11 @@ ${JSON.stringify({ mutationEvidence, requests, openedVersions, disk, head, heads
 }
 
 const pointsPerShard = 16
+const withdrawnMoveCurrentHead = () => trial('withdrawn move', 'buffered', 'moved', undefined, true)
+
+let withdrawnMovePoints: Promise<string[]> | undefined
 it('discovers current-head cuts for an interrupted withdrawn move', async () => {
-  const points = await trial('withdrawn move', 'buffered', 'moved', undefined, true)
+  const points = await (withdrawnMovePoints ??= withdrawnMoveCurrentHead())
   expect(points).toContain('remote.manifest#1')
   expect(points).toContain('state.commit#1')
   expect(points).toContain('remote.version#1')
@@ -442,6 +445,45 @@ it('discovers current-head cuts for an interrupted withdrawn move', async () => 
     console.info(`withdrawn move current-head restart cuts: ${points.length}`)
 }, 120_000)
 const shardCount = 32
+// Withdrawn buffered move: 257 observed current-head cuts, crossed with two
+// locations and three mutations (1,542 cells). This trace includes the handoff,
+// manifest verification, retention, current body fetch, placement and cleanup.
+// The historical replay matrix still runs below.
+// BUG: A destination replaced after preservation can leave placement held.
+const heldAfterReplacement = new Set([
+  'state.getMeta#77',
+  'state.getMeta#78',
+  'state.getMeta#79',
+  'state.setMeta#17',
+  'state.setMeta#18',
+  'fs.conditionalFile#2',
+])
+for (let shard = 0; shard < shardCount; shard++) {
+  it(`current-head withdrawn move mutations shard ${shard + 1}`, async ({ skip }) => {
+    const points = await (withdrawnMovePoints ??= withdrawnMoveCurrentHead())
+    expect(points.length).toBeLessThanOrEqual(pointsPerShard * shardCount)
+    const batch = points.slice(shard * pointsPerShard, (shard + 1) * pointsPerShard)
+    if (!batch.length) return skip()
+    const failures: string[] = []
+    for (const point of batch) {
+      for (const location of locations) {
+        for (const action of actions) {
+          const known =
+            location === 'destination' && action === 'replace' && heldAfterReplacement.has(point)
+          try {
+            await trial('withdrawn move', 'buffered', 'moved', { point, location, action }, true)
+          } catch (error) {
+            if (!known || !String(error).split('\n', 1)[0]?.includes('not settled / held report'))
+              failures.push(`${point} ${location} ${action}: ${String(error)}`)
+            continue
+          }
+          if (known) failures.push(`${point} ${location} ${action}: unexpectedly passed`)
+        }
+      }
+    }
+    expect(failures).toEqual([])
+  }, 120_000)
+}
 for (const kind of Object.keys(starts) as Kind[]) {
   for (const mode of modes) {
     if (kind === 'withdrawn move' && mode === 'staged') continue

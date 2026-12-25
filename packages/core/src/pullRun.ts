@@ -589,7 +589,14 @@ export class Puller {
         )
           return false
         const identity = (await this.fs.fileIdentity?.(path)) ?? undefined
-        const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal)
+        const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal).catch(
+          async (error: unknown) => {
+            if (error instanceof EngineError && error.code === 'io' && !(await this.fs.stat(path)))
+              return null
+            throw error
+          }
+        )
+        if (!proof) continue
         if (
           record.generation === generation &&
           identity !== undefined &&
