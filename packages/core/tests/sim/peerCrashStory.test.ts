@@ -895,7 +895,7 @@ it.each(concurrentShards)(
 
 const reviewStart = Number(process.env.PEER_REVIEW_START ?? 1)
 const reviewCount = Number(process.env.PEER_REVIEW_COUNT ?? 4)
-const reviewShardSize = reviewCount <= 4 ? 1 : 20
+const reviewShardSize = Number(process.env.PEER_REVIEW_SHARD_SIZE ?? (reviewCount <= 4 ? 1 : 20))
 const reviewShards = Array.from(
   { length: Math.ceil(reviewCount / reviewShardSize) },
   (_, index) => {
