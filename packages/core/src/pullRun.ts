@@ -699,7 +699,7 @@ export class Puller {
     } catch (error) {
       if (!(error instanceof ConflictCopyError) && !changedUnderRead(error)) throw error
       this.opts.log?.(
-        `pull: holding ${row.path}: ${error instanceof Error ? error.message : String(error)}`
+        `pull: holding ${row?.path ?? id}: ${error instanceof Error ? error.message : String(error)}`
       )
       return false
     }
