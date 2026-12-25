@@ -1,4 +1,5 @@
 import {
+  mkdir,
   mkdtemp,
   rm,
   writeFile,
@@ -14,7 +15,9 @@ import { sha256, type FileSystem } from '@abele/sync-core'
 import { NodeFileSystem } from '../../src/nodeFs.js'
 
 it('publishes the live sealed stage without reading its payload again', async () => {
-  const root = await mkdtemp(join(process.cwd(), '.scratch', 'stage-sealed-'))
+  const scratch = join(process.cwd(), '.scratch')
+  await mkdir(scratch, { recursive: true })
+  const root = await mkdtemp(join(scratch, 'stage-sealed-'))
   try {
     const fs = new NodeFileSystem(root)
     const bytes = new Uint8Array([1, 2, 3])

@@ -33,10 +33,14 @@ it.each(['before', 'during', 'after'])(
       const fs = new MemoryFileSystem()
       const state = new DurableStateStore(new SimScheduler(2))
       const client = new V2EngineClient(server.token, { fetch: server.fetch })
-      const a = await remote.create('a.bin', 'aaa')
-      const b = await remote.create('b.bin', 'bbb')
-      const temp = await remote.create('temp.bin', 'temp')
-      for (const result of [a, b, temp]) expect(result.status).toBe('applied')
+      const create = async (path: string, value: string) => {
+        const result = await remote.create(path, value)
+        if (result.status !== 'applied') throw new Error('test create failed')
+        return result.file_id
+      }
+      const a = await create('a.bin', 'aaa')
+      const b = await create('b.bin', 'bbb')
+      const temp = await create('temp.bin', 'temp')
       await client.prepare(fs, state, () => false)
       const opts = {
         expected: new ExpectedWrites(),
@@ -63,13 +67,13 @@ it.each(['before', 'during', 'after'])(
         ])
         expect(response.results[0]?.status).toBe('applied')
       }
-      await change(temp.file_id, { to_path: 'elsewhere.bin' })
-      if (timing === 'before') await change(a.file_id, { mtime: 2000 })
-      await change(a.file_id, { to_path: 'temp.bin' })
-      if (timing === 'during') await change(a.file_id, { mtime: 2000 })
-      await change(b.file_id, { to_path: 'a.bin' })
-      await change(a.file_id, { to_path: 'b.bin' })
-      if (timing === 'after') await change(a.file_id, { mtime: 2000 })
+      await change(temp, { to_path: 'elsewhere.bin' })
+      if (timing === 'before') await change(a, { mtime: 2000 })
+      await change(a, { to_path: 'temp.bin' })
+      if (timing === 'during') await change(a, { mtime: 2000 })
+      await change(b, { to_path: 'a.bin' })
+      await change(a, { to_path: 'b.bin' })
+      if (timing === 'after') await change(a, { mtime: 2000 })
       expect((await pull(client, fs, state, opts)).held).toEqual([])
       expect(await fs.stat('temp.bin')).toBeNull()
       expect(await fs.read('b.bin')).toEqual(new Uint8Array(Buffer.from('edit')))
