@@ -289,8 +289,10 @@ export async function recoverPendingPullWrites(
       }
       if ((await placer.pending.matching(change, entry)) === null)
         throw new ExternalStateError('recovery-required')
+      // Legacy intents cannot distinguish a displaced file from an unrelated occupant.
       if (
         !peers &&
+        intent.sourceIdentity !== undefined &&
         intent.from !== null &&
         intent.base !== null &&
         fs.conditionalFile &&
