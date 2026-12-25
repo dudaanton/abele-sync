@@ -1,0 +1,118 @@
+import { caseKey } from '@abele/sync-protocol'
+import type { StateEntry, StateStore } from './state.js'
+
+export interface ReconciliationRecord {
+  schema: 1
+  connection: string
+  generation: string | null
+  revision: string
+  fileId: string
+  paths: readonly string[]
+  baseline: StateEntry | null
+  incoming: { versionId: string; sha: string; size: number } | null
+  artifacts: readonly { kind: 'stage' | 'receipt' | 'capture'; id: string }[]
+}
+
+const prefix = 'reconciliation:v1:'
+const recordKey = (id: string) => prefix + 'file:' + encodeURIComponent(id)
+const pathKey = (path: string) => prefix + 'path:' + encodeURIComponent(caseKey(path))
+
+export async function reconciliationById(
+  state: StateStore,
+  id: string
+): Promise<ReconciliationRecord | null> {
+  const raw = await state.getMeta?.(recordKey(id))
+  if (raw == null) return null
+  const record = JSON.parse(raw) as ReconciliationRecord
+  if (record.schema !== 1 || record.fileId !== id || !Array.isArray(record.paths))
+    throw new Error('reconciliation state unreadable')
+  return record
+}
+
+async function indexedIds(state: StateStore, path: string): Promise<string[]> {
+  const raw = await state.getMeta?.(pathKey(path))
+  if (raw == null) return []
+  const ids: unknown = JSON.parse(raw)
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string'))
+    throw new Error('reconciliation index unreadable')
+  return ids
+}
+
+export async function reconciliationByPath(
+  state: StateStore,
+  path: string
+): Promise<ReconciliationRecord[]> {
+  const rows = await Promise.all(
+    (await indexedIds(state, path)).map(async (id) => {
+      const row = await reconciliationById(state, id)
+      if (!row?.paths.some((name) => pathKey(name) === pathKey(path)))
+        throw new Error('reconciliation index unreadable')
+      return row
+    })
+  )
+  return rows
+}
+
+/** Use the transaction that registers or settles the protected operation. */
+export async function writeReconciliation(
+  tx: StateStore,
+  id: string,
+  record: ReconciliationRecord | null
+): Promise<void> {
+  if (!tx.getMeta || !tx.setMeta) throw new Error('reconciliation storage unavailable')
+  if (record && (record.fileId !== id || !record.paths.length))
+    throw new Error('invalid reconciliation record')
+  const previous = await reconciliationById(tx, id)
+  const next = new Set((record?.paths ?? []).map(pathKey))
+  const paths = new Map(
+    [...(previous?.paths ?? []), ...(record?.paths ?? [])].map((path) => [pathKey(path), path])
+  )
+  for (const [key, path] of paths) {
+    const ids = new Set(await indexedIds(tx, path))
+    const had = ids.has(id)
+    if (had === next.has(key)) continue
+    if (next.has(key)) ids.add(id)
+    else ids.delete(id)
+    await tx.setMeta(key, ids.size ? JSON.stringify([...ids]) : null)
+  }
+  await tx.setMeta(recordKey(id), record ? JSON.stringify(record) : null)
+}
+
+type Observation = { content: 'original' | 'received' | 'local' }
+export interface ReconciliationEvidence {
+  effect?: 'private' | 'public' | 'cleanup'
+  /** Settlement evidence must already be verified against ownership and generation. */
+  settlement?: 'local' | 'peer'
+  source?: Observation
+  target?: Observation
+  captured?: boolean
+  departed?: boolean
+  deferred?: boolean
+  blocked?:
+    | 'state unreadable'
+    | 'file changing'
+    | 'peer unavailable'
+    | 'path occupied'
+    | 'preservation failed'
+    | 'head unavailable'
+}
+
+/** Classify verified observations. Uncertain attribution must be passed as local content. */
+export function classifyReconciliation(evidence: ReconciliationEvidence) {
+  const { effect, settlement, source, target, captured, departed, deferred, blocked } = evidence
+  if (!effect) return { state: 'ordinary' } as const
+  if (effect === 'cleanup') return { state: 'cleanup only' } as const
+  if (departed) return { state: 'departed or excluded' } as const
+  if (settlement === 'peer') return { state: 'peer settled' } as const
+  if (settlement === 'local') return { state: 'already settled' } as const
+  if (deferred) return { state: 'deferred by user' } as const
+  if (blocked) return { state: 'blocked', reason: blocked } as const
+  if (captured) return { state: 'captured victim' } as const
+  if (effect === 'private') return { state: 'private only' } as const
+  if (source && target) return { state: 'both names occupied', source, target } as const
+  if (source?.content === 'original') return { state: 'original present' } as const
+  const present = source ?? target
+  if (!present) return { state: 'absent by sync' } as const
+  if (present.content === 'local') return { state: 'local content present' } as const
+  return { state: 'received bytes present' } as const
+}
