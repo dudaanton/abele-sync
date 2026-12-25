@@ -942,8 +942,9 @@ export class PullPlacer {
       let placed: FileInfo | null = null
       let moved = movedBase
       let sourceIdentity = movedBase ? pending?.sourceIdentity : undefined
-      const refuse = async (): Promise<false> => {
+      const refuse = async (writeRefused = false): Promise<false> => {
         if (
+          !writeRefused &&
           moved &&
           sourceIdentity !== undefined &&
           (await this.fs.stat(target)) !== null &&
@@ -1070,7 +1071,7 @@ export class PullPlacer {
             ))
           ) {
             this.opts.expected.clear(target)
-            return useTurn ? refuse() : false
+            return useTurn ? refuse(true) : false
           }
           wrote = { size: bytes.length, mtime: change.mtime ?? 0 }
           placed = await this.fs.stat(target)
