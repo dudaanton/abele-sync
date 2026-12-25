@@ -47,6 +47,12 @@ export type PeerPublicationRecord =
     })
   | Omit<Extract<PeerPublication, { status: 'removed' }>, 'revision'>
 
+export type PeerEffectTurn = {
+  <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>
+  /** Queue recovery and wait for all overlapping startup recoveries to finish. */
+  recover?<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>
+}
+
 /** Evidence from other connections on this disk, in this server/vault and caller path space.
  * Keep one durable publication row per server generation and file ID, indexed by physical
  * path for lookup. Write it in record(), using the supplied settlement transaction.
@@ -81,7 +87,7 @@ export interface PeerPublications {
    * Abort while queued. Once admitted, retain exclusion until work settles,
    * even if its signal aborts. The callback must not take another turn.
    */
-  withEffectTurn?<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T>
+  withEffectTurn?: PeerEffectTurn
 
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
   /** Called after the filesystem effect, inside the transaction that updates the ledger

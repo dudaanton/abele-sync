@@ -287,10 +287,8 @@ export class SyncCycle {
     this.localDecisions.clear()
     this.scopedDecisions.clear()
     const { client, fs, state } = this.ctx.opts
-    const peers = this.ctx.opts.peerPublications
-    const copyTurns = peers && { peers, state, signal: this.ctx.signal?.() }
-    await this.retries.load()
-    if (this.retryRefusedDirectories) this.rewind = true
+    const peerPort = this.ctx.opts.peerPublications
+    const copyTurns = peerPort && { peers: peerPort, state, signal: this.ctx.signal?.() }
     const scheduling = { signal: this.ctx.signal?.(), yieldTask: this.ctx.opts.yieldTask }
     let work = new ScanWork(scheduling)
     const inventory = scanSnapshot(fs, () => this.ctx.signal?.(), scheduling)
@@ -300,104 +298,123 @@ export class SyncCycle {
       this.scopedDecisions.clear()
     }
     const scanningFs = stoppableListings(inventory.fs, () => this.ctx.signal?.())
-    const generationBefore = await state.getMeta?.(GENERATION_KEY)
-    await client.prepare?.(
-      fs,
-      state,
-      (path) =>
-        this.ctx.opts.ignore?.ignores(path + '/') === true ||
-        (this.ctx.opts.selective?.excludedFolders ?? []).some(
-          (folder) =>
-            path === folder.normalize('NFC') || path.startsWith(folder.normalize('NFC') + '/')
-        ),
-      this.ctx.signal?.(),
-      true,
-      this.ctx.opts.peerPublications
-    )
-    if (generationBefore !== (await state.getMeta?.(GENERATION_KEY))) {
-      await this.retries.load()
-      this.staging.records.invalidate()
-      this.refused.clear()
-      this.retryRefused.clear()
-      this.kept.clear()
-      this.unsettled.clear()
-      this.unscanned = true
-      this.ctx.log('sync: server generation observed; reconciling with local files preserved')
-    }
     const log = this.ctx.log
-    const retryPaths: string[] = []
-    for (const row of await this.retries.list(work)) {
-      const checkpoint = work.step()
-      if (checkpoint) await checkpoint
-      if (this.retries.ready(row.path)) retryPaths.push(row.path)
-    }
-    if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
-    await fs.recoverConditionalFiles?.()
-    const goneCopies = await recoverCopyMoves(
-      fs,
-      state,
-      this.retries,
-      log,
-      again,
-      this.ctx.opts.peerPublications
-    )
-    await recoverPullEvictions(
-      fs,
-      state,
-      this.ctx.signal?.(),
-      this.retries,
-      client,
-      this.ctx.opts.peerPublications
-    )
-    await recoverRemovals(fs, state, {
-      ...this.ctx.opts.removalRetention,
-      peerPublications: this.ctx.opts.peerPublications,
-      log,
-      signal: this.ctx.signal?.(),
-    })
-    const pendingFiles = await work.set(
-      await work.map((await state.metadataKeys?.('pull-write:')) ?? [], (key) =>
-        key.slice('pull-write:'.length)
+    // Recovery already owns the turn. Keep publication checks and writes available
+    // without letting an inner recovery path enqueue itself behind that turn.
+    const withTurn = peerPort?.withEffectTurn
+    const recoveryPeers =
+      peerPort && withTurn
+        ? {
+            lookup: peerPort.lookup.bind(peerPort),
+            record: peerPort.record?.bind(peerPort),
+          }
+        : peerPort
+    const recover = async () => {
+      await this.retries.load()
+      if (this.retryRefusedDirectories) this.rewind = true
+      const generationBefore = await state.getMeta?.(GENERATION_KEY)
+      await client.prepare?.(
+        fs,
+        state,
+        (path) =>
+          this.ctx.opts.ignore?.ignores(path + '/') === true ||
+          (this.ctx.opts.selective?.excludedFolders ?? []).some(
+            (folder) =>
+              path === folder.normalize('NFC') || path.startsWith(folder.normalize('NFC') + '/')
+          ),
+        this.ctx.signal?.(),
+        true,
+        this.ctx.opts.peerPublications
       )
-    )
-    if (!state.metadataKeys)
-      for await (const entry of state.all()) {
+      if (generationBefore !== (await state.getMeta?.(GENERATION_KEY))) {
+        await this.retries.load()
+        this.staging.records.invalidate()
+        this.refused.clear()
+        this.retryRefused.clear()
+        this.kept.clear()
+        this.unsettled.clear()
+        this.unscanned = true
+        this.ctx.log('sync: server generation observed; reconciling with local files preserved')
+      }
+      const retryPaths: string[] = []
+      for (const row of await this.retries.list(work)) {
         const checkpoint = work.step()
         if (checkpoint) await checkpoint
-        pendingFiles.add(entry.fileId)
+        if (this.retries.ready(row.path)) retryPaths.push(row.path)
       }
-    await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
-      peerPublications: this.ctx.opts.peerPublications,
-      log,
-      expected: this.ctx.expected,
-      signal: this.ctx.signal?.(),
-      retries: this.retries,
-    })
-    await recoverOrphanStages(fs, state, log, this.ctx.signal?.(), !!this.ctx.opts.peerPublications)
-    const common = {
-      peerPublications: this.ctx.opts.peerPublications,
-      retries: this.retries,
-      signal: this.ctx.signal?.(),
-      ...(this.ctx.opts.transferBudget === undefined
-        ? {}
-        : { transferBudget: this.ctx.opts.transferBudget }),
-      expected: this.ctx.expected,
-      onApplied: this.ctx.opts.onApplied,
-      refused: this.refused,
-      retryRefused: this.retryRefused,
-      maxFileBytes: undefined as number | undefined,
-      filter: this.filter,
-      // A push answered with the server's bytes for a staged path stages them, as a pull would
-      ...(this.ctx.opts.defer === undefined
-        ? {}
-        : {
-            defer: this.ctx.opts.defer,
-            onDefer: (staged: Staged[]) => this.staging.stage(staged),
-          }),
-      log,
+      if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
+      await fs.recoverConditionalFiles?.()
+      const goneCopies = await recoverCopyMoves(fs, state, this.retries, log, again, recoveryPeers)
+      await recoverPullEvictions(
+        fs,
+        state,
+        this.ctx.signal?.(),
+        this.retries,
+        client,
+        recoveryPeers
+      )
+      await recoverRemovals(fs, state, {
+        ...this.ctx.opts.removalRetention,
+        peerPublications: recoveryPeers,
+        log,
+        signal: this.ctx.signal?.(),
+      })
+      const pendingFiles = await work.set(
+        await work.map((await state.metadataKeys?.('pull-write:')) ?? [], (key) =>
+          key.slice('pull-write:'.length)
+        )
+      )
+      if (!state.metadataKeys)
+        for await (const entry of state.all()) {
+          const checkpoint = work.step()
+          if (checkpoint) await checkpoint
+          pendingFiles.add(entry.fileId)
+        }
+      await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
+        peerPublications: recoveryPeers,
+        log,
+        expected: this.ctx.expected,
+        signal: this.ctx.signal?.(),
+        retries: this.retries,
+      })
+      await recoverOrphanStages(
+        fs,
+        state,
+        log,
+        this.ctx.signal?.(),
+        !!this.ctx.opts.peerPublications
+      )
+      const common = {
+        peerPublications: this.ctx.opts.peerPublications,
+        retries: this.retries,
+        signal: this.ctx.signal?.(),
+        ...(this.ctx.opts.transferBudget === undefined
+          ? {}
+          : { transferBudget: this.ctx.opts.transferBudget }),
+        expected: this.ctx.expected,
+        onApplied: this.ctx.opts.onApplied,
+        refused: this.refused,
+        retryRefused: this.retryRefused,
+        maxFileBytes: undefined as number | undefined,
+        filter: this.filter,
+        // A push answered with the server's bytes for a staged path stages them, as a pull would
+        ...(this.ctx.opts.defer === undefined
+          ? {}
+          : {
+              defer: this.ctx.opts.defer,
+              onDefer: (staged: Staged[]) => this.staging.stage(staged),
+            }),
+        log,
+      }
+      await resumeReceipts(client, fs, state, { ...common, peerPublications: recoveryPeers })
+      await client.settleDirectory?.()
+      return { common, goneCopies }
     }
-    await resumeReceipts(client, fs, state, common)
-    await client.settleDirectory?.()
+    const { common, goneCopies } = withTurn?.recover
+      ? await withTurn.recover(recover, scheduling.signal)
+      : peerPort?.withEffectTurn
+        ? await peerPort.withEffectTurn(recover, scheduling.signal)
+        : await recover()
 
     // Read before a rescan winds the cursor back: only a device that has not joined yet joins.
     // A join a process started and did not finish is marked in the state, so a restart after

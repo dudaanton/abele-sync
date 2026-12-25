@@ -1,6 +1,37 @@
 import { expect, it, vi } from 'vitest'
 import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 
+it('waits for all admitted startup recoveries before returning either engine to ordinary work', async () => {
+  const queue = peerEffectQueue()
+  const events: string[] = []
+  let release!: () => void
+  const pause = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const first = queue
+    .recover(async () => {
+      events.push('first recovery')
+    })
+    .then(() => events.push('first ordinary work'))
+  const second = queue
+    .recover(async () => {
+      events.push('second recovery')
+      await pause
+      events.push('second recovery finished')
+    })
+    .then(() => events.push('second ordinary work'))
+  await Promise.resolve()
+  await Promise.resolve()
+  release()
+  await Promise.all([first, second])
+  expect(events.slice(0, 3)).toEqual([
+    'first recovery',
+    'second recovery',
+    'second recovery finished',
+  ])
+  expect(events.slice(3).sort()).toEqual(['first ordinary work', 'second ordinary work'])
+})
+
 it('cancels a queued turn without releasing the active turn and continues after errors', async () => {
   const turn = peerEffectQueue()
   const controller = new AbortController()

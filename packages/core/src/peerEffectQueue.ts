@@ -1,9 +1,10 @@
-import type { PeerPublications } from './peerPublications.js'
+import type { PeerEffectTurn } from './peerPublications.js'
 
 /** Create one queue per server and vault. Share it across the host's peer ports. */
-export function peerEffectQueue(): NonNullable<PeerPublications['withEffectTurn']> {
+export function peerEffectQueue(): PeerEffectTurn & { recover: PeerEffectTurn } {
   let tail = Promise.resolve()
-  return <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
+  const pending = new Set<Promise<void>>()
+  const turn: PeerEffectTurn = <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       if (signal?.aborted) {
         reject(signal.reason)
@@ -24,4 +25,19 @@ export function peerEffectQueue(): NonNullable<PeerPublications['withEffectTurn'
         }
       })
     })
+  const recover = async <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+    const result = turn(work, signal)
+    const finished = result.then(
+      () => {},
+      () => {}
+    )
+    pending.add(finished)
+    void finished.then(() => pending.delete(finished))
+    try {
+      return await result
+    } finally {
+      while (pending.size) await Promise.all(pending)
+    }
+  }
+  return Object.assign(turn, { recover })
 }
