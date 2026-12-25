@@ -255,7 +255,7 @@ export class Puller {
   private feedCache: {
     since: number
     items: ChangeItem[]
-    moves: ChangeItem[]
+    history: ChangeItem[]
     head: number
     firsts: Map<string, number>
     complete: boolean
@@ -738,7 +738,7 @@ export class Puller {
           this.reached = Math.max(this.reached, change.seq)
           await this.save()
         },
-        page.moves
+        page.history
       )
       this.coverage.clear()
       this.reached = page.head
@@ -800,7 +800,7 @@ export class Puller {
 
   private async readFeed(since: number): Promise<{
     items: ChangeItem[]
-    moves: ChangeItem[]
+    history: ChangeItem[]
     head: number
     firsts: Map<string, number>
     complete: boolean
@@ -818,7 +818,7 @@ export class Puller {
     const ordered = [...page.items].sort((a, b) => a.seq - b.seq)
     return {
       items: newest(ordered),
-      moves: this.opts.peerPublications ? ordered.filter((change) => change.op === 'move') : [],
+      history: this.opts.peerPublications ? ordered : [],
       head: page.next_since,
       firsts,
       complete,
@@ -843,14 +843,16 @@ export class Puller {
    * its temporary names. These writes use the normal durable pull intents. */
   private async releaseMoveCycles(
     changes: ChangeItem[],
-    moves: ChangeItem[],
+    history: ChangeItem[],
     peers: PeerBaselines
   ): Promise<void> {
-    if (moves.length === 0) return
+    if (history.length === 0) return
     const finals = new Map(
       changes.filter((change) => change.op !== 'delete').map((change) => [change.file_id, change])
     )
-    const departures = moves.filter((move) => move.seq < (finals.get(move.file_id)?.seq ?? 0))
+    const departures = history.filter(
+      (move) => move.op === 'move' && move.seq < (finals.get(move.file_id)?.seq ?? 0)
+    )
     if (departures.length === 0) return
     const next = new Map<string, string>()
     for (const [id, change] of finals) {
@@ -884,23 +886,41 @@ export class Puller {
         member = next.get(member)!
       } while (member !== start)
     }
-    for (const move of departures) {
-      if (!cyclic.has(move.file_id) || peers.blocks(move) || !this.acceptable(move)) continue
+    const planned = new Set(departures.filter((move) => cyclic.has(move.file_id)))
+    if (planned.size === 0) return
+    // A temporary name can itself have been vacated earlier on this page.
+    // Select that departure even if it is the other file's final event.
+    for (const move of planned) {
+      if (move.op !== 'move') continue
+      const owner = await pathOccupant(this.fs, this.state, move.path, move.file_id)
+      if (!owner) continue
+      const vacancy = history.find(
+        (event) =>
+          event.seq < move.seq &&
+          event.file_id === owner.fileId &&
+          ((event.op === 'move' && event.prev_path === owner.wirePath) ||
+            (event.op === 'delete' && event.path === owner.wirePath))
+      )
+      if (vacancy) planned.add(vacancy)
+    }
+    for (const move of [...planned].sort((a, b) => a.seq - b.seq)) {
+      if (peers.blocks(move) || !this.acceptable(move)) continue
       const base = await this.state.byFileId(move.file_id)
       if (
         base === null ||
-        base.wirePath !== move.prev_path ||
+        base.wirePath !== (move.op === 'delete' ? move.path : move.prev_path) ||
         this.passedOver(move) ||
         this.isDirty(move, base) ||
         this.isNoted(move, base) ||
         touchesDeferred(this.opts.defer, move.path, move.prev_path, base.wirePath) ||
         (await this.changeRefusal(move)) ||
-        (await pathOccupant(this.fs, this.state, move.path, move.file_id)) !== null ||
-        (await this.fs.stat(move.path)) !== null
+        (move.op === 'move' &&
+          ((await pathOccupant(this.fs, this.state, move.path, move.file_id)) !== null ||
+            (await this.fs.stat(move.path)) !== null))
       )
         continue
       try {
-        await this.pageItems([move], peers, undefined, base.sha === move.sha)
+        await this.pageItems([move], peers, undefined, move.op === 'move' && base.sha === move.sha)
       } finally {
         // Only the final obligations advance the feed frontier.
         this.lastCompleted = null
@@ -918,7 +938,7 @@ export class Puller {
   private async page(
     changes: ChangeItem[],
     completed?: (change: ChangeItem) => Promise<void>,
-    moves: ChangeItem[] = []
+    history: ChangeItem[] = []
   ): Promise<void> {
     this.lastCompleted = null
     const peers = this.opts.peerPublications
@@ -939,7 +959,7 @@ export class Puller {
         if (change.prev_path) await peers.reconcile({ path: change.prev_path })
       }
       if (peers.changed) this.localReuseIndex = undefined
-      await this.releaseMoveCycles(changes, moves, peers)
+      await this.releaseMoveCycles(changes, history, peers)
     }
     const bases: StateEntry[] = []
     const work = new ScanWork(scanScheduling(this.state))

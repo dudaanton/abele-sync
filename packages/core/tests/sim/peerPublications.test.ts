@@ -2,7 +2,9 @@ import { expect, it, vi } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
   MemoryFileSystem,
+  ExpectedWrites,
   peerEffectQueue,
+  pull,
   SyncEngine,
   V2EngineClient,
   selectiveDefaults,
@@ -21,6 +23,61 @@ import {
   savePublication,
   type StoredPublication,
 } from './peerHost.js'
+
+it.each(['before', 'during', 'after'])(
+  'plans a permutation through a vacated name with an edit %s the moves',
+  async (timing) => {
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    try {
+      const remote = new V2SyncClient(server.token, server.fetch)
+      const fs = new MemoryFileSystem()
+      const state = new DurableStateStore(new SimScheduler(2))
+      const client = new V2EngineClient(server.token, { fetch: server.fetch })
+      const a = await remote.create('a.bin', 'aaa')
+      const b = await remote.create('b.bin', 'bbb')
+      const temp = await remote.create('temp.bin', 'temp')
+      for (const result of [a, b, temp]) expect(result.status).toBe('applied')
+      await client.prepare(fs, state, () => false)
+      const opts = {
+        expected: new ExpectedWrites(),
+        dirty: new Set<string>(),
+        filter: { excluded: () => false },
+        peerPublications: {
+          withEffectTurn: peerEffectQueue(),
+          lookup: async () => ({ status: 'none' }) as const,
+        },
+      }
+      await pull(client, fs, state, opts)
+      const change = async (id: string, operation: { to_path: string } | { mtime: number }) => {
+        const row = (await remote.manifest()).items.find((file) => file.file_id === id)!
+        const base = { file_id: id, base_version_id: row.version_id }
+        const response = await remote.commit([
+          'to_path' in operation
+            ? { ...base, op: 'move', ...operation }
+            : {
+                ...base,
+                op: 'modify',
+                ...operation,
+                ...(await remote.upload(Buffer.from('edit'))),
+              },
+        ])
+        expect(response.results[0]?.status).toBe('applied')
+      }
+      await change(temp.file_id, { to_path: 'elsewhere.bin' })
+      if (timing === 'before') await change(a.file_id, { mtime: 2000 })
+      await change(a.file_id, { to_path: 'temp.bin' })
+      if (timing === 'during') await change(a.file_id, { mtime: 2000 })
+      await change(b.file_id, { to_path: 'a.bin' })
+      await change(a.file_id, { to_path: 'b.bin' })
+      if (timing === 'after') await change(a.file_id, { mtime: 2000 })
+      expect((await pull(client, fs, state, opts)).held).toEqual([])
+      expect(await fs.stat('temp.bin')).toBeNull()
+      expect(await fs.read('b.bin')).toEqual(new Uint8Array(Buffer.from('edit')))
+    } finally {
+      await server.close()
+    }
+  }
+)
 
 it.each([
   'replacement',
