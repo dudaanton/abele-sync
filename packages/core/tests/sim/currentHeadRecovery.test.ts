@@ -44,12 +44,7 @@ const encode = (s: string) => new TextEncoder().encode(s)
 
 for (const variant of cases) {
   for (const cut of cuts) {
-    // BUG: Recovery can upload old moved bytes under a new ID after a scope departure.
-    const duplicatesDeparture =
-      variant === 'departed' &&
-      ['none', 'restricted', 'copy reserved', 'preserved', 'placed', 'cleaned'].includes(cut)
-    const test = duplicatesDeparture ? it.fails : it
-    test(`stopped owner / ${variant} / second cut ${cut}`, async () => {
+    it(`stopped owner / ${variant} / second cut ${cut}`, async () => {
       const clock = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       let fs = new MemoryStreamingFS(clock)

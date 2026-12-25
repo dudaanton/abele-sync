@@ -161,13 +161,15 @@ export class SyncCycle {
           path,
           size,
           () =>
-            (opts.client.includes !== undefined && !opts.client.includes(path)) ||
             isExcluded(path, size, opts.selective, scriptsFolder) ||
             (opts.ignore?.ignores(path) ?? false)
         ),
     }
+    // Pull can change connection membership without applying any file effects.
+    const outsideConnection = (path: string) => opts.client.includes?.(path) === false
     this.filter = {
       excluded: (path, size) =>
+        outsideConnection(path) ||
         this.decide(
           this.scopedDecisions,
           path,
@@ -179,7 +181,10 @@ export class SyncCycle {
     const scoped = opts.client.reportSizeRefusals ? localFilter : this.filter
     // Asked afresh each time: a listing changes what is busy, and never what is in scope.
     this.scanFilter = {
-      excluded: (path, size) => (opts.busy?.ignores(path) ?? false) || scoped.excluded(path, size),
+      excluded: (path, size) =>
+        (opts.busy?.ignores(path) ?? false) ||
+        (scoped === localFilter && outsideConnection(path)) ||
+        scoped.excluded(path, size),
     }
     // Through the guard like every other state write.
     this.scope = new ScopeMarks(opts.state)
