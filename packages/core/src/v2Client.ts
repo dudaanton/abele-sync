@@ -613,13 +613,29 @@ export class V2EngineClient implements EngineClient {
         throw new Error('invalid departure supersession proof')
       return async (_tx: StateStore) => true
     }
-    if (
-      peers &&
-      base &&
-      !this.onRemoval &&
-      !this.onRemovalCohort &&
-      !this.authoredDepartures.has(event.path)
-    ) {
+    const handleHost = async (peerCompleted = false) => {
+      signal?.throwIfAborted()
+      if (this.onRemovalCohort) {
+        const cohort = this.departureCohort
+        if (!cohort) return false
+        return this.onRemovalCohort(
+          row,
+          peerCompleted
+            ? {
+                ...cohort,
+                retain: async (operation) =>
+                  operation.effect.kind === 'remove' &&
+                  operation.path === base?.path &&
+                  operation.expected?.sha === base?.sha &&
+                  operation.expected?.mtime === base?.mtime &&
+                  operation.expected?.size === base?.size,
+              }
+            : cohort
+        )
+      }
+      return !this.onRemoval || (await this.onRemoval(event.file_id, event.path))
+    }
+    if (peers && base && !this.authoredDepartures.has(event.path)) {
       const completedByPeer = async (tx: StateStore) => {
         if ([event.path, base.path, base.wirePath].some((path) => this.departureExcluded(path)))
           return null
@@ -644,6 +660,7 @@ export class V2EngineClient implements EngineClient {
       }
       const completed = await completedByPeer(state)
       if (completed) {
+        if (!(await handleHost(true))) return false as const
         return async (tx: StateStore) => {
           signal?.throwIfAborted()
           const confirmed = await completedByPeer(tx)
@@ -711,11 +728,7 @@ export class V2EngineClient implements EngineClient {
     signal?.throwIfAborted()
     // The manager-approved host contract is an idempotent side effect, not a lock
     // or permission to bypass a hold. False keeps the captured event pending.
-    if (this.onRemovalCohort) {
-      if (!this.departureCohort || !(await this.onRemovalCohort(row, this.departureCohort)))
-        return false as const
-    } else if (this.onRemoval && !(await this.onRemoval(event.file_id, event.path)))
-      return false as const
+    if (!(await handleHost())) return false as const
     signal?.throwIfAborted()
     if (!(await allowed(state))) return false as const
     const retain =

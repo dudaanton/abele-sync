@@ -210,72 +210,89 @@ describe.each(['remove', 'retain', 'defer'] as const)(
   }
 )
 
-it('acknowledges a captured departure already published by a peer', async () => {
-  const scheduler = new SimScheduler(1)
-  const state = new DurableStateStore(scheduler)
-  const fs = new MemoryStreamingFS(scheduler)
-  const scope = { kind: 'folder' as const, id: 'root', path: 'Root' }
-  const client = new V2EngineClient(
-    encodeAccessToken({ v: 1, address: 'https://example.test', key: 'k'.repeat(43), scope }),
-    {
-      fetch: async () =>
-        Response.json({
-          protocol: 2,
-          token_id: 'token',
-          space_id: 'space',
-          scope,
-          status: 'active',
-          limits: { max_file_bytes: 10000, quota_bytes: null },
-        }),
-    }
-  )
-  const path = 'Root/a.md'
-  const base = {
-    path,
-    wirePath: path,
-    fileId: 'file',
-    versionId: 'v1',
-    sha: await sha256(new Uint8Array([1])),
-    size: 1,
-    mtime: 1,
-  }
-  await client.prepare(fs, state, () => false, undefined, true, {
-    withEffectTurn: peerEffectQueue(),
-    lookup: async () => ({
-      status: 'removed',
-      fileId: base.fileId,
+it.each(['none', 'single', 'cohort'] as const)(
+  'acknowledges a captured departure already published by a peer (callback=%s)',
+  async (callback) => {
+    const scheduler = new SimScheduler(1)
+    const state = new DurableStateStore(scheduler)
+    const fs = new MemoryStreamingFS(scheduler)
+    const scope = { kind: 'folder' as const, id: 'root', path: 'Root' }
+    const client = new V2EngineClient(
+      encodeAccessToken({ v: 1, address: 'https://example.test', key: 'k'.repeat(43), scope }),
+      {
+        fetch: async () =>
+          Response.json({
+            protocol: 2,
+            token_id: 'token',
+            space_id: 'space',
+            scope,
+            status: 'active',
+            limits: { max_file_bytes: 10000, quota_bytes: null },
+          }),
+      }
+    )
+    const path = 'Root/a.md'
+    const base = {
       path,
       wirePath: path,
-      versionId: 'departure:v1',
-      seq: 3,
-      generation: null,
-      revision: 'peer',
-    }),
-  })
-  await state.put(base)
-  await captureDepartures(
-    state,
-    [
-      {
-        connection: 'token',
+      fileId: 'file',
+      versionId: 'v1',
+      sha: await sha256(new Uint8Array([1])),
+      size: 1,
+      mtime: 1,
+    }
+    await client.prepare(fs, state, () => false, undefined, true, {
+      withEffectTurn: peerEffectQueue(),
+      lookup: async () => ({
+        status: 'removed',
+        fileId: base.fileId,
+        path,
+        wirePath: path,
+        versionId: 'departure:v1',
+        seq: 3,
         generation: null,
-        event: {
-          type: 'removal',
-          file_id: base.fileId,
-          path,
-          cursor: 3,
-          at: '2026-01-01T00:00:00.000Z',
+        revision: 'peer',
+      }),
+    })
+    await state.put(base)
+    await captureDepartures(
+      state,
+      [
+        {
+          connection: 'token',
+          generation: null,
+          event: {
+            type: 'removal',
+            file_id: base.fileId,
+            path,
+            cursor: 3,
+            at: '2026-01-01T00:00:00.000Z',
+          },
         },
-      },
-    ],
-    fs
-  )
-  const recreation = new Uint8Array([2])
-  await fs.writeAtomic(path, recreation, 1)
-  await dispatchDepartures(state, client)
-  expect(await state.byFileId(base.fileId)).toBeNull()
-  expect(
-    JSON.parse((await state.getMeta('settlement-departure:row:00000000000003'))!)
-  ).toMatchObject({ pending: false })
-  expect(await fs.read(path)).toEqual(recreation)
-})
+      ],
+      fs
+    )
+    const recreation = new Uint8Array([2])
+    await fs.writeAtomic(path, recreation, 1)
+    let acknowledged = 0
+    if (callback === 'single')
+      client.onRemoval = async (id, name) => {
+        expect([id, name]).toEqual([base.fileId, path])
+        acknowledged++
+        return true
+      }
+    if (callback === 'cohort')
+      client.onRemovalCohort = async (row, cohort) => {
+        expect(row.event.file_id).toBe(base.fileId)
+        acknowledged++
+        return cohort.retain({ path, expected: base, effect: { kind: 'remove' } })
+      }
+    await dispatchDepartures(state, client)
+    expect(acknowledged).toBe(callback === 'none' ? 0 : 1)
+    expect(await state.byFileId(base.fileId)).toBeNull()
+    expect(
+      JSON.parse((await state.getMeta('settlement-departure:row:00000000000003'))!)
+    ).toMatchObject({ pending: false })
+    expect(await fs.read(path)).toEqual(recreation)
+  }
+)

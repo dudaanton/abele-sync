@@ -6,10 +6,13 @@ import type {
 } from '../../src/peerPublications.js'
 
 type PeerDisk = Pick<FileSystem, 'stat' | 'read'> & {
-  fileIdentity(path: string): Promise<string | null>
+  fileIdentity?(path: string): Promise<string | null>
 }
 
-export type StoredPublication = PeerPublicationRecord & { object: string | null }
+export type StoredPublication = PeerPublicationRecord & {
+  object: string | null
+  stamp?: Awaited<ReturnType<PeerDisk['stat']>>
+}
 export const publicationKey = (fileId: string) => 'host-publication:' + fileId
 const publishedId = (row: PeerPublicationRecord) =>
   row.status === 'published' ? row.entry.fileId : row.fileId
@@ -70,22 +73,26 @@ export async function savePublication(
   publication: PeerPublicationRecord
 ) {
   let object: string | null = null
+  let stamp: Awaited<ReturnType<PeerDisk['stat']>> = null
   if (publication.status === 'published') {
     const { path, sha, size, mtime } = publication.entry
-    const original = await fs.fileIdentity(path)
+    const original = await fs.fileIdentity?.(path)
     const stat = await fs.stat(path)
     if (
-      original !== null &&
       stat?.size === size &&
       stat.mtime === mtime &&
-      (await sha256(await fs.read(path))) === sha &&
-      (await fs.fileIdentity(path)) === original
-    )
-      object = original
+      (await sha256(await fs.read(path))) === sha
+    ) {
+      if (fs.fileIdentity) {
+        if (original && (await fs.fileIdentity(path)) === original) object = original
+      } else if (JSON.stringify(await fs.stat(path)) === JSON.stringify(stat)) {
+        stamp = stat
+      }
+    }
   }
   await tx.setMeta!(
     publicationKey(publishedId(publication)),
-    JSON.stringify({ ...publication, object })
+    JSON.stringify({ ...publication, object, ...(stamp && { stamp }) })
   )
 }
 
@@ -104,15 +111,24 @@ export async function lookupPublication(
     const revision = JSON.stringify([row.seq, row.object, observed])
     if (row.status === 'removed') {
       if ('fileId' in key || observed === null) return { ...row, revision }
-    } else if (observed === null && 'fileId' in key && row.object !== null) {
+    } else if (observed === null && 'fileId' in key && (row.object !== null || row.stamp)) {
       return { ...row, observed, revision }
     } else if (observed) {
+      if (!fs.fileIdentity && row.stamp) {
+        if (
+          JSON.stringify(observed) === JSON.stringify(row.stamp) &&
+          (await sha256(await fs.read(path))) === row.entry.sha &&
+          JSON.stringify(await fs.stat(path)) === JSON.stringify(observed)
+        )
+          return { ...row, observed, revision }
+        continue
+      }
       if (row.object === null) {
         if (coordinated) continue
         return { status: 'unavailable' }
       }
       if (
-        row.object === (await fs.fileIdentity(path)) &&
+        row.object === (await fs.fileIdentity?.(path)) &&
         !rows.some(
           (newer) =>
             newer.status === 'published' &&

@@ -17,6 +17,7 @@ import {
   lookupPublication,
   publicationKey,
   savePublication,
+  savedPublications,
   type StoredPublication,
 } from './peerHost.js'
 import { EpochError, SimScheduler } from './scheduler.js'
@@ -749,6 +750,7 @@ async function concurrentStory(
     const observedFs = traceSaves(fs, scheduler, diskSaves, 'disk', () =>
       expect(active.getStore()).toBe(true)
     )
+    const publicationFs = withIdentity ? fs : { stat: fs.stat.bind(fs), read: fs.read.bind(fs) }
     return new SyncEngine({
       client: transport,
       fs: withIdentity
@@ -765,12 +767,12 @@ async function concurrentStory(
         withEffectTurn,
         record: (tx, publication) => {
           expect(active.getStore()).toBe(true)
-          return savePublication(fs, tx, publication)
+          return savePublication(publicationFs, tx, publication)
         },
         async lookup(key) {
           const found = await Promise.all(
             states.flatMap((state, owner) =>
-              owner === index ? [] : [lookupPublication(fs, state, key, true)]
+              owner === index ? [] : [lookupPublication(publicationFs, state, key, true)]
             )
           )
           const proofs = found.filter(
@@ -799,6 +801,15 @@ async function concurrentStory(
     }
     const baseline = await round()
     for (const result of baseline) if (result.status === 'rejected') throw result.reason
+    if (!withIdentity) {
+      const publications = (await Promise.all(states.map(savedPublications))).flat()
+      const installed = publications.filter((row) => row.status === 'published')
+      expect(installed.length).toBeGreaterThan(0)
+      for (const row of installed) {
+        expect(row.object).toBeNull()
+        expect(row.stamp).toBeDefined()
+      }
+    }
     await commit({
       op: 'delete',
       file_id: obsolete,
