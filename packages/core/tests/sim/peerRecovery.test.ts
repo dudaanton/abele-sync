@@ -13,6 +13,7 @@ import {
 import type { PeerPublications } from '../../src/peerPublications.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { SimScheduler } from './scheduler.js'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
 
 const bytes = new Uint8Array([1])
 const row = async () => ({
@@ -170,9 +171,10 @@ it('retains a moved source and its intent when the host cannot prove the relocat
       throw new Error('an ambiguous move needs ownership evidence')
     },
   } as unknown as EngineClient
-  await expect(
-    recoverPendingPullWrites(fs, state, ['f'], client, { peerPublications })
-  ).rejects.toThrow('recovery-required')
+  Object.assign(client, {
+    manifest: async () => ({ items: [], next: null, head_seq: 2 }),
+  })
+  await recoverPendingPullWrites(fs, state, ['f'], client, { peerPublications })
   const result = await pull(client, fs, state, {
     peerPublications,
     filter: { excluded: () => false },
@@ -180,7 +182,11 @@ it('retains a moved source and its intent when the host cannot prove the relocat
     dirty: new Set(),
   })
   expect(result.held).toEqual([final])
-  expect(await state.getMeta('pull-write:f')).toBe(raw)
+  expect(result.currentHeadUnavailable).toBe(true)
+  expect(await state.getMeta('pull-write:f')).toBeNull()
+  expect(await lookupReconciliation([state], { path: 'temporary.bin' })).toMatchObject({
+    status: 'unresolved',
+  })
   expect(await state.byFileId('f')).toEqual(base)
   expect(await fs.read('temporary.bin')).toEqual(bytes)
   expect(await fs.stat('destination.bin')).toBeNull()

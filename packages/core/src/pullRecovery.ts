@@ -5,7 +5,7 @@ import {
   saveCurrentHeadOwners,
   writeReconciliation,
 } from './pullReconciliation.js'
-import { AbeleError, normalisePath, validatePath, type ChangeItem } from '@abele/sync-protocol'
+import { normalisePath, validatePath, type ChangeItem } from '@abele/sync-protocol'
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
@@ -14,7 +14,6 @@ import type { EngineClient } from './engineClient.js'
 import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
 import { checkCancellation, SyncCancelled } from './cancellation.js'
-import { discardPullStage, stageMissing } from './pullStages.js'
 import { FileOperationError, isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites, type PullRollback } from './pullWrite.js'
 import { PeerBaselines, peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
@@ -223,14 +222,11 @@ async function recoverPullWrites(
   state: StateStore,
   fileIds: readonly string[],
   client: Parameters<typeof recoverPendingPullWrites>[3],
-  opts: PullRecoveryOptions & {
-    replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
-  },
+  opts: PullRecoveryOptions,
   connection: string | null
 ): Promise<{ held: ChangeItem[] }> {
   const peers = opts.peerPublications
   if (peers?.withEffectTurn) {
-    const pending: (() => Promise<void>)[] = []
     const recover = () =>
       recoverPullWrites(
         fs,
@@ -239,7 +235,6 @@ async function recoverPullWrites(
         client,
         {
           ...opts,
-          replay: { peers, pending },
           peerPublications: {
             lookup: peers.lookup.bind(peers),
             lookupReconciliation: peers.lookupReconciliation?.bind(peers),
@@ -249,16 +244,14 @@ async function recoverPullWrites(
         },
         connection
       )
-    const report = await runPeerRecovery(peers, recover, opts.signal)
-    for (const replay of pending) await replay()
-    return report
+    return runPeerRecovery(peers, recover, opts.signal)
   }
   const report: { held: ChangeItem[] } = { held: [] }
   const cleanup = new PendingPullWrites(state, fs, true, client, opts.signal)
   await cleanup.recoverCleanup()
   checkCancellation(opts.signal)
   await cleanup.flushCleanup()
-  const placerFor = (sequenceKnown: boolean, port = opts.peerPublications) =>
+  const placerFor = (sequenceKnown: boolean) =>
     new PullPlacer(
       client ?? {
         getBlob: async () => {
@@ -272,7 +265,7 @@ async function recoverPullWrites(
         expected: opts.expected ?? new ExpectedWrites(),
         dirty: new Set(),
         filter: opts.filter ?? { excluded: () => false },
-        peerPublications: port,
+        peerPublications: opts.peerPublications,
         log: opts.log,
       },
       sha256,
@@ -469,6 +462,14 @@ async function recoverPullWrites(
       const peerAuthority = () =>
         !opts.peerPublications ||
         peerPullAllowed(opts.peerPublications, state, change, entry, intent.target)
+      const handoff = async () => {
+        const converted = await recoverPullIntents(fs, state, [fileId], client, opts)
+        report.held.push(...converted.held)
+        // A compatibility caller may be finishing an earlier stage decision.
+        // Reload the committed cleanup owner before acknowledging its bytes.
+        await cleanup.recoverCleanup(false)
+        await cleanup.flushCleanup()
+      }
       if (!(await peerAuthority())) {
         report.held.push(change)
         continue
@@ -542,8 +543,7 @@ async function recoverPullWrites(
           }
           matchesOnlyBase = proven.sha === intent.base.sha && proven.sha !== intent.sha
           if (proven.sha !== intent.base.sha && proven.sha !== intent.sha) {
-            const converted = await recoverPullIntents(fs, state, [fileId], client, opts)
-            report.held.push(...converted.held)
+            await handoff()
             continue
           }
         }
@@ -575,53 +575,9 @@ async function recoverPullWrites(
       }
       if (
         (intent.stageId !== undefined || (intent.from !== null && client !== undefined)) &&
-        (await state.getMeta?.(`pull-write:${fileId}`)) != null
+        (await state.getMeta?.(owner)) != null
       ) {
-        if (intent.stageId !== undefined && (!client?.openVersion || !fs.reopenStage))
-          throw new ExternalStateError('recovery-required')
-        const deferred = opts.replay
-        const resumed = deferred ? placerFor(intent.seq !== undefined, deferred.peers) : placer
-        const replay = async () => {
-          let failure: { error: unknown } | undefined
-          try {
-            if (!(await resumed.pending.matching(change, await state.byFileId(fileId)))) return
-            await resumed.place(change, intent.sha!, entry, new Map(), new Map())
-          } catch (error) {
-            failure = { error }
-          }
-          const settle = async () => {
-            if (failure) {
-              const { error } = failure
-              const gone = error instanceof AbeleError && error.code === 'not_found'
-              if (!gone && (!stageMissing(error) || intent.stageId === undefined)) throw error
-              // Retire only the exact intent that still owns this placement.
-              const current = await placer.pending.matching(change, await state.byFileId(fileId))
-              if (!current) return
-              if (gone) {
-                const converted = await recoverPullIntents(fs, state, [fileId], client, opts)
-                report.held.push(...converted.held)
-                return
-              }
-              for (const id of new Set([intent.stageId, current.stageId]))
-                if (id) await discardPullStage(fs, id)
-              await placer.pending.clear(fileId, !!current.restriction)
-            }
-            await finish()
-          }
-          if (deferred?.peers.withEffectTurn)
-            await deferred.peers.withEffectTurn(settle, opts.signal)
-          else await settle()
-        }
-        if (deferred) {
-          // Prepare immutable bytes outside both the recovery and installation turns.
-          deferred.pending.push(async () => {
-            try {
-              await replay()
-            } catch (error) {
-              await failed(error)
-            }
-          })
-        } else await replay()
+        await handoff()
       } else await finish()
     } catch (error) {
       await failed(error)

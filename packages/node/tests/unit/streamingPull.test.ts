@@ -8,7 +8,8 @@ import {
   sha256,
   push,
   scan,
-  recoverPendingPullWrites,
+  recoverPullIntents,
+  pull,
   type EngineClient,
 } from '@abele/sync-core'
 import type { ChangeItem } from '@abele/sync-protocol'
@@ -158,12 +159,27 @@ for (const phase of ['download', 'seal', 'move', 'publish'] as const) {
       ).rejects.toThrow('crash')
       interrupt = false
       const restarted = new NodeFileSystem(root)
-      await recoverPendingPullWrites(restarted, state, ['f'], client)
+      const readBeforeRecovery = offsets.length
+      await recoverPullIntents(restarted, state, ['f'], client)
+      expect(offsets.length).toBe(readBeforeRecovery)
+      Object.assign(client, {
+        state: async () => ({ head_seq: change.seq }),
+        manifest: async () => ({ items: [change], next: null, head_seq: change.seq }),
+        changes: async () => ({ items: [], next_since: change.seq, head_seq: change.seq }),
+      })
+      await state.setCursor(change.seq)
+      await pull(client, restarted, state, {
+        filter: { excluded: () => false },
+        dirty: new Set(),
+        expected: new ExpectedWrites(),
+        prefetchBytes: 0,
+      })
       expect(await restarted.stat('old.bin')).toBeNull()
       expect((await restarted.fingerprint('new.bin')).sha).toBe(sha)
       expect((await state.byFileId('f'))?.versionId).toBe('v')
       expect(await state.getMeta('pull-write:f')).toBeNull()
-      if (phase === 'download') expect(offsets).toEqual([0, 1024 * 1024, 1024 * 1024])
+      if (phase === 'download') expect(offsets).toEqual([0, 1024 * 1024, 0, 1024 * 1024])
+      if (phase === 'publish') expect(offsets.length).toBe(readBeforeRecovery)
       expect((await scan(restarted, state, { excluded: () => false })).dirty.size).toBe(0)
     } finally {
       await rm(root, { recursive: true, force: true })

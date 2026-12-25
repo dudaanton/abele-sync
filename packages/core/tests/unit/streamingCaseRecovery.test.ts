@@ -2,7 +2,8 @@ import { expect, it } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import {
   applyStaged,
-  recoverPendingPullWrites,
+  recoverPullIntents,
+  pull,
   MemoryFileSystem,
   MemoryStateStore,
   ExpectedWrites,
@@ -36,8 +37,10 @@ it('resumes a case-only rename when both names stat the same file after a crash'
   let stage!: AtomicStage,
     offset = 0
   const received: number[] = []
-  fs.beginAtomicWrite = async (path, mtime) =>
-    (stage = {
+  fs.beginAtomicWrite = async (path, mtime) => {
+    offset = 0
+    received.length = 0
+    return (stage = {
       id: 'opaque-host-stage',
       get offset() {
         return offset
@@ -56,6 +59,7 @@ it('resumes a case-only rename when both names stat the same file after a crash'
       },
       async discard() {},
     })
+  }
   fs.reopenStage = async (id) => {
     expect(id).toBe(stage.id)
     return stage
@@ -99,7 +103,20 @@ it('resumes a case-only rename when both names stat the same file after a crash'
     })
   ).rejects.toThrow('crash')
   crash = false
-  await recoverPendingPullWrites(fs, state, ['f'], client)
+  await recoverPullIntents(fs, state, ['f'], client)
+  expect(await fs.read('Name.bin')).toEqual(new Uint8Array([1]))
+  Object.assign(client, {
+    state: async () => ({ head_seq: change.seq }),
+    manifest: async () => ({ items: [change], next: null, head_seq: change.seq }),
+    changes: async () => ({ items: [], next_since: change.seq, head_seq: change.seq }),
+  })
+  await state.setCursor(change.seq)
+  await pull(client, fs, state, {
+    filter: { excluded: () => false },
+    dirty: new Set(),
+    expected: new ExpectedWrites(),
+    prefetchBytes: 0,
+  })
   expect(await fs.read('name.bin')).toEqual(bytes)
   expect((await state.byFileId('f'))?.path).toBe('name.bin')
   expect(await state.getMeta('pull-write:f')).toBeNull()

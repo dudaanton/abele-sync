@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest'
-import { ExpectedWrites, sha256, type EngineClient } from '../../src/index.js'
-import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
+import { ExpectedWrites, pull, sha256, type EngineClient } from '../../src/index.js'
+import { recoverPullIntents } from '../../src/pullRecovery.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import { V2Directories } from '../../src/v2Directories.js'
 import { DurableStateStore } from './durableState.js'
@@ -89,7 +89,7 @@ it.each(['source', 'destination'] as const)(
         )
         await dirs.loadRefusals()
         client.pathRefusal = (path) => dirs.refusalFor(path)
-        return recoverPendingPullWrites(fs, state, ['f'], client)
+        return recoverPullIntents(fs, state, ['f'], client)
       }
       const start = scheduler.points.length
       scheduler.cut = cut
@@ -124,13 +124,26 @@ it.each(['source', 'destination'] as const)(
         sha256
       )
       expect(await placer.place(change, sha, base, new Map(), new Map())).toBe(false)
-      expect(await recoverPendingPullWrites(fs, state, ['f'], client)).toMatchObject({
+      expect(await recoverPullIntents(fs, state, ['f'], client)).toMatchObject({
         held: [expect.objectContaining({ file_id: 'f' })],
       })
       expect(await state.getMeta('pull-write:f')).toBe(intent)
       expect(network).not.toHaveBeenCalled()
       await state.setMeta('v2-directories', JSON.stringify({ directories: [], removals: [] }))
-      await recoverPendingPullWrites(fs, state, ['f'], client)
+      await recoverPullIntents(fs, state, ['f'], client)
+      expect(network).not.toHaveBeenCalled()
+      Object.assign(client, {
+        state: async () => ({ head_seq: change.seq }),
+        manifest: async () => ({ items: [change], next: null, head_seq: change.seq }),
+        changes: async () => ({ items: [], next_since: change.seq, head_seq: change.seq }),
+        getBlob: async () => bytes,
+      })
+      await state.setCursor(change.seq)
+      await pull(client, fs, state, {
+        expected: new ExpectedWrites(),
+        filter: { excluded: () => false },
+        dirty: new Set(),
+      })
       expect(fs.snapshot().get(change.path)).toEqual(bytes)
       expect(fs.snapshot().has(base.path)).toBe(false)
       expect(await state.getMeta('pull-write:f')).toBeNull()

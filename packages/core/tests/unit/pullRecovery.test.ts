@@ -197,11 +197,14 @@ describe('normal-pull recovery before engine activation', () => {
     const noDownload = async () => {
       throw new Error('sealed stage should not download')
     }
-    const report = await recoverPendingPullWrites(fs, state, ['file'], {
+    await recoverPullIntents(fs, state, ['file'], {
       getBlob: noDownload,
       openVersion: noDownload,
     })
-    expect(report.held).toHaveLength(1)
+    expect(await lookupReconciliation([state], { path: target })).toMatchObject({
+      status: 'unresolved',
+    })
+    expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
     expect(await fs.read(target)).toEqual(old)
     expect(await fs.fileIdentity(target)).toBe(replacement)
     expect(await state.byFileId('file')).toEqual(base)

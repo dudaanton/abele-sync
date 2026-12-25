@@ -46,7 +46,7 @@ async function seedCurrentHeadHandoff(
   await saveCurrentHeadOwners(state, owners)
 }
 
-it.each([1, 4])('D-015 resumes a buffered move before a %i-byte replacement', async (size) => {
+it.each([1, 4])('D-015 settles a buffered move from the current head (%i bytes)', async (size) => {
   const f = await fixture()
   f.bytes = new Uint8Array(size).fill(2)
   f.sha = await sha256(f.bytes)
@@ -77,11 +77,28 @@ it.each([1, 4])('D-015 resumes a buffered move before a %i-byte replacement', as
     })
   )
   let downloads = 0
-  await recoverPendingPullWrites(f.fs, f.state, ['file'], {
+  const client = {
+    state: async () => ({ head_seq: 2 }),
+    manifest: async () => ({
+      items: [{ ...f.change, size, sha: f.sha }],
+      next: null,
+      head_seq: 2,
+    }),
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
     getBlob: async () => {
       downloads++
       return f.bytes
     },
+  } as unknown as EngineClient
+  await recoverPullIntents(f.fs, f.state, ['file'], client)
+  expect(downloads).toBe(0)
+  expect(await f.fs.read('file.bin')).toEqual(old)
+  await f.state.setCursor(2)
+  await pull(client, f.fs, f.state, {
+    expected: new ExpectedWrites(),
+    filter: { excluded: () => false },
+    dirty: new Set(),
+    prefetchBytes: 64,
   })
   expect(await f.fs.read('file.bin')).toEqual(f.bytes)
   expect(await f.state.get('before.bin')).toBeNull()
@@ -443,18 +460,19 @@ it.each(['buffered update', 'staged move'] as const)(
         reconciliationOwner: 'owner',
       },
     }
-    await recoverPendingPullWrites(
-      fs,
-      f.state,
-      [base.fileId],
-      {
-        openVersion: f.client.openVersion,
-        getBlob: async () => f.bytes,
-      },
-      options
-    )
+    const client = {
+      state: async () => ({ head_seq: change.seq }),
+      manifest: async () => ({ items: [change], next: null, head_seq: change.seq }),
+      changes: async () => ({ items: [], next_since: change.seq, head_seq: change.seq }),
+      openVersion: f.client.openVersion,
+      getBlob: async () => f.bytes,
+    } as unknown as EngineClient
+    await recoverPullIntents(fs, f.state, [base.fileId], client, options)
     expect(lookups).toBeGreaterThan(0)
     expect(await f.state.getMeta('pull-write:file')).toBeNull()
+    await f.state.setCursor(change.seq)
+    await pull(client, fs, f.state, { ...options, dirty: new Set() })
+    expect(await fs.read(path)).toEqual(f.bytes)
     expect(await lookupReconciliation([f.state], { fileId: base.fileId })).toEqual({
       status: 'none',
     })
