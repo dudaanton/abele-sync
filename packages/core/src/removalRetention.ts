@@ -1,3 +1,5 @@
+import { releaseReconciliation, writeReconciliation } from './pullReconciliation.js'
+import { generationOf } from './pullHistory.js'
 import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import type { ConditionalFileOperation, FileInfo, FileSystem, FileVersion } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
@@ -49,10 +51,36 @@ interface Decision {
   id: string
   base: StateEntry
   committed: boolean
+  restricted?: true
 }
 const decisionKey = (id: string) => `removal-decision:${id}`
 const pointerKey = (base: StateEntry) => `removal-source:${base.fileId}`
 const captureOwnerKey = 'removal-capture-owner'
+
+async function saveCaptureDecision(
+  tx: StateStore,
+  id: string,
+  base: StateEntry,
+  connection?: string
+) {
+  const decision: Decision = { id, base, committed: false }
+  if (connection) {
+    decision.restricted = true
+    await writeReconciliation(tx, base.fileId, {
+      schema: 1,
+      connection,
+      revision: id,
+      generation: await generationOf(tx),
+      fileId: base.fileId,
+      paths: [base.path],
+      baseline: base,
+      incoming: null,
+      artifacts: [{ kind: 'capture', id }],
+    })
+  }
+  await tx.setMeta!(decisionKey(id), JSON.stringify(decision))
+  await tx.setMeta!(pointerKey(base), id)
+}
 
 /** Call on the root before opening a peer verdict transaction. */
 export async function prepareCaptureOwner(state: StateStore): Promise<void> {
@@ -805,8 +833,7 @@ export async function captureRemoval(
   const claimed = await exclusive(() =>
     transact(state, async (tx) => {
       if (await tx.getMeta!(pointerKey(base))) return false
-      await tx.setMeta!(key, JSON.stringify({ id, base, committed: false } satisfies Decision))
-      await tx.setMeta!(pointerKey(base), id)
+      await saveCaptureDecision(tx, id, base, peers?.reconciliationOwner)
       return true
     })
   )
@@ -833,8 +860,11 @@ export async function captureRemoval(
           raw &&
           (JSON.parse(raw) as Decision).id === id &&
           !(JSON.parse(raw) as Decision).committed
-        )
+        ) {
+          if ((JSON.parse(raw) as Decision).restricted)
+            await releaseReconciliation(tx, base.fileId, id)
           await tx.setMeta!(key, null)
+        }
         if ((await tx.getMeta!(pointerKey(base))) === id) await tx.setMeta!(pointerKey(base), null)
       })
   }
@@ -876,11 +906,7 @@ export async function prepareCaptureCohort(
         if (!current || !same(current, base)) continue
         if (state.getMeta && state.setMeta) {
           if (await tx.getMeta!(pointerKey(base))) continue
-          await tx.setMeta!(
-            decisionKey(id),
-            JSON.stringify({ id, base, committed: false } satisfies Decision)
-          )
-          await tx.setMeta!(pointerKey(base), id)
+          await saveCaptureDecision(tx, id, base, options.peerPublications?.reconciliationOwner)
         }
         claims.push({ id, base })
         items.push({
@@ -997,6 +1023,7 @@ export async function commitRemoval(
   const decision = JSON.parse(raw) as Decision
   if (decision.id !== id || !same(decision.base, base))
     throw new EngineError('conflict', 'removal owner changed')
+  if (decision.restricted) await releaseReconciliation(state, base.fileId, id)
   await state.setMeta!(key, JSON.stringify({ ...decision, committed: true }))
   // The immutable decision owns its capture after publication. The source
   // selector must no longer bind a later version of the same file identity.
@@ -1046,6 +1073,7 @@ export async function recoverRemovals(
       await transact(state!, async (tx) => {
         if ((await tx.getMeta!(key)) !== raw) return
         checkCancellation(policy.signal)
+        if (decision.restricted) await releaseReconciliation(tx, decision.base.fileId, decision.id)
         await tx.setMeta!(key, null)
         if ((await tx.getMeta!(pointerKey(decision.base))) === decision.id) {
           checkCancellation(policy.signal)
@@ -1133,6 +1161,8 @@ export async function recoverRemovals(
         retired = await transact(state!, async (tx) => {
           if ((await tx.getMeta?.(row.decision!)) !== raw) return false
           checkCancellation(policy.signal)
+          if (decision?.restricted)
+            await releaseReconciliation(tx, decision.base.fileId, decision.id)
           await tx.setMeta!(row.decision!, null)
           if (row.phase === 'restored' && decision) {
             const eviction = `pull-evict:${decision.base.fileId}`

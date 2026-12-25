@@ -146,3 +146,13 @@ export async function lookupReconciliation(
   }
   return records.length ? { status: 'unresolved', records } : { status: 'none' }
 }
+
+/** A late cleanup must release only the exact attempt it acknowledged. */
+export async function releaseReconciliation(
+  tx: StateStore,
+  id: string,
+  revision: string
+): Promise<void> {
+  if ((await reconciliationById(tx, id))?.revision === revision)
+    await writeReconciliation(tx, id, null)
+}

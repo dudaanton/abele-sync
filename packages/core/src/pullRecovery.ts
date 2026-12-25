@@ -27,6 +27,7 @@ import { EngineError } from './errors.js'
 
 interface Intent {
   sourceIdentity?: string
+  restriction?: string
   moveCompleted?: true
   rollback?: PullRollback
   heldOrder?: number
@@ -49,6 +50,11 @@ interface Intent {
 export function decodePullIntent(raw: string, fileId: string): Intent {
   try {
     const value = JSON.parse(raw) as Intent
+    if (
+      value?.restriction !== undefined &&
+      (typeof value.restriction !== 'string' || !value.restriction)
+    )
+      throw new Error('invalid pull restriction')
     if (value?.moveCompleted !== undefined && value.moveCompleted !== true)
       throw new Error('invalid move completion')
     const rollback = value?.rollback
@@ -636,7 +642,7 @@ export async function recoverPendingPullWrites(
               }
               for (const id of new Set([intent.stageId, current.stageId]))
                 if (id) await discardPullStage(fs, id)
-              await placer.pending.clear(fileId)
+              await placer.pending.clear(fileId, !!current.restriction)
             }
             await finish()
           }

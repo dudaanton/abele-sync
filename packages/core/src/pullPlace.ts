@@ -215,7 +215,7 @@ export class PullPlacer {
         return false
       if (pending.from !== null && (await this.fs.stat(pending.from)) === null) return false
       // Once the planned result is absent or edited, the intent cannot authorize a later save.
-      await this.pending.clear(change.file_id)
+      await this.pending.clear(change.file_id, !!this.opts.peerPublications?.reconciliationOwner)
       return false
     }
     if (normalisePath(pending.target) !== change.path) return notWritten()
@@ -894,7 +894,10 @@ export class PullPlacer {
             target,
             from,
             undefined,
-            receipt
+            receipt,
+            undefined,
+            undefined,
+            peers?.reconciliationOwner
           )
         })
       else await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
@@ -971,7 +974,10 @@ export class PullPlacer {
             JSON.stringify({ base: entry, target })
           )
         if (!moveCompleted || (from !== null && (await this.fs.stat(from)) !== null))
-          await this.pending.clear(change.file_id)
+          await this.pending.clear(
+            change.file_id,
+            !!this.opts.peerPublications?.reconciliationOwner
+          )
         return false
       }
       checkCancellation(this.opts.signal)
@@ -986,14 +992,19 @@ export class PullPlacer {
             from,
             undefined,
             undefined,
-            sourceIdentity
+            sourceIdentity,
+            undefined,
+            peers?.reconciliationOwner
           )
           if (
             !sameStat(beforeFrom, await this.fs.stat(from)) ||
             !sameStat(beforeTarget, await this.fs.stat(target)) ||
             (entry !== null && (await this.edited(entry, target)))
           ) {
-            await this.pending.clear(change.file_id)
+            await this.pending.clear(
+              change.file_id,
+              !!this.opts.peerPublications?.reconciliationOwner
+            )
             return false
           }
           if (
@@ -1011,7 +1022,11 @@ export class PullPlacer {
               peerAuthority
             ))
           ) {
-            if (useTurn) await this.pending.clear(change.file_id)
+            if (useTurn)
+              await this.pending.clear(
+                change.file_id,
+                !!this.opts.peerPublications?.reconciliationOwner
+              )
             return false
           }
           moved = true
@@ -1061,7 +1076,8 @@ export class PullPlacer {
               undefined,
               receipt,
               sourceIdentity,
-              moveCompleted
+              moveCompleted,
+              peers?.reconciliationOwner
             )
           this.opts.expected.expect(target, sha)
           if (
@@ -1301,7 +1317,17 @@ export class PullPlacer {
         if (privateStage) {
           await transact(this.state, async (tx) => {
             const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
-            await writes.prepare(change, entry, target, from, stage.id, undefined, sourceIdentity)
+            await writes.prepare(
+              change,
+              entry,
+              target,
+              from,
+              stage.id,
+              undefined,
+              sourceIdentity,
+              undefined,
+              peers?.reconciliationOwner
+            )
             if ((await writes.stageId(change)) !== stage.id)
               throw new EngineError('conflict', 'pull installation was refused')
             await tx.setMeta?.(`pull-base:${target}`, JSON.stringify({ base }))
@@ -1369,7 +1395,7 @@ export class PullPlacer {
             if (claimed) {
               claimed = !(await transact(this.state, async (tx) => {
                 const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
-                await writes.clear(change.file_id)
+                await writes.clear(change.file_id, !!peers?.reconciliationOwner)
                 if ((await writes.stageId(change)) === stage.id) return false
                 if (recreated)
                   await tx.setMeta?.(
@@ -1434,7 +1460,7 @@ export class PullPlacer {
         !(await this.pending.retain(change.file_id, this.opts.heldStageLimits, this.opts.log))
       ) {
         await stage.discard()
-        await this.pending.clear(change.file_id)
+        await this.pending.clear(change.file_id, !!this.opts.peerPublications?.reconciliationOwner)
       }
       this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
       return false
@@ -1779,7 +1805,8 @@ export class PullPlacer {
         if (from !== null) await tx.setMeta?.(scanHintKey(from), null)
         if (stageId === undefined && receiptId === undefined)
           await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
-            change.file_id
+            change.file_id,
+            !!this.opts.peerPublications?.reconciliationOwner
           )
         else await this.pending.publishCleanup(tx, change, underTurn)
         if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)

@@ -1,3 +1,5 @@
+import { releaseReconciliation, writeReconciliation } from './pullReconciliation.js'
+import { generationOf } from './pullHistory.js'
 import { ScanWork } from './scanWork.js'
 import { checkCancellation } from './cancellation.js'
 import { decodePullIntent } from './pullRecovery.js'
@@ -11,7 +13,7 @@ import type { FileInfo, FileSystem } from './fs.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
 import { DEFERRED_KEY, parse, type Filed } from './deferredFile.js'
 import { commitAppliedSettlement } from './settlement.js'
-import { afterStateCommit } from './stateTransaction.js'
+import { afterStateCommit, transact } from './stateTransaction.js'
 import { pathRefusal } from './placementRefusal.js'
 import type { EngineClient } from './engineClient.js'
 import { hasStoredDirectoryRefusals } from './v2Directories.js'
@@ -20,6 +22,7 @@ export type PullRollback = Pick<StateEntry, 'sha' | 'size' | 'mtime'> & { identi
 
 /** Intent saved before a pull touches the disk, retired atomically with its ledger update. */
 interface PendingPullWrite {
+  restriction?: string
   sourceIdentity?: string
   moveCompleted?: true
   rollback?: PullRollback
@@ -132,7 +135,8 @@ export class PendingPullWrites {
     stageId?: string,
     receiptId?: string,
     sourceIdentity?: string,
-    moveCompleted?: true
+    moveCompleted?: true,
+    connection?: string
   ): Promise<void> {
     if (await this.refused(change.file_id, [change.path, change.prev_path, target, from], base))
       return
@@ -155,7 +159,39 @@ export class PendingPullWrites {
       from,
       base,
     }
-    await this.state.setMeta(keyFor(change.file_id), JSON.stringify(pending))
+    if (connection && base !== null) {
+      await transact(this.state, async (tx) => {
+        const previous = await new PendingPullWrites(tx).read(change.file_id)
+        pending.restriction =
+          previous &&
+          !previous.retiring &&
+          previous.versionId === change.version_id &&
+          previous.from === from &&
+          previous.target === target &&
+          sameEntry(previous.base, base)
+            ? (previous.restriction ?? crypto.randomUUID())
+            : crypto.randomUUID()
+        const artifacts = [
+          ...(stageId ? [{ kind: 'stage' as const, id: stageId }] : []),
+          ...(receiptId ? [{ kind: 'receipt' as const, id: receiptId }] : []),
+        ]
+        await writeReconciliation(tx, change.file_id, {
+          schema: 1,
+          connection,
+          generation: await generationOf(tx),
+          revision: pending.restriction,
+          fileId: change.file_id,
+          paths: [...new Set([target, base.path, ...(from === null ? [] : [from])])],
+          baseline: base,
+          incoming:
+            change.sha === null || change.size === null
+              ? null
+              : { versionId: change.version_id, sha: change.sha, size: change.size },
+          artifacts,
+        })
+        await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
+      })
+    } else await this.state.setMeta(keyFor(change.file_id), JSON.stringify(pending))
   }
 
   async markMoveCompleted(
@@ -259,6 +295,7 @@ export class PendingPullWrites {
     // retired the decision and its stage together. Ordinary first pulls can
     // transfer ownership to the batched cleanup chain instead.
     if (pending.heldOrder !== undefined && !underTurn) return
+    if (pending.restriction) await releaseReconciliation(tx, pending.fileId, pending.restriction)
     if (pending.stageId) pending.retiring = true
     const key = `pull-cleanup:${crypto.randomUUID()}`
     const next = await tx.getMeta!('pull-cleanup-head')
@@ -402,9 +439,20 @@ export class PendingPullWrites {
     }
   }
 
-  async clear(fileId: string): Promise<void> {
+  async clear(fileId: string, restricted = false): Promise<void> {
     if (await this.refused(fileId)) return
-    await this.state.setMeta?.(keyFor(fileId), null)
+    if (restricted) {
+      await transact(this.state, async (tx) => {
+        const image = await new PendingPullWrites(
+          tx,
+          this.fs,
+          this.sequenceKnown,
+          this.client
+        ).read(fileId)
+        if (image?.restriction) await releaseReconciliation(tx, fileId, image.restriction)
+        await tx.setMeta?.(keyFor(fileId), null)
+      })
+    } else await this.state.setMeta?.(keyFor(fileId), null)
   }
 
   /** Private byte cleanup (also used by cache eviction, which keeps its decision).
@@ -461,6 +509,8 @@ export class PendingPullWrites {
           (await current.refused(pending.fileId))
         )
           return
+        if (pending.restriction)
+          await releaseReconciliation(tx, pending.fileId, pending.restriction)
         await tx.setMeta?.(keyFor(pending.fileId), null)
       }
     )

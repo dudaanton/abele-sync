@@ -90,6 +90,8 @@ export interface PeerPublicationAccess {
    * engines. Paths are physical paths in the caller's vault. Read committed
    * rows without acquiring the effect turn. A single-connection host omits it.
    */
+  /** Enables atomic registration in this ledger. Stable across engine restarts. */
+  reconciliationOwner?: string
   lookupReconciliation?(key: PeerPublicationKey): Promise<ReconciliationLookup>
   /** Called after the filesystem effect, inside the transaction that updates the ledger
    * and acknowledges the intent. Use only tx for state writes and expose the record only

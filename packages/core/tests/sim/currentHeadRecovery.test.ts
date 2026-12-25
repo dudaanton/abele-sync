@@ -5,6 +5,7 @@ import { SimScheduler, EpochError } from './scheduler.js'
 import { simServer } from './server.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { sha256 } from '../../src/hash.js'
+import { lookupReconciliation, releaseReconciliation } from '../../src/pullReconciliation.js'
 import { GENERATION_KEY } from '../../src/restoreGeneration.js'
 import {
   SyncEngine,
@@ -15,6 +16,7 @@ import {
   retentionSnapshot,
   decodePullIntent,
   scan,
+  peerEffectQueue,
   type FileSystem,
 } from '../../src/index.js'
 
@@ -97,6 +99,11 @@ for (const variant of cases) {
         selective: selectiveDefaults(),
         prefetchBytes: 64,
         deleteGuard: false,
+        peerPublications: {
+          withEffectTurn: peerEffectQueue(),
+          lookup: async () => ({ status: 'none' }),
+          reconciliationOwner: 'A',
+        },
       })
       await engine.sync()
       const base = (await a.byFileId(id))!
@@ -146,6 +153,10 @@ for (const variant of cases) {
           return conditional(op)
         if (capture) restriction.artifact = op.effect.to
         await a.setMeta(key, JSON.stringify(restriction))
+        expect(await lookupReconciliation([a], { path: old })).toMatchObject({
+          status: 'unresolved',
+          records: [{ connection: 'A', fileId: id }],
+        })
         expect(await conditional(op)).toBe(true)
         clock.crash()
         throw new EpochError()
@@ -205,6 +216,8 @@ for (const variant of cases) {
         const image = await a.getMeta(key)
         const settled = await b.getMeta(publication)
         if (!image || settled) return
+        const registered = await lookupReconciliation([a], { path: old })
+        expect(registered).toMatchObject({ status: 'unresolved', records: [{ fileId: id }] })
         const effect = JSON.parse(image) as typeof restriction
         expect(effect).toEqual(restriction)
         expect(await b.getMeta(GENERATION_KEY)).toBe(effect.generation)
@@ -301,6 +314,10 @@ for (const variant of cases) {
         if (capture) await recoverRemovals(fs, a)
         await boundary('cleaned')
         await a.transaction(async (tx) => {
+          if (pending) {
+            const intent = decodePullIntent(pending, id)
+            if (intent.restriction) await releaseReconciliation(tx, id, intent.restriction)
+          }
           await tx.setMeta!(pullKey, null)
           await tx.setMeta!(key, null)
         })
@@ -325,6 +342,7 @@ for (const variant of cases) {
         cut !== 'none' && (local || !['copy reserved', 'preserved'].includes(cut))
       )
       expect(await a.getMeta(key)).toBeNull()
+      expect(await lookupReconciliation([a], { fileId: id })).toEqual({ status: 'none' })
       const finalManifest = await reader.manifest()
       expect(finalManifest).toEqual(authoritativeHead)
       expect(pushes).not.toHaveBeenCalled()

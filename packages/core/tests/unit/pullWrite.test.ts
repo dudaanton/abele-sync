@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { PendingPullWrites } from '../../src/pullWrite.js'
 import { MemoryStateStore, type StateEntry } from '../../src/state.js'
@@ -113,4 +114,69 @@ describe('pending pull write authority', () => {
     await writes.settled(change)
     expect(await writes.matching(change, base)).toBeNull()
   })
+})
+
+it('adds zero metadata writes for an unprotected create', async () => {
+  const ordinary = new MemoryStateStore()
+  const enabled = new MemoryStateStore()
+  const create = { ...change, op: 'create' as const }
+  await new PendingPullWrites(ordinary).prepare(create, null, change.path, null)
+  await new PendingPullWrites(enabled).prepare(
+    create,
+    null,
+    change.path,
+    null,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    'connection'
+  )
+  expect(enabled.metadataKeys('')).toEqual(ordinary.metadataKeys(''))
+  expect(await enabled.getMeta('pull-write:file')).toEqual(
+    await ordinary.getMeta('pull-write:file')
+  )
+})
+
+it('publishes the namespace restriction in the same commit as the intent', async () => {
+  const state = new MemoryStateStore()
+  await expect(
+    state.transaction(async (tx) => {
+      await new PendingPullWrites(tx).prepare(
+        change,
+        base,
+        'new.md',
+        base.path,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        'connection'
+      )
+      expect(await lookupReconciliation([tx], { path: base.path })).toMatchObject({
+        status: 'unresolved',
+      })
+      expect(await state.getMeta('pull-write:file')).toBeNull()
+      throw new Error('interrupted')
+    })
+  ).rejects.toThrow('interrupted')
+  expect(state.metadataKeys('')).toEqual([])
+  const writes = new PendingPullWrites(state)
+  await writes.prepare(
+    change,
+    base,
+    'new.md',
+    base.path,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    'connection'
+  )
+  expect(state.metadataKeys('')).toHaveLength(4)
+  expect(await lookupReconciliation([state], { path: 'new.md' })).toMatchObject({
+    status: 'unresolved',
+  })
+  await writes.clear(base.fileId, true)
+  expect(state.metadataKeys('')).toEqual([])
 })
