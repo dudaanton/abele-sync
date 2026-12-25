@@ -1553,29 +1553,32 @@ export class Puller {
     if (held?.change.version_id === change.version_id && held.base !== entry.versionId) return false
     if ((await this.fs.stat(entry.path)) !== null) return false
     let settled = false
-    await this.commit(async (tx) => {
-      const current = await tx.byFileId(entry.fileId)
-      if (
-        current?.path !== entry.path ||
-        !replayAuthority(
-          entry.fileId,
-          entry,
-          current,
-          await pathOccupant(this.fs, tx, entry.path, entry.fileId)
-        ) ||
-        (await this.fs.stat(entry.path)) !== null ||
-        (await this.changeRefusal(change)) ||
-        (this.opts.peerPublications &&
-          !(await peerPullAllowed(this.opts.peerPublications, tx, change, current, entry.path)))
-      )
-        return
-      await tx.delete(entry.path)
-      await recordPull(tx, change, true)
-      await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
-        status: 'removed',
+    const peers = this.opts.peerPublications
+    const acknowledge = () =>
+      this.commit(async (tx) => {
+        const current = await tx.byFileId(entry.fileId)
+        if (
+          current?.path !== entry.path ||
+          !replayAuthority(
+            entry.fileId,
+            entry,
+            current,
+            await pathOccupant(this.fs, tx, entry.path, entry.fileId)
+          ) ||
+          (await this.fs.stat(entry.path)) !== null ||
+          (await this.changeRefusal(change)) ||
+          (peers && !(await peerPullAllowed(peers, tx, change, current, entry.path)))
+        )
+          return
+        await tx.delete(entry.path)
+        await recordPull(tx, change, true)
+        await publishPeerSettlement(peers, tx, entry, change, {
+          status: 'removed',
+        })
+        settled = true
       })
-      settled = true
-    })
+    if (peers?.withEffectTurn) await peers.withEffectTurn(acknowledge, this.opts.signal)
+    else await acknowledge()
     if (!settled) return false
     this.opts.expected.clear(entry.path)
     this.report.settled = [...(this.report.settled ?? []), entry.fileId]

@@ -1441,8 +1441,40 @@ export class PullPlacer {
     verifiedObservation: FileInfo | null = null,
     underTurn = false
   ): Promise<boolean> {
-    await this.settlement()
-    if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
+    if (!underTurn) {
+      const peers = this.opts.peerPublications
+      const object = peers?.withEffectTurn ? await this.fs.fileIdentity?.(target) : undefined
+      await this.settlement()
+      if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+      if (peers?.withEffectTurn) {
+        const recorded = await peers.withEffectTurn(async () => {
+          if (!(await peerPullAllowed(peers, this.state, change, base, target))) return false
+          const current = await this.fs.stat(target)
+          if (
+            current === null ||
+            current.size !== wrote.size ||
+            current.mtime !== wrote.mtime ||
+            (object !== undefined && (await this.fs.fileIdentity?.(target)) !== object) ||
+            (verifiedObservation !== null && !sameIndexedStat(verifiedObservation, current))
+          )
+            return false
+          return this.remember(
+            change,
+            sha,
+            target,
+            wrote,
+            from,
+            base,
+            freshReplacement,
+            liveStage,
+            verifiedObservation,
+            true
+          )
+        }, this.opts.signal)
+        if (recorded) await this.notifyInstalled(change, from)
+        return recorded
+      }
+    }
     const have =
       verifiedObservation?.size === wrote.size && verifiedObservation.mtime === wrote.mtime
         ? verifiedObservation
@@ -1515,7 +1547,7 @@ export class PullPlacer {
           await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
             change.file_id
           )
-        else await this.pending.publishCleanup(tx, change)
+        else await this.pending.publishCleanup(tx, change, underTurn)
         if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
         recorded = true
       }

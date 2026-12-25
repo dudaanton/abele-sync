@@ -228,7 +228,7 @@ export class PendingPullWrites {
   /** Transfer private-byte ownership in the ledger's existing durable commit.
    * Nested savepoints may clear the installation intent, but cannot authorize
    * byte cleanup until their outermost host commit acknowledges this record. */
-  async publishCleanup(tx: StateStore, change: ChangeItem): Promise<void> {
+  async publishCleanup(tx: StateStore, change: ChangeItem, underTurn = false): Promise<void> {
     const current = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
     if (await current.refused(change.file_id, [change.path, change.prev_path])) return
     const pending = await current.read(change.file_id)
@@ -236,15 +236,16 @@ export class PendingPullWrites {
     // Held installations retain their exact decision order until recovery has
     // retired the decision and its stage together. Ordinary first pulls can
     // transfer ownership to the batched cleanup chain instead.
-    if (pending.heldOrder !== undefined) return
+    if (pending.heldOrder !== undefined && !underTurn) return
     if (pending.stageId) pending.retiring = true
     const key = `pull-cleanup:${crypto.randomUUID()}`
     const next = await tx.getMeta!('pull-cleanup-head')
     await tx.setMeta!(key, JSON.stringify({ pending, next }))
     await tx.setMeta!('pull-cleanup-head', key)
-    // Stage adapters and direct pull replay retain the installation alias
-    // through discard. Retire it with the same acknowledgement batch.
-    if (pending.stageId) await tx.setMeta!(keyFor(pending.fileId), JSON.stringify(pending))
+    // Legacy stage replay keeps a retirement alias until discard. With a turn,
+    // the cleanup record owns the stage as soon as the ledger acknowledges it.
+    if (pending.stageId && !underTurn)
+      await tx.setMeta!(keyFor(pending.fileId), JSON.stringify(pending))
     else await current.clear(pending.fileId)
     const cleanup = { key, pending, acknowledged: false, done: false }
     const group = this.cleanups.get(pending.fileId) ?? []

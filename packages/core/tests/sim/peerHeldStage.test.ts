@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest'
-import { sha256 } from '../../src/index.js'
+import {
+  applyStaged,
+  ExpectedWrites,
+  peerEffectQueue,
+  sha256,
+  type EngineClient,
+} from '../../src/index.js'
 import {
   PeerBaselines,
   type PeerPublicationRecord,
@@ -8,6 +14,150 @@ import {
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
+import { lookupPublication, savePublication } from './peerHost.js'
+
+it('settles an accepted streaming installation after its parallel placement is cancelled', async () => {
+  const scheduler = new SimScheduler(1)
+  const fs = new MemoryStreamingFS(scheduler)
+  const state = new DurableStateStore(scheduler)
+  const controller = new AbortController()
+  const begin = fs.beginAtomicWrite.bind(fs)
+  fs.beginAtomicWrite = async (...args) => {
+    const stage = await begin(...args)
+    const commit = stage.commit.bind(stage)
+    stage.commit = async (signal) => {
+      await commit(signal)
+      controller.abort()
+    }
+    return stage
+  }
+  const entry = await row()
+  const client = {
+    openVersion: async () => ({
+      size: 1,
+      read: async () => bytes,
+      assertUnchanged: async () => {},
+      close: async () => {},
+    }),
+  } as unknown as EngineClient
+  await expect(
+    applyStaged(
+      client,
+      fs,
+      state,
+      [
+        {
+          seq: 1,
+          file_id: entry.fileId,
+          version_id: entry.versionId,
+          path: entry.path,
+          prev_path: null,
+          op: 'create',
+          kind: 'attachment',
+          sha: entry.sha,
+          size: entry.size,
+          mtime: entry.mtime,
+          actor: { kind: 'system', id: 'test', name: 'test' },
+          at: '',
+        },
+      ],
+      {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        prefetchBytes: 0,
+        placementConcurrency: 2,
+        signal: controller.signal,
+        peerPublications: {
+          withEffectTurn: peerEffectQueue(),
+          lookup: async () => ({ status: 'none' }),
+        },
+      }
+    )
+  ).rejects.toThrow('sync stopped')
+  expect(await state.byFileId(entry.fileId)).toMatchObject(entry)
+  expect(await state.getMeta('pull-write:f')).toBeNull()
+  expect(await state.getMeta('pull-cleanup-head')).not.toBeNull()
+})
+
+it('lets a peer publish while a competing streaming download is private', async () => {
+  const scheduler = new SimScheduler(1)
+  const fs = new MemoryStreamingFS(scheduler)
+  const ledgers = [new DurableStateStore(scheduler), new DurableStateStore(scheduler)]
+  const withEffectTurn = peerEffectQueue()
+  let release!: () => void
+  const paused = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let started!: () => void
+  const reading = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  const entry = await row()
+  const apply = (index: number) => {
+    const state = ledgers[index]!
+    const client = {
+      openVersion: async () => ({
+        size: 1,
+        read: async () => {
+          if (index === 0) {
+            started()
+            await paused
+          }
+          return bytes
+        },
+        assertUnchanged: async () => {},
+        close: async () => {},
+      }),
+    } as unknown as EngineClient
+    return applyStaged(
+      client,
+      fs,
+      state,
+      [
+        {
+          seq: 1,
+          file_id: entry.fileId,
+          version_id: entry.versionId,
+          path: entry.path,
+          prev_path: null,
+          op: 'create',
+          kind: 'attachment',
+          sha: entry.sha,
+          size: entry.size,
+          mtime: entry.mtime,
+          actor: { kind: 'system', id: 'test', name: 'test' },
+          at: '',
+        },
+      ],
+      {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        prefetchBytes: 0,
+        peerPublications: {
+          withEffectTurn,
+          lookup: (key) => lookupPublication(fs, ledgers[1 - index]!, key),
+          record: (tx, record) => savePublication(fs, tx, record),
+        },
+      }
+    )
+  }
+  const first = apply(0)
+  try {
+    await Promise.race([reading, first])
+    expect(await ledgers[0]!.metadataKeys('pull-private:')).toHaveLength(1)
+    expect(await ledgers[0]!.getMeta('pull-write:f')).toBeNull()
+    expect((await apply(1)).applied).toBe(1)
+  } finally {
+    release()
+    await first
+  }
+  expect(await fs.read(entry.path)).toEqual(bytes)
+  expect(fs.stages.size).toBe(0)
+  expect(await ledgers[0]!.metadataKeys('pull-private:')).toEqual([])
+  expect(await ledgers[0]!.getMeta('pull-write:f')).toBeNull()
+})
 
 const bytes = new Uint8Array([1])
 const row = async () => ({
