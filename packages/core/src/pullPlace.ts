@@ -284,11 +284,18 @@ export class PullPlacer {
   async adoptExisting(
     change: ChangeItem,
     entry: StateEntry | null,
-    newest = false
+    newest = false,
+    reconciledMissingSource = false
   ): Promise<boolean | 'held'> {
     if (await this.refusal(change, entry)) return 'held'
     if (change.op === 'delete' || change.sha === null) return false
-    if (entry && (await sourceRecreation(this.state, entry)))
+    // Current-head recovery may already have preserved the recreated source.
+    // A source that appeared again still needs the ordinary hold.
+    if (
+      entry &&
+      (await sourceRecreation(this.state, entry)) &&
+      (!reconciledMissingSource || (await this.fs.stat(entry.path)) !== null)
+    )
       return (await this.pending.stageId(change)) ? false : 'held'
     // Arbitrary/staged changes may be historical and still require the old base.
     // A fully collected remote snapshot can acknowledge fresh equal bytes directly.

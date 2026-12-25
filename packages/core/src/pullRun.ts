@@ -1794,7 +1794,13 @@ export class Puller {
       return
     }
     const adoption =
-      !attempt.moveOnly && (await attempt.placer.adoptExisting(change, entry, this.latestSnapshot))
+      !attempt.moveOnly &&
+      (await attempt.placer.adoptExisting(
+        change,
+        entry,
+        this.latestSnapshot,
+        placeAgain && this.recoveryOwners.has(change.file_id)
+      ))
     if (adoption === 'held') {
       // An untracked equal file may be an offline edit. Only the actual head can
       // acknowledge it; an intermediate page cannot establish its clean base.
