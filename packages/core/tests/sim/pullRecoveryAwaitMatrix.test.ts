@@ -433,11 +433,15 @@ const shardCount = 32
 // receipt retirement and conditional publication of the current body.
 // Prepared staged create: 196 observed cuts (1,176 cells), including
 // private stage cleanup and streamed publication.
+// Prepared update: 231 buffered cuts (1,386 cells) and 223 staged cuts
+// (1,338 cells), from baseline checks through publication and artifact cleanup.
 // The historical replay matrix still runs below.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
   ['create', 'buffered', 'prepared'],
   ['create', 'staged', 'prepared'],
+  ['update', 'buffered', 'prepared'],
+  ['update', 'staged', 'prepared'],
 ] as const) {
   const scenario = `${kind} ${mode} ${start}`
   let baseline: Promise<string[]> | undefined
