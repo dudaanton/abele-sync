@@ -63,9 +63,22 @@ function traceSaves<T extends object>(
             get offset() {
               return stage.offset
             },
-            commit: (signal?: AbortSignal) => {
+            commit: async (signal?: AbortSignal) => {
               assertTurn()
-              return stage.commit(signal)
+              await stage.commit(signal)
+              await scheduler.point('saved.disk.stage.commit', epoch)
+            },
+            append: async (...args: Parameters<AtomicStage['append']>) => {
+              await stage.append(...args)
+              await scheduler.point('saved.disk.stage.append', epoch)
+            },
+            seal: async (...args: Parameters<AtomicStage['seal']>) => {
+              await stage.seal(...args)
+              await scheduler.point('saved.disk.stage.seal', epoch)
+            },
+            discard: async () => {
+              await stage.discard()
+              await scheduler.point('saved.disk.stage.discard', epoch)
             },
           }
         }
@@ -102,7 +115,8 @@ async function story(
   server: Awaited<ReturnType<typeof simServer>>,
   seed: number,
   cut?: string,
-  scenario = seed
+  scenario = seed,
+  reviewClock?: SimScheduler
 ): Promise<string[]> {
   const scheduler = new SimScheduler(seed)
   const remote = new V2SyncClient(server.token, server.fetch)
@@ -114,6 +128,8 @@ async function story(
   const attempts: CommitOp[] = []
   let downloads = 0
   let pageSize = 1000
+  let unavailable: string | undefined
+  let beforeCommit: (() => Promise<void>) | undefined
   const makeEngine = (index: number) => {
     const epoch = scheduler.epoch
     const transport = new V2EngineClient(server.token, {
@@ -144,6 +160,9 @@ async function story(
         if (key === 'commitRaw')
           return async (...args: Parameters<EngineClient['commitRaw']>) => {
             attempts.push(...args[0])
+            const race = beforeCommit
+            beforeCommit = undefined
+            await race?.()
             const result = await target.commitRaw(...args)
             await scheduler.point('acknowledged.commit', epoch)
             return result
@@ -161,7 +180,10 @@ async function story(
       log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
       peerPublications: {
         withEffectTurn,
-        lookup: (key) => lookupPublication(fs, states[1 - index]!, key, true),
+        lookup: (key) =>
+          'path' in key && key.path === unavailable
+            ? Promise.resolve({ status: 'unavailable' })
+            : lookupPublication(fs, states[1 - index]!, key, true),
         record: (tx, record) => savePublication(fs, tx, record),
       },
     })
@@ -182,14 +204,16 @@ async function story(
       await stop()
       fs = fs.reopen()
       states = states.map((state) => state.reopen())
-      await afterCrash?.()
       engines = [makeEngine(0), makeEngine(1)]
+      await afterCrash?.()
       return await engines[index]!.sync()
     } finally {
       scheduler.cut = undefined
       const observed = scheduler.points.slice(from)
       const filter =
-        process.env.PEER_STORY_ACKS === '1' ? /^acknowledged\.commit#/ : /^(saved\.|state\.commit#)/
+        process.env.PEER_STORY_ACKS === '1'
+          ? /^acknowledged\.commit#/
+          : /^(saved\.|state\.commit#|acknowledged\.commit#)/
       savedSteps.push(...observed.filter((point) => filter.test(point)))
     }
   }
@@ -219,7 +243,166 @@ async function story(
     recreations.set(path, value)
     allowed.push({ op: 'create', path, sha: await sha256(value), size: value.length, mtime })
   }
+  const armCut = (label: string) => {
+    remainingCut =
+      label + '#' + (1 + scheduler.points.filter((p) => p.startsWith(label + '#')).length)
+  }
+  const modify = async (id: string, value: string) =>
+    commitRemote([
+      {
+        op: 'modify',
+        file_id: id,
+        base_version_id: (await head(id)).version_id,
+        ...(await remote.upload(Buffer.from(value))),
+        mtime: 2000,
+      },
+    ])
+  const reviewEvents = async () => {
+    const index = Math.floor(seed / 4) % 2
+    const kind = (seed - 1) % 4
+    const variant = Math.floor((seed - 1) / 4)
+    const source = kind === 0 && variant % 3 === 2 ? 'folder/a.md' : 'a.md'
+    const target = kind === 3 || (kind === 0 && variant % 3 === 0) ? 'b.md' : 'renamed/a.md'
+    const original =
+      'Original paragraph with enough shared text to identify a local rename.\n'.repeat(4)
+    const edit = original + 'New paragraph.\n'
+    const file = await create(source, original)
+    const witness =
+      kind === 0 && variant % 3 === 2 && variant % 2 !== 0
+        ? await create('folder/witness.bin', 'Unchanged folder member')
+        : null
+    await sync(index)
+    await sync(1 - index)
+    if (kind === 0) {
+      if (variant % 3 === 2) await fs.moveDirectory('folder', 'renamed')
+      else await fs.move(source, target)
+      const content = variant % 2 === 0 ? original : edit
+      if (content !== original) await fs.writeAtomic(target, Buffer.from(content), 2000)
+      // The directory matcher needs an unchanged descendant before it can
+      // distinguish the renamed tree from a replacement with similar names.
+      if (witness) await fs.move('renamed/witness.bin', '.abele-sync/story-witness')
+      unavailable = target
+      await sync(index)
+      expect(attempts.filter((op) => op.op === 'delete')).toEqual([])
+      unavailable = undefined
+      if (witness) {
+        await fs.move('.abele-sync/story-witness', 'renamed/witness.bin')
+        // Let the retry timer expire using the same clock as the engine.
+        reviewClock!.time += 30_000
+      }
+      await sync(index)
+      await sync(1 - index)
+      expect(await head(file.file_id)).toMatchObject({ path: target })
+      if (witness)
+        expect(await head(witness.file_id)).toMatchObject({ path: 'renamed/witness.bin' })
+      expect(
+        (await remote.manifest()).items
+          .filter((item) => item.kind !== 'directory')
+          .map((item) => item.path)
+          .sort()
+      ).toEqual(witness ? [target, 'renamed/witness.bin'] : [target])
+      expect(await remote.content(file.file_id)).toEqual(Buffer.from(content))
+    } else if (kind === 1) {
+      const before = (await fs.stat(source))!
+      const identity = await fs.fileIdentity(source)
+      const copy = `renamed/a (Conflicted copy local ${(await sha256(Buffer.from(original))).slice(0, 16)}).md`
+      const obstructed = variant % 2 !== 0
+      await move(file.file_id, target)
+      await modify(file.file_id, edit)
+      let replacement: string | null = null
+      const replace = async () => {
+        expect(await fs.stat(source)).toBeNull()
+        expect(await fs.fileIdentity(target)).toBe(identity)
+        await fs.writeAtomic(target, Buffer.from(original), before.mtime)
+        if (obstructed) await fs.writeAtomic(copy, Buffer.from('Independent conflict copy'), 3000)
+        replacement = await fs.fileIdentity(target)
+        expect(replacement).not.toBe(identity)
+      }
+      if (variant % 4 === 3) {
+        scheduler.hook = async (point) => {
+          if (!point.startsWith('saved.disk.conditionalFile#')) return
+          scheduler.hook = undefined
+          await replace()
+        }
+        await sync(index)
+      } else {
+        armCut('saved.disk.conditionalFile')
+        await sync(index, replace)
+      }
+      expect(replacement).not.toBeNull()
+      const copies = [...fs.snapshot()].filter(([, bytes]) =>
+        Buffer.from(bytes).equals(Buffer.from(original))
+      )
+      expect(copies.length, 'the independently recreated object survives').toBeGreaterThan(0)
+      const preserved = copies.map(([path]) => path)
+      const objects = await Promise.all(preserved.map((path) => fs.fileIdentity(path)))
+      expect(objects).toContain(replacement)
+      await sync(index)
+      await sync(1 - index)
+      expect(await fs.read(target)).toEqual(new Uint8Array(Buffer.from(edit)))
+      expect(Buffer.from(await fs.read(preserved[objects.indexOf(replacement)]!))).toEqual(
+        Buffer.from(original)
+      )
+      if (obstructed)
+        expect(Buffer.from(await fs.read(copy))).toEqual(Buffer.from('Independent conflict copy'))
+    } else if (kind === 2) {
+      await modify(file.file_id, edit)
+      armCut('fs.conditionalFile')
+      await sync(index, async () => {
+        expect(await states[index]!.getMeta('pull-write:' + file.file_id)).not.toBeNull()
+        const current = await head(file.file_id)
+        if (variant % 2 === 0)
+          await commitRemote([
+            { op: 'delete', file_id: file.file_id, base_version_id: current.version_id },
+          ])
+        else await move(file.file_id, target)
+        await engines[1 - index]!.sync()
+      })
+      for (const owner of [index, 1 - index]) {
+        expect((await sync(owner)).pull.held).toEqual([])
+        expect(await states[owner]!.metadataKeys('pull-write:')).toEqual([])
+      }
+    } else {
+      await fs.writeAtomic(source, Buffer.from(edit), 2000)
+      beforeCommit = async () => {
+        await move(file.file_id, target)
+        await fs.writeAtomic(target, Buffer.from('Independent destination'), 2000)
+      }
+      let victim: string | undefined
+      const boundary = ['saved.disk.conditionalFile#', 'saved.disk.writeAtomic#', 'state.commit#'][
+        variant % 3
+      ]!
+      scheduler.hook = async (point) => {
+        if (!point.startsWith(boundary)) return
+        victim = [...fs.snapshot().keys()].find((path) => path.endsWith('/victim'))
+        if (victim) scheduler.crash()
+      }
+      remainingCut = 'capture inside verdict transaction'
+      await sync(index, async () => {
+        scheduler.hook = undefined
+        expect(victim).toBeDefined()
+        await fs.writeAtomic(victim!, Buffer.from('Late write to captured file'), 3000)
+        await fs.move(target, 'conflict-copy.md')
+      })
+      expect(victim).toBeDefined()
+      await sync(1 - index)
+      await sync(index)
+      expect(
+        [...fs.snapshot()]
+          .filter(([path]) => !path.startsWith('.abele-sync/'))
+          .map(([, bytes]) => Buffer.from(bytes).toString())
+      ).toContain('Late write to captured file')
+      expect(await fs.stat(victim!)).toBeNull()
+      expect(Buffer.from(await fs.read('conflict-copy.md'))).toEqual(
+        Buffer.from('Independent destination')
+      )
+    }
+    expect(attempts.filter((op) => op.op === 'delete')).toEqual([])
+    for (const engine of engines) expect(engine.status.waitingFiles ?? []).toEqual([])
+    return savedSteps
+  }
   try {
+    if (reviewClock) return await reviewEvents()
     const old = await create('x.bin', 'old')
     const left = await create('left.bin', 'left')
     const right = await create('right.bin', 'right')
@@ -428,14 +611,26 @@ async function story(
     // Reuse the production server for a shard, with no live members shared
     // between stories. Each new pair joins at a fresh manifest fence.
     const active = (await remote.manifest()).items
-    if (active.length)
+    const files = active.filter((item) => item.kind !== 'directory')
+    if (files.length)
       await commitRemote(
-        active.map((item) => ({
+        files.map((item) => ({
           op: 'delete',
           file_id: item.file_id,
           base_version_id: item.version_id,
         }))
       )
+    for (const dir of active.filter((item) => item.kind === 'directory').reverse()) {
+      const result = await remote.commit([
+        {
+          op: 'delete_directory',
+          file_id: dir.file_id,
+          base_version_id: dir.version_id,
+          empty_only: true,
+        },
+      ])
+      expect(result.results[0]?.status).toBe('applied')
+    }
   }
 }
 
@@ -689,6 +884,40 @@ it.each(concurrentShards)(
           await concurrentStory(server, seed)
         } catch (error) {
           throw new Error(`concurrent peer story seed ${seed}`, { cause: error })
+        }
+      }
+    } finally {
+      await server.close()
+    }
+  },
+  120_000
+)
+
+const reviewStart = Number(process.env.PEER_REVIEW_START ?? 1)
+const reviewCount = Number(process.env.PEER_REVIEW_COUNT ?? 4)
+const reviewShardSize = reviewCount <= 4 ? 1 : 20
+const reviewShards = Array.from(
+  { length: Math.ceil(reviewCount / reviewShardSize) },
+  (_, index) => {
+    const offset = index * reviewShardSize
+    return [
+      reviewStart + offset,
+      reviewStart + Math.min(reviewCount, offset + reviewShardSize) - 1,
+    ] as const
+  }
+)
+
+it.each(reviewShards)(
+  'converges peer evidence stories (%i–%i)',
+  async (start, end) => {
+    const clock = new SimScheduler(1)
+    const server = await simServer(clock, { memoryDatabase: true })
+    try {
+      for (let seed = start; seed <= end; seed++) {
+        try {
+          await story(server, seed, undefined, seed, clock)
+        } catch (error) {
+          throw new Error('peer evidence story seed ' + seed, { cause: error })
         }
       }
     } finally {
