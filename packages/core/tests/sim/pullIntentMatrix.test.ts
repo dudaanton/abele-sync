@@ -234,17 +234,24 @@ const recoveryCutCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
 
 for (const { intent, mode, event, local, checkpoint, large, extra, peer, recoveryCut } of [
   ...cells.map((one) => ({ ...one, peer: null, recoveryCut: null })),
-  ...peerCells.map((peer) => ({
-    intent: peer.intent,
-    mode: peer.mode,
-    checkpoint: 'install' as const,
-    event: 'update' as const,
-    local: 'nothing' as const,
-    large: false,
-    extra: null,
-    peer,
-    recoveryCut: null,
-  })),
+  ...peerCells
+    .flatMap((peer) =>
+      (peer.intent === 'move' && peer.cut === 'before install' && peer.action === 'complete'
+        ? ([null, 'before publication', 'after publication'] as const)
+        : ([null] as const)
+      ).map((secondCut) => ({ ...peer, secondCut }))
+    )
+    .map((peer) => ({
+      intent: peer.intent,
+      mode: peer.mode,
+      checkpoint: 'install' as const,
+      event: 'update' as const,
+      local: 'nothing' as const,
+      large: false,
+      extra: null,
+      peer,
+      recoveryCut: null,
+    })),
   ...recoveryCutCells.map((recoveryCut) => ({
     intent: 'move' as const,
     mode: recoveryCut.mode,
@@ -259,7 +266,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
 ]) {
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}${checkpoint === 'move' ? ' at the move boundary' : ''}${large ? ' above the eager read limit' : ''}${extra ? ` (${extra})` : ''}`
   const cell = peer
-    ? `peer recovery ${mode} ${intent} ${peer.cut} / ${peer.action}`
+    ? `peer recovery ${mode} ${intent} ${peer.cut} / ${peer.action}${peer.secondCut ? ` / second cut ${peer.secondCut}` : ''}`
     : recoveryCut
       ? `current-head recovery ${mode} ${recoveryCut.boundary} / ${recoveryCut.location} ${recoveryCut.action}`
       : name
@@ -272,7 +279,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       intent === 'installed update' ||
       intent === 'move' ||
       intent === 'rename')
-  it(
+  // BUG: B's installed bytes can outlive its rolled-back publication. Both
+  // ledgers then remain behind the live head even after A returns.
+  const test = peer?.secondCut === 'before publication' ? it.fails : it
+  test(
     cell,
     async () => {
       const scheduler = new SimScheduler(1)
@@ -351,6 +361,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         return client
       }
       let peerState = new DurableStateStore(scheduler)
+      let interruptPublication = false
+      let publicationInterrupted = false
       const queue = peerEffectQueue()
       let inTurn = false
       // Convert nested acquisition into a test failure instead of leaving stop waiting forever.
@@ -381,7 +393,17 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           : {}),
         withEffectTurn,
         lookup: (key) => lookupPublication(fs, other(), key, peer !== null),
-        record: (tx, publication) => savePublication(fs, tx, publication),
+        record: async (tx, publication) => {
+          if (connection === 'B' && interruptPublication && !publicationInterrupted) {
+            publicationInterrupted = true
+            if (peer?.secondCut === 'before publication') {
+              scheduler.crash()
+              throw new Error('interrupted before peer publication')
+            }
+            tx.afterCommit?.(() => scheduler.crash())
+          }
+          await savePublication(fs, tx, publication)
+        },
       })
       const peerPublications: PeerPublications | undefined =
         extra === 'ordinary peer delete'
@@ -777,7 +799,22 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               intent === 'removal' &&
               peer.cut === 'after capture' &&
               (peer.action === 'update' || peer.action === 'move on')
-            if (!captureSupersededWhileStopped) await syncPeer()
+            if (peer.secondCut) {
+              interruptPublication = true
+              await expect(syncPeer()).rejects.toThrow(
+                /interrupted before peer publication|abandoned epoch/
+              )
+              expect(publicationInterrupted).toBe(true)
+              expect(scheduler.epoch).toBe(2)
+              fs = fs.reopen()
+              state = state.reopen()
+              peerState = peerState.reopen()
+              expect(await state.byFileId(id)).toMatchObject({ versionId: original.version_id })
+              expect((await lookupPublication(fs, peerState, { fileId: id }, true)).status).toBe(
+                peer.secondCut === 'after publication' ? 'published' : 'none'
+              )
+              await syncPeer()
+            } else if (!captureSupersededWhileStopped) await syncPeer()
             if (peer.action !== 'complete') {
               const version =
                 intent === 'removal' && peer.action !== 'delete'
@@ -800,7 +837,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
                   .map(([, body]) => body)
               ).toContainEqual(bytes(base))
             if (head) {
-              expect.soft(observed, 'peer installed the chosen head before restart').toMatchObject({
+              const check = peer?.secondCut === 'before publication' ? expect : expect.soft
+              check(observed, 'peer installed the chosen head before restart').toMatchObject({
                 versionId: head.version_id,
                 wirePath: head.path,
               })
