@@ -999,6 +999,10 @@ export class Puller {
           continue
         }
         const moveTarget = record.movedObject?.target ?? record.paths[0]
+        const unprovenStagedSource =
+          identity === undefined &&
+          row?.version_id === record.incoming?.versionId &&
+          record.artifacts.some(({ kind }) => kind === 'stage')
         // Two public names on a host without identity are ambiguous even
         // when they have equal content. Keep the source in a visible copy.
         const recreatedSource =
@@ -1008,7 +1012,7 @@ export class Puller {
           caseKey(path) !== caseKey(moveTarget) &&
           (identity !== undefined && record.movedObject
             ? identity !== record.movedObject.identity
-            : (await this.fs.stat(moveTarget)) !== null)
+            : unprovenStagedSource || (await this.fs.stat(moveTarget)) !== null)
         if (!recreatedSource && row?.sha === proof.sha && row.size === proof.size) continue
         // A recreated destination can match an old version byte for byte
         // without belonging to the ledger. Preserve it when placing the head

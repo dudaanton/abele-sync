@@ -156,6 +156,18 @@ const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
 )
 
 const cells = [
+  ...(['unproven staged source', 'unproven staged source peer'] as const).map(
+    (extra) =>
+      ({
+        intent: 'move',
+        mode: 'streamed',
+        event: 'unchanged',
+        local: 'nothing',
+        checkpoint: 'install',
+        large: false,
+        extra,
+      }) as const
+  ),
   {
     intent: 'update',
     mode: 'streamed',
@@ -310,7 +322,12 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const directory = excludeBoth ? 'Private/' : peer?.action === 'depart' ? 'Shared/' : ''
       const settings = selectiveDefaults()
       const path = directory + 'file.bin'
-      const beforeMove = local === 'recreate before move'
+      const unprovenSource = extra?.startsWith('unproven staged source')
+      const beforeMove = local === 'recreate before move' || unprovenSource
+      const hostFs = () =>
+        unprovenSource
+          ? (Object.create(fs, { fileIdentity: { value: undefined } }) as MemoryStreamingFS)
+          : fs
       const movesSource = intent === 'move' || intent === 'rename'
       const target = movesSource ? directory + 'target.bin' : path
       const moved = 'moved.bin'
@@ -407,6 +424,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
         // B can read A's capture claim before or after bytes enter retention.
         ...(extra === 'coordinated recovery' ||
+        extra === 'unproven staged source peer' ||
         (peer &&
           (intent === 'eviction' ||
             (intent === 'move' && peer.cut.endsWith('install')) ||
@@ -444,7 +462,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         if (!peerPublications) return
         const peer = new SyncEngine({
           client: makeClient(peerToken, 'B'),
-          fs,
+          fs: hostFs(),
           state: peerState,
           selective: selectiveDefaults(),
           deleteGuard: false,
@@ -461,7 +479,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const open = (client = makeClient(peerToken)) =>
         new SyncEngine({
           client,
-          fs,
+          fs: hostFs(),
           state,
           // A same-content rename needs no download. Vary the download mode on
           // restart, when later remote events may require new bytes.
@@ -718,7 +736,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         await engine.stop()
         fs = fs.reopen()
         state = state.reopen()
-        if (extra === 'coordinated recovery') peerState = peerState.reopen()
+        if (extra === 'coordinated recovery' || unprovenSource) peerState = peerState.reopen()
         const key = `pull-write:${id}`
         if (excludeBoth) {
           expect(await fs.read(path)).toEqual(bytes(base))
@@ -966,6 +984,24 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
           } else expect(await fs.read(beforeMove ? path : target)).toEqual(bytes(base))
           if (movesSource) expect(await fs.stat(beforeMove ? target : path)).toBeNull()
+          if (unprovenSource) {
+            expect(recorded.stageId).toBeDefined()
+            expect(recorded.sourceIdentity).toBeUndefined()
+            engine = open()
+            for (let round = 0; round < 4; round++) await engine.sync()
+            expect(await state.byFileId(id)).toMatchObject({ versionId: interrupted.version_id })
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            expect(
+              [...fs.snapshot()]
+                .filter(([name]) => !name.startsWith('.abele-sync/'))
+                .map(([, content]) => content)
+            ).toContainEqual(bytes(base))
+            expect(await currentHeadOwners(state)).toEqual(new Map())
+            expect(await state.getMeta(key)).toBeNull()
+            expect(fs.stages.size).toBe(0)
+            expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+            return
+          }
           if (extra?.startsWith('delete')) {
             expect(recorded.moveCompleted).toBe(true)
             await fs.remove(target)
