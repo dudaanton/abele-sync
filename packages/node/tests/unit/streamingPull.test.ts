@@ -178,8 +178,8 @@ for (const phase of ['download', 'seal', 'move', 'publish'] as const) {
       expect((await restarted.fingerprint('new.bin')).sha).toBe(sha)
       expect((await state.byFileId('f'))?.versionId).toBe('v')
       expect(await state.getMeta('pull-write:f')).toBeNull()
-      if (phase === 'download') expect(offsets).toEqual([0, 1024 * 1024, 0, 1024 * 1024])
-      if (phase === 'publish') expect(offsets.length).toBe(readBeforeRecovery)
+      if (phase === 'download') expect(offsets).toEqual([0, 1024 * 1024, 1024 * 1024])
+      else expect(offsets.length).toBe(readBeforeRecovery)
       expect((await scan(restarted, state, { excluded: () => false })).dirty.size).toBe(0)
     } finally {
       await rm(root, { recursive: true, force: true })

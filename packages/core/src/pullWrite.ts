@@ -552,6 +552,47 @@ export class PendingPullWrites {
     await tx.setMeta?.(keyFor(fileId), null)
   }
 
+  async resumeCurrentHeadStage(change: ChangeItem, revision: string): Promise<void> {
+    if (!this.fs?.reopenStage) return
+    await transact(this.state, async (tx) => {
+      if ((await currentHeadOwners(tx)).get(change.file_id) !== revision) return
+      const current = new PendingPullWrites(tx)
+      const pending = await current.read(change.file_id, true)
+      if (
+        !pending?.compatibilityHandoff ||
+        !pending.stageId ||
+        pending.versionId !== change.version_id ||
+        pending.wirePath !== change.path ||
+        pending.sha !== change.sha ||
+        pending.size !== change.size ||
+        pending.mtime !== change.mtime ||
+        !sameEntry(pending.base, await tx.byFileId(change.file_id))
+      )
+        return
+      const { compatibilityHandoff: _, ...resumable } = pending
+      await tx.setMeta?.(keyFor(change.file_id), JSON.stringify(resumable))
+    })
+  }
+
+  async retireSupersededHandoff(change: ChangeItem, revision: string): Promise<void> {
+    const retired = await transact(this.state, async (tx) => {
+      if ((await currentHeadOwners(tx)).get(change.file_id) !== revision) return false
+      const saved = await new PendingPullWrites(tx).read(change.file_id, true)
+      if (
+        !saved?.compatibilityHandoff ||
+        saved.format !== 2 ||
+        saved.versionId === change.version_id
+      )
+        return false
+      await this.retireCompatibilityHandoff(tx, change.file_id)
+      return true
+    })
+    if (retired) {
+      await this.recoverCleanup(false)
+      await this.flushCleanup()
+    }
+  }
+
   /** Private byte cleanup (also used by cache eviction, which keeps its decision).
    * Retire bytes before their ownership record. An interrupted retirement is
    * resumed, never interpreted as permission to install or fetch the old stage. */

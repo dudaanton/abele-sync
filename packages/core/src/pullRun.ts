@@ -708,6 +708,8 @@ export class Puller {
     }[] = []
     for (const row of items) {
       const change = asCreate(row)
+      const owner = this.recoveryOwners.get(row.file_id)
+      if (owner) await this.placer.pending.retireSupersededHandoff(change, owner)
       const adopted = await this.adoptedMoveRevision(change.file_id, generation)
       if (adopted) {
         captures.push({ change, fileId: change.file_id, revision: adopted, adoptedMove: true })
@@ -758,9 +760,10 @@ export class Puller {
         const predecessor = await this.replacementCapture(change, generation)
         if (predecessor && ids.has(predecessor.fileId) && !selected.has(predecessor.fileId))
           captures.push({ change, fileId: predecessor.fileId, revision: predecessor.revision })
-        else if (await this.preserveRecoveryEdits(row.file_id, row, generation))
+        else if (await this.preserveRecoveryEdits(row.file_id, row, generation)) {
+          if (owner) await this.placer.pending.resumeCurrentHeadStage(change, owner)
           changes.push(change)
-        else this.hold(change)
+        } else this.hold(change)
       }
     }
     let clearedAbsentHold = false
@@ -857,6 +860,10 @@ export class Puller {
         }
       }
       await this.finishCurrentHeadOwners(selected, generation)
+      if (this.recoveryOwners.size) {
+        await this.placer.pending.recoverCleanup(false)
+        await this.placer.pending.flushCleanup()
+      }
       if (items.length || changes.length || clearedAbsentHold) await this.save()
     } finally {
       this.currentHeadPlacement = false
@@ -926,14 +933,25 @@ export class Puller {
           throw new ConflictCopyError(error.message)
         })
         if (!proof) continue
-        if (
+        const movedBaseline =
           record.generation === generation &&
           identity !== undefined &&
           record.movedObject?.target === path &&
           record.movedObject.identity === identity &&
           (record.baseline?.versionId === base?.versionId || (!row && !base)) &&
           record.baseline?.sha === proof.sha &&
-          record.baseline.size === proof.size &&
+          record.baseline.size === proof.size
+        if (movedBaseline) {
+          // A matching stage still needs the old base at its destination.
+          if (
+            row?.version_id === record.incoming?.versionId &&
+            row?.path === path &&
+            record.artifacts.some(({ kind }) => kind === 'stage')
+          )
+            continue
+        }
+        if (
+          movedBaseline &&
           (!row ||
             row.sha !== proof.sha ||
             row.size !== proof.size ||

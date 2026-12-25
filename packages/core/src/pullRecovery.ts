@@ -461,9 +461,9 @@ async function recoverPullWrites(
           })
           owners.set(fileId, revision)
           await saveCurrentHeadOwners(tx, owners)
-          if (intent.format === undefined && intent.from !== null) {
-            // The released scanner needs this record until the handoff settles.
-            // Current recovery uses the reconciliation record to select the head.
+          if (intent.stageId || (intent.format === undefined && intent.from !== null)) {
+            // Keep a resumable stage and the released scanner's move guard.
+            // Neither authorizes placement before current-head selection.
             await tx.setMeta(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
           } else {
             await placer.pending.publishCleanup(tx, change, true, 'retain')
