@@ -331,6 +331,7 @@ async function trial(
           expected: new ExpectedWrites(),
           filter: { excluded: () => false },
           dirty: new Set(),
+          ...(mode === 'staged' ? { prefetchBytes: 0 } : {}),
         })
         expect(report.currentHeadUnavailable).toBeUndefined()
       }
@@ -424,51 +425,61 @@ ${JSON.stringify({ mutationEvidence, requests, openedVersions, disk, head, heads
 }
 
 const pointsPerShard = 16
-const withdrawnMoveCurrentHead = () => trial('withdrawn move', 'buffered', 'moved', undefined, true)
-
-let withdrawnMovePoints: Promise<string[]> | undefined
-it('discovers current-head cuts for an interrupted withdrawn move', async () => {
-  const points = await (withdrawnMovePoints ??= withdrawnMoveCurrentHead())
-  expect(points).toContain('remote.manifest#1')
-  expect(points).toContain('state.commit#1')
-  expect(points).toContain('remote.version#1')
-  for (const point of points) {
-    try {
-      await trial('withdrawn move', 'buffered', 'moved', undefined, true, point)
-    } catch (error) {
-      throw new Error(`withdrawn move did not settle after ${point}: ${String(error)}`, {
-        cause: error,
-      })
-    }
-  }
-  if (process.env.PULL_RECOVERY_MATRIX_COUNTS === '1')
-    console.info(`withdrawn move current-head restart cuts: ${points.length}`)
-}, 120_000)
 const shardCount = 32
 // Withdrawn buffered move: 257 observed current-head cuts, crossed with two
 // locations and three mutations (1,542 cells). This trace includes the handoff,
 // manifest verification, retention, current body fetch, placement and cleanup.
+// Prepared buffered create: 189 observed cuts (1,134 cells), including
+// receipt retirement and conditional publication of the current body.
+// Prepared staged create: 196 observed cuts (1,176 cells), including
+// private stage cleanup and streamed publication.
 // The historical replay matrix still runs below.
-for (let shard = 0; shard < shardCount; shard++) {
-  it(`current-head withdrawn move mutations shard ${shard + 1}`, async ({ skip }) => {
-    const points = await (withdrawnMovePoints ??= withdrawnMoveCurrentHead())
-    expect(points.length).toBeLessThanOrEqual(pointsPerShard * shardCount)
-    const batch = points.slice(shard * pointsPerShard, (shard + 1) * pointsPerShard)
-    if (!batch.length) return skip()
-    const failures: string[] = []
-    for (const point of batch) {
-      for (const location of locations) {
-        for (const action of actions) {
-          try {
-            await trial('withdrawn move', 'buffered', 'moved', { point, location, action }, true)
-          } catch (error) {
-            failures.push(`${point} ${location} ${action}: ${String(error)}`)
+for (const [kind, mode, start] of [
+  ['withdrawn move', 'buffered', 'moved'],
+  ['create', 'buffered', 'prepared'],
+  ['create', 'staged', 'prepared'],
+] as const) {
+  const scenario = `${kind} ${mode} ${start}`
+  let baseline: Promise<string[]> | undefined
+  const trace = () => (baseline ??= trial(kind, mode, start, undefined, true))
+  it(`discovers current-head cuts for ${scenario}`, async () => {
+    const points = await trace()
+    expect(points).toContain('remote.manifest#1')
+    expect(points).toContain('state.commit#1')
+    expect(points).toContain('remote.version#1')
+    for (const point of points) {
+      try {
+        await trial(kind, mode, start, undefined, true, point)
+      } catch (error) {
+        throw new Error(`${scenario} did not settle after ${point}: ${String(error)}`, {
+          cause: error,
+        })
+      }
+    }
+    if (process.env.PULL_RECOVERY_MATRIX_COUNTS === '1')
+      console.info(`${scenario} current-head restart cuts: ${points.length}`)
+  }, 120_000)
+  for (let shard = 0; shard < shardCount; shard++) {
+    it(`current-head ${scenario} mutations shard ${shard + 1}`, async ({ skip }) => {
+      const points = await trace()
+      expect(points.length).toBeLessThanOrEqual(pointsPerShard * shardCount)
+      const batch = points.slice(shard * pointsPerShard, (shard + 1) * pointsPerShard)
+      if (!batch.length) return skip()
+      const failures: string[] = []
+      for (const point of batch) {
+        for (const location of locations) {
+          for (const action of actions) {
+            try {
+              await trial(kind, mode, start, { point, location, action }, true)
+            } catch (error) {
+              failures.push(`${point} ${location} ${action}: ${String(error)}`)
+            }
           }
         }
       }
-    }
-    expect(failures).toEqual([])
-  }, 120_000)
+      expect(failures).toEqual([])
+    }, 120_000)
+  }
 }
 for (const kind of Object.keys(starts) as Kind[]) {
   for (const mode of modes) {
