@@ -11,6 +11,7 @@ import {
   type EngineClient,
 } from '../../src/index.js'
 import { PendingPullWrites } from '../../src/pullWrite.js'
+import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 import { captureRemoval, recoverRemovals } from '../../src/removalRetention.js'
 import { FileRetries } from '../../src/fileRetry.js'
 import { DurableStateStore } from './durableState.js'
@@ -49,7 +50,8 @@ async function trial(
   mode: Mode,
   start: Start,
   mutation?: Mutation,
-  currentHead = false
+  currentHead = false,
+  crashAt?: string
 ) {
   const schedule = new SimScheduler(1)
   let fs = new MemoryStreamingFS(schedule)
@@ -315,9 +317,10 @@ async function trial(
       await fs.editInPlace(name, local, schedule.now())
     }
   }
-  try {
+  const recover = async () => {
     if (kind === 'delete') await recoverRemovals(fs, state)
     else {
+      if (currentHead) await recoverRemovals(fs, state, { now: schedule.now })
       const retries = new FileRetries(state, schedule.now, () => {})
       await recoverPendingPullWrites(fs, state, [base.fileId], client, {
         retries,
@@ -330,19 +333,40 @@ async function trial(
           dirty: new Set(),
         })
         expect(report.currentHeadUnavailable).toBeUndefined()
-        expect(openedVersions).toEqual([current.version_id])
       }
+    }
+  }
+  try {
+    schedule.cut = crashAt
+    await recover()
+  } catch (error) {
+    if (!crashAt || schedule.epoch !== 1 || !points.includes(crashAt)) throw error
+    schedule.cut = undefined
+    schedule.hook = undefined
+    fs = fs.reopen()
+    state = state.reopen()
+    for (let cycle = 0; cycle < 3; cycle++) {
+      schedule.time += 300_001
+      await recover()
+      if ((await state.byFileId(current.file_id))?.versionId === current.version_id) break
     }
   } finally {
     schedule.hook = undefined
   }
+  if (crashAt) expect(schedule.epoch).toBe(1)
   if (currentHead && !mutation) {
+    if (!crashAt) expect(openedVersions).toEqual([current.version_id])
+    expect(openedVersions.every((version) => version === current.version_id)).toBe(true)
     expect(await state.byFileId(current.file_id)).toMatchObject({
       versionId: current.version_id,
       path: current.path,
     })
     expect(await fs.read(current.path)).toEqual(blobs.get(current.sha!))
     expect(await state.metadataKeys('pull-write:')).toEqual([])
+    expect(await currentHeadOwners(state)).toEqual(new Map())
+    expect(await lookupReconciliation([state], { fileId: current.file_id })).toEqual({
+      status: 'none',
+    })
     expect(fs.stages.size).toBe(0)
     expect(commits).toEqual([])
   }
@@ -405,7 +429,18 @@ it('discovers current-head cuts for an interrupted withdrawn move', async () => 
   expect(points).toContain('remote.manifest#1')
   expect(points).toContain('state.commit#1')
   expect(points).toContain('remote.version#1')
-})
+  for (const point of points) {
+    try {
+      await trial('withdrawn move', 'buffered', 'moved', undefined, true, point)
+    } catch (error) {
+      throw new Error(`withdrawn move did not settle after ${point}: ${String(error)}`, {
+        cause: error,
+      })
+    }
+  }
+  if (process.env.PULL_RECOVERY_MATRIX_COUNTS === '1')
+    console.info(`withdrawn move current-head restart cuts: ${points.length}`)
+}, 120_000)
 const shardCount = 32
 for (const kind of Object.keys(starts) as Kind[]) {
   for (const mode of modes) {
