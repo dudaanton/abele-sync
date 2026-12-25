@@ -116,14 +116,9 @@ export async function keepCopy(
           )
             continue
         } else await downloadToStage(from, stage, content, new TransferBudget())
-      } catch (error) {
-        if (!withTurn) await stage.discard()
-        throw error
       } finally {
-        if (withTurn) {
-          await stage.discard()
-          await turn!.state.setMeta?.('pull-private:' + stage.id, null)
-        }
+        await stage.discard()
+        if (withTurn) await turn!.state.setMeta?.('pull-private:' + stage.id, null)
       }
     } else {
       if (content.size > MAX_TEXT_BYTES)
