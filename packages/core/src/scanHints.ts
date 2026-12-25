@@ -2,6 +2,7 @@ import { freshFingerprintFile, type FileInfo, type FileSystem } from './fs.js'
 import { sha256 } from './hash.js'
 import type { StateStore } from './state.js'
 
+export const pullRecheckPrefix = 'pull-recheck:'
 export const scanHintKey = (path: string) => `scan-hint:${encodeURIComponent(path)}`
 export async function scanHintEpoch(state: StateStore): Promise<string> {
   return JSON.stringify([

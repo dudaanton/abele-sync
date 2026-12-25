@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { scan } from '../../src/scanner.js'
 import { AbeleError } from '@abele/sync-protocol'
 import {
   MemoryFileSystem,
@@ -279,6 +280,18 @@ describe('normal-pull recovery before engine activation', () => {
     // Return the moved bytes to the tracked path, including any local edit.
     const kept = 'old.bin'
     expect(await fs.read(kept)).toEqual(here)
+    if (noIdentity) {
+      expect((await scan(fs, state, { excluded: () => false })).ops).toEqual([
+        {
+          op: 'modify',
+          file_id: base.fileId,
+          base_version_id: base.versionId,
+          sha: await sha256(here),
+          size: here.length,
+          mtime: base.mtime,
+        },
+      ])
+    }
     expect(await fs.stat('new.bin')).toBeNull()
   })
   it.each(['edited', 'touched', 'its own move'] as const)(

@@ -208,14 +208,7 @@ export class PullPlacer {
           (await this.fs.stat(pending.target)) !== null)
       )
         return false
-      if (
-        pending.sourceIdentity !== undefined &&
-        pending.from !== null &&
-        (await this.fs.stat(pending.from)) === null &&
-        (await this.fs.stat(pending.target)) !== null &&
-        (await this.fs.fileIdentity?.(pending.target)) !== pending.sourceIdentity
-      )
-        return false
+      if (pending.from !== null && (await this.fs.stat(pending.from)) === null) return false
       // Once the planned result is absent or edited, the intent cannot authorize a later save.
       await this.pending.clear(change.file_id)
       return false
@@ -650,13 +643,11 @@ export class PullPlacer {
       if (!replayAuthority(change.file_id, pending.base, entry, occupant)) return false
       // Only adoption can settle an interrupted same-content rename whose
       // source is gone. Keep its exact intent while ownership is uncertain.
-      if (
-        this.opts.peerPublications &&
-        isUnreceiptedMove(pending) &&
-        (beforeFrom === null || firstTarget !== null)
-      )
+      if (this.opts.peerPublications && isUnreceiptedMove(pending) && firstTarget !== null)
         return false
     }
+    const recoveringAbsence =
+      pending !== null && from !== null && beforeFrom === null && firstTarget === null
     if (pending?.stageId) {
       // A saved private stage cannot be replaced by a fresh buffered write or
       // by equal-byte adoption. Nor does it prove that a present source is still
@@ -1026,6 +1017,8 @@ export class PullPlacer {
         )
           return refuse()
         const have = await this.fs.stat(target)
+        if (recoveringAbsence && (have !== null || (await this.fs.stat(from!)) !== null))
+          return false
         const current =
           entry !== null &&
           entry.sha === sha &&
@@ -1212,7 +1205,17 @@ export class PullPlacer {
         await recordStage(id)
       })
     let stage: AtomicStage
-    if (pending?.stageId !== undefined) {
+    if (
+      pending?.stageId !== undefined &&
+      from !== null &&
+      beforeFrom === null &&
+      beforeTarget === null
+    ) {
+      // The old stage was prepared against the moved base. Publish through a
+      // fresh stage whose host-side expectation is destination absence.
+      await discardPullStage(this.fs, pending.stageId)
+      stage = await allocate()
+    } else if (pending?.stageId !== undefined) {
       try {
         stage = await this.fs.reopenStage!(pending.stageId)
       } catch (error) {

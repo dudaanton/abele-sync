@@ -14,7 +14,13 @@ import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, rememberedCollisions, wirePath as localToWire } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
-import { ScanDigests, scanHintEpoch, readScanHint, writeScanHint } from './scanHints.js'
+import {
+  ScanDigests,
+  pullRecheckPrefix,
+  scanHintEpoch,
+  readScanHint,
+  writeScanHint,
+} from './scanHints.js'
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
@@ -474,6 +480,17 @@ export async function scan(
   checkCancellation(opts.signal)
   const hash = opts.hash ?? sha256
   const hintEpoch = opts.persistHints ? await scanHintEpoch(state) : ''
+  const pullRechecks = new Map<string, string>()
+  for (const key of (await state.metadataKeys?.(pullRecheckPrefix)) ?? []) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    const id = key.slice(pullRecheckPrefix.length)
+    const row = await state.byFileId(id)
+    const saved = await state.getMeta?.(key)
+    if (row && saved === JSON.stringify({ path: row.path, versionId: row.versionId }))
+      pullRechecks.set(row.wirePath, key)
+    else if (!opts.readOnly) await state.setMeta?.(key, null)
+  }
   const skipped: SkippedPath[] = []
   const skip = (path: string, reason: string): void => {
     skipped.push({ path, reason })
@@ -632,8 +649,10 @@ export async function scan(
       collisions.push({ path: info.path, wirePath, with: twin })
       continue
     }
+    const pullRecheck = pullRechecks.get(wirePath)
     if (
       entry &&
+      !pullRecheck &&
       !opts.retries?.has(wirePath, 'scan') &&
       known === undefined &&
       !revalidate.has(wirePath) &&
@@ -655,6 +674,7 @@ export async function scan(
     let readNow = false
     try {
       const hint =
+        !pullRecheck &&
         !recreatedPaths.has(wirePath) &&
         opts.persistHints &&
         !opts.retries?.has(wirePath, 'scan') &&
@@ -663,7 +683,7 @@ export async function scan(
         !(typeof opts.revalidate === 'number' && revalidate.has(wirePath))
           ? await readScanHint(state, info, hintEpoch)
           : null
-      if (known !== undefined) {
+      if (known !== undefined && !pullRecheck) {
         sha = known
         contentVerified = opts.known?.verified?.has(wirePath) === true
       } else if (hint !== null) {
@@ -671,6 +691,7 @@ export async function scan(
         contentVerified = true
       } else {
         const whole =
+          pullRecheck !== undefined ||
           opts.revalidate === 'all' ||
           (!entry && goneSizes.has(info.size) && info.size <= EAGER_READ_CAP)
         readNow = whole || !fs.fingerprint
@@ -702,6 +723,8 @@ export async function scan(
     }
     await opts.retries?.succeeded(wirePath, 'scan')
     if (contentVerified) verified.add(wirePath)
+    if (pullRecheck && sha === entry?.sha && !opts.readOnly)
+      await state.setMeta?.(pullRecheck, null)
     hashes.set(wirePath, sha)
     diskPaths.set(wirePath, info.path)
     infos.set(wirePath, info)

@@ -9,6 +9,7 @@ import {
   V2EngineClient,
   decodePullIntent,
   pull,
+  peerEffectQueue,
   recoverPendingPullWrites,
   selectiveDefaults,
 } from '../../src/index.js'
@@ -17,6 +18,8 @@ import { sha256 } from '../../src/hash.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
 import { simServer } from './server.js'
+import { lookupPublication, savePublication } from './peerHost.js'
+import type { PeerPublications } from '../../src/peerPublications.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
@@ -55,6 +58,15 @@ const moveCells = (['move', 'rename'] as const).flatMap((intent) =>
   )
 )
 const moveCheckpoints = [
+  {
+    intent: 'move',
+    mode: 'buffered',
+    event: 'update',
+    local: 'edit',
+    large: false,
+    extra: 'delete',
+  } as const,
+
   ...moveCells
     .filter(
       ({ intent, mode, local }) =>
@@ -91,9 +103,33 @@ const moveCheckpoints = [
   ),
 ]
 
+const secondAbsenceCuts = (['buffered', 'streamed'] as const).map(
+  (mode) =>
+    ({
+      intent: 'move',
+      mode,
+      event: 'update',
+      local: 'edit',
+      large: false,
+      extra: 'delete restart',
+    }) as const
+)
+const absenceSaves = secondAbsenceCuts.map((cell) => ({
+  ...cell,
+  extra: 'delete save' as const,
+}))
+const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
+  (['delete peer', 'delete peer restart'] as const).map((extra) => ({ ...cell, extra }))
+)
+
 const cells = [
   ...installationCells,
-  ...moveCheckpoints.map((cell) => ({ ...cell, checkpoint: 'move' as const })),
+  ...[...moveCheckpoints, ...secondAbsenceCuts, ...peerAbsenceCuts, ...absenceSaves].map(
+    (cell) => ({
+      ...cell,
+      checkpoint: 'move' as const,
+    })
+  ),
 ]
 
 for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
@@ -139,6 +175,30 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
         }
         return client
       }
+      let peerState = new DurableStateStore(scheduler)
+      const withEffectTurn = peerEffectQueue()
+      const port = (other: () => DurableStateStore): PeerPublications => ({
+        withEffectTurn,
+        lookup: (key) => lookupPublication(fs, other(), key),
+        record: (tx, publication) => savePublication(fs, tx, publication),
+      })
+      const peerPublications = extra?.includes('peer') ? port(() => peerState) : undefined
+      const syncPeer = async () => {
+        if (!peerPublications) return
+        const peer = new SyncEngine({
+          client: makeClient(),
+          fs,
+          state: peerState,
+          selective: selectiveDefaults(),
+          deleteGuard: false,
+          peerPublications: port(() => state),
+        })
+        try {
+          await peer.sync()
+        } finally {
+          await peer.stop()
+        }
+      }
       const open = (client = makeClient()) =>
         new SyncEngine({
           client,
@@ -150,6 +210,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
             mode === 'buffered' || (intent === 'rename' && scheduler.epoch === 0) ? 64 : 0,
           selective: selectiveDefaults(),
           deleteGuard: false,
+          peerPublications,
         })
       const initialClient = makeClient()
       let engine = open(initialClient)
@@ -176,6 +237,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
             mtime: scheduler.now(),
           })
         if (intent !== 'create') await engine.sync()
+        await syncPeer()
         const capturedIdentity =
           intent === 'removal' || intent === 'rename' || intent === 'eviction'
             ? await fs.fileIdentity(path)
@@ -218,7 +280,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           if (moving && beforeMove) crash()
           if (bufferedInstall && intent !== 'installed update' && intent !== 'removal') crash()
           const applied = await conditional(op)
-          if (applied && moving && checkpoint === 'move' && extra !== 'delete') crash()
+          if (applied && moving && checkpoint === 'move' && !extra?.startsWith('delete')) crash()
           if (bufferedInstall && applied && intent === 'installed update') crash()
           if (
             checkpoint === 'install' &&
@@ -269,6 +331,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
               dirty: new Set(),
               filter: { excluded: () => false },
               prefetchBytes: mode === 'streamed' ? 0 : 64,
+              peerPublications,
             })
           ).rejects.toThrow(/interrupted before install|abandoned epoch/)
         } else if (intent === 'eviction') {
@@ -350,15 +413,87 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
             }
           } else expect(await fs.read(beforeMove ? path : target)).toEqual(bytes(base))
           if (movesSource) expect(await fs.stat(beforeMove ? target : path)).toBeNull()
-          if (extra === 'delete') {
+          if (extra?.startsWith('delete')) {
             expect(recorded.moveCompleted).toBe(true)
             await fs.remove(target)
+            peerState = peerState.reopen()
+            await syncPeer()
+            expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+            if (extra === 'delete save') {
+              const save = () => fs.writeAtomic(target, bytes(edited), scheduler.now())
+              if (mode === 'buffered') {
+                const effect = fs.conditionalFile.bind(fs)
+                fs.conditionalFile = async (op) => {
+                  if (op.path === target && op.effect.kind === 'write') {
+                    expect(op.expected).toBeNull()
+                    await save()
+                  }
+                  return effect(op)
+                }
+              } else {
+                const begin = fs.beginAtomicWrite.bind(fs)
+                fs.beginAtomicWrite = async (...args) => {
+                  expect(args[2]).toBeNull()
+                  const stage = await begin(...args)
+                  const commit = stage.commit
+                  stage.commit = async (signal) => {
+                    await save()
+                    await commit(signal)
+                  }
+                  return stage
+                }
+              }
+              engine = open()
+              await engine.sync()
+              expect(await fs.read(target)).toEqual(bytes(edited))
+              expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+              return
+            }
+            if (extra?.endsWith('restart')) {
+              const interrupt = () => {
+                scheduler.crash()
+                throw new Error('interrupted during absence replay')
+              }
+              if (mode === 'buffered') {
+                const effect = fs.conditionalFile.bind(fs)
+                fs.conditionalFile = async (op) => {
+                  if (op.path === target && op.effect.kind === 'write') interrupt()
+                  return effect(op)
+                }
+              } else {
+                const begin = fs.beginAtomicWrite.bind(fs)
+                fs.beginAtomicWrite = async (...args) => {
+                  const stage = await begin(...args)
+                  stage.commit = async () => interrupt()
+                  return stage
+                }
+              }
+              engine = open()
+              await expect(engine.sync()).rejects.toThrow(
+                /interrupted during absence replay|abandoned epoch/
+              )
+              expect(scheduler.epoch).toBe(2)
+              await engine.stop()
+              fs = fs.reopen()
+              state = state.reopen()
+              peerState = peerState.reopen()
+              expect(await state.getMeta(key)).not.toBeNull()
+            }
             engine = open()
+            const recovery = await engine.sync()
+            expect(recovery.pull.held.filter((change) => change.op === 'delete')).toEqual([])
+            expect(
+              recovery.secondPull?.held.filter((change) => change.op === 'delete') ?? []
+            ).toEqual([])
+            expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            await syncPeer()
+            await fs.remove(target)
             await engine.sync()
             expect(sent).toContainEqual({
               op: 'delete',
               file_id: id,
-              base_version_id: original.version_id,
+              base_version_id: interrupted.version_id,
             })
             expect(await state.getMeta(key)).toBeNull()
             expect(fs.stages.size).toBe(0)

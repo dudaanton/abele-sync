@@ -16,10 +16,13 @@ import { pathRefusal } from './placementRefusal.js'
 import type { EngineClient } from './engineClient.js'
 import { hasStoredDirectoryRefusals } from './v2Directories.js'
 
+export type PullRollback = Pick<StateEntry, 'sha' | 'size' | 'mtime'> & { identity?: string }
+
 /** Intent saved before a pull touches the disk, retired atomically with its ledger update. */
 interface PendingPullWrite {
   sourceIdentity?: string
   moveCompleted?: true
+  rollback?: PullRollback
   heldOrder?: number
   retiring?: boolean
   seq?: number
@@ -155,14 +158,18 @@ export class PendingPullWrites {
     await this.state.setMeta(keyFor(change.file_id), JSON.stringify(pending))
   }
 
-  async markMoveCompleted(change: ChangeItem, base: StateEntry | null): Promise<boolean> {
+  async markMoveCompleted(
+    change: ChangeItem,
+    base: StateEntry | null,
+    rollback?: PullRollback
+  ): Promise<boolean> {
     if (!this.state.getMeta || !this.state.setMeta) return true
     const pending = await this.matching(change, base)
     if (!pending?.from || pending.retiring || (await this.refused(change.file_id))) return false
-    if (!pending.moveCompleted)
+    if (!pending.moveCompleted || rollback !== undefined)
       await this.state.setMeta?.(
         keyFor(change.file_id),
-        JSON.stringify({ ...pending, moveCompleted: true })
+        JSON.stringify({ ...pending, moveCompleted: true, ...(rollback && { rollback }) })
       )
     return true
   }

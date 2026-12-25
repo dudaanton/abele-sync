@@ -370,6 +370,7 @@ export class SyncCycle {
           pendingFiles.add(entry.fileId)
         }
       await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
+        filter: this.filter,
         peerPublications: recoveryPeers,
         replay: peerPort ? { peers: peerPort, pending: pendingPullReplays } : undefined,
         log,
