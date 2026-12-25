@@ -9,7 +9,9 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const cells = (['update', 'move', 'create', 'removal', 'rename'] as const).flatMap((intent) =>
+const cells = (
+  ['update', 'move', 'create', 'removal', 'rename', 'installed update'] as const
+).flatMap((intent) =>
   (['buffered', 'streamed'] as const).flatMap((mode) =>
     remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
   )
@@ -22,6 +24,7 @@ const losesEqualRecreation = {
 }
 const createLosesEqualRecreation = ['update', 'replacement', 'withdrawal']
 const removalLosesEqualRecreation = ['update', 'withdrawal']
+const installedUpdateLosesEqualRecreation = ['update', 'withdrawal']
 const renameWithdrawalFailures = ['edit', 'recreate equal', 'recreate different']
 const moveFailures = {
   buffered: {
@@ -45,7 +48,11 @@ for (const { intent, mode, remote: event, local } of cells) {
           ? local === 'recreate equal' && removalLosesEqualRecreation.includes(event)
           : intent === 'rename'
             ? event === 'withdrawal' && renameWithdrawalFailures.includes(local)
-            : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
+            : intent === 'installed update'
+              ? local === 'recreate equal' && installedUpdateLosesEqualRecreation.includes(event)
+              : local !== 'nothing' &&
+                local !== 'delete' &&
+                moveFailures[mode][local].includes(event)
   const test = known ? it.fails : it
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   test(
@@ -144,14 +151,11 @@ for (const { intent, mode, remote: event, local } of cells) {
         }
         const conditional = fs.conditionalFile.bind(fs)
         fs.conditionalFile = async (op) => {
-          if (
-            intent !== 'removal' &&
-            mode === 'buffered' &&
-            op.path === target &&
-            op.effect.kind === 'write'
-          )
-            crash()
+          const bufferedInstall =
+            mode === 'buffered' && op.path === target && op.effect.kind === 'write'
+          if (bufferedInstall && intent !== 'installed update' && intent !== 'removal') crash()
           const applied = await conditional(op)
+          if (bufferedInstall && applied && intent === 'installed update') crash()
           if (
             intent === 'rename' &&
             applied &&
@@ -173,7 +177,13 @@ for (const { intent, mode, remote: event, local } of cells) {
         const begin = fs.beginAtomicWrite.bind(fs)
         fs.beginAtomicWrite = async (...args) => {
           const stage = await begin(...args)
-          if (mode === 'streamed' && event === 'withdrawal' && intent !== 'move') {
+          if (mode === 'streamed' && intent === 'installed update') {
+            const install = stage.commit
+            stage.commit = async (signal) => {
+              await install(signal)
+              crash()
+            }
+          } else if (mode === 'streamed' && event === 'withdrawal' && intent !== 'move') {
             const append = stage.append
             stage.append = async (offset, chunk, signal) => {
               await append(offset, chunk.subarray(0, 1), signal)
@@ -212,6 +222,14 @@ for (const { intent, mode, remote: event, local } of cells) {
           if (intent === 'create') {
             expect(recorded.base).toBeNull()
             expect(await fs.stat(target)).toBeNull()
+          } else if (intent === 'installed update') {
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            expect(await state.byFileId(id)).toMatchObject({ versionId: original.version_id })
+            if (recorded.stageId) {
+              expect(await (await fs.reopenStage(recorded.stageId)).installed?.()).toBe(true)
+            } else {
+              expect(await fs.installedFile(recorded.receiptId!, target, recorded.sha!)).toBe(true)
+            }
           } else expect(await fs.read(target)).toEqual(bytes(base))
           if (movesSource) expect(await fs.stat(path)).toBeNull()
         }
@@ -249,7 +267,13 @@ for (const { intent, mode, remote: event, local } of cells) {
         if (local === 'delete' || local.startsWith('recreate')) await fs.remove(target)
         if (local === 'edit' || local === 'recreate different')
           await fs.writeAtomic(target, bytes(edited), scheduler.now())
-        if (local === 'recreate equal') await fs.writeAtomic(target, bytes(base), 1)
+        const equal = intent === 'installed update' ? pending : base
+        if (local === 'recreate equal')
+          await fs.writeAtomic(
+            target,
+            bytes(equal),
+            intent === 'installed update' ? interrupted.mtime : 1
+          )
 
         engine = open()
         let held = 0
@@ -263,7 +287,7 @@ for (const { intent, mode, remote: event, local } of cells) {
         ).toEqual([])
         if (local === 'nothing') expect(sent).toEqual([])
         if (local === 'edit' || local.startsWith('recreate')) {
-          const expected = bytes(local === 'recreate equal' ? base : edited)
+          const expected = bytes(local === 'recreate equal' ? equal : edited)
           const bodies = []
           for (const [name, body] of fs.snapshot()) {
             if (
