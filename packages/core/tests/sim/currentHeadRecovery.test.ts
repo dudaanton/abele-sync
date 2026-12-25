@@ -198,14 +198,42 @@ for (const variant of cases) {
       withdrawn = interrupted.version_id
       const authoritativeHead = await reader.manifest()
       const privatePath = (path: string) => path.startsWith('.abele-sync/')
-      if (cut === 'none' || cut === 'restricted') {
+      if (
+        cut === 'none' ||
+        cut === 'restricted' ||
+        cut === 'published' ||
+        cut === 'adopted' ||
+        cut === 'released'
+      ) {
         const queue = peerEffectQueue()
-        let restrictedCut = false
+        let productionCut = false
+        const crash = () => {
+          if (productionCut) return
+          productionCut = true
+          clock.crash()
+        }
+        const head = authoritativeHead.items.find((row) => row.file_id === id)
         const run = async (side: 'A' | 'B') => {
           const state = side === 'A' ? a : b
           const other = side === 'A' ? b : a
           const disk = hostFiles()
           const client = new V2EngineClient(token, { fetch })
+          const transaction = state.transaction.bind(state)
+          if (side === 'A' && (cut === 'adopted' || cut === 'released')) {
+            state.transaction = (work) =>
+              transaction(async (tx) => {
+                const result = await work(tx)
+                if (productionCut) return result
+                const entry = await tx.byFileId(id)
+                if (
+                  (head ? entry?.versionId === head.version_id : entry === null) &&
+                  (cut === 'adopted' ||
+                    (await lookupReconciliation([tx], { fileId: id })).status === 'none')
+                )
+                  tx.afterCommit?.(crash)
+                return result
+              })
+          }
           const active = new SyncEngine({
             client,
             fs: disk,
@@ -221,39 +249,48 @@ for (const variant of cases) {
                 const found = await lookupReconciliation([other], key)
                 if (
                   cut === 'restricted' &&
-                  !restrictedCut &&
+                  !productionCut &&
                   side === 'B' &&
                   found.status === 'unresolved'
                 ) {
-                  restrictedCut = true
-                  clock.crash()
+                  crash()
                   throw new EpochError()
                 }
                 return found
               },
               lookup: (key) => lookupPublication(disk, other, key, true),
-              record: (tx, publication) => savePublication(disk, tx, publication),
+              record: async (tx, publication) => {
+                await savePublication(disk, tx, publication)
+                const publishedId =
+                  publication.status === 'published' ? publication.entry.fileId : publication.fileId
+                if (cut === 'published' && publishedId === id && !productionCut)
+                  tx.afterCommit?.(crash)
+              },
             },
           })
+          const epoch = clock.epoch
           try {
             await active.sync()
+          } catch (error) {
+            if (!(error instanceof EpochError) || clock.epoch === epoch) throw error
           } finally {
             await active.stop()
+            state.transaction = transaction
           }
+          if (clock.epoch !== epoch) {
+            ;[fs, a, b] = [fs.reopen(), a.reopen(), b.reopen()]
+            return true
+          }
+          return false
         }
-        if (cut === 'restricted') {
-          await expect(run('B')).rejects.toThrow('abandoned epoch')
-          expect(restrictedCut).toBe(true)
-          ;[fs, a, b] = [fs.reopen(), a.reopen(), b.reopen()]
-        }
-        await run('B')
+        if (await run('B')) await run('B')
         expect(await a.byFileId(id)).toEqual(base)
         for (let attempt = 0; attempt < 4; attempt++) {
           clock.time += 300_001
           await run('A')
           await run('B')
         }
-        const head = authoritativeHead.items.find((row) => row.file_id === id)
+        expect(productionCut).toBe(cut !== 'none')
         if (head) {
           expect(await a.byFileId(id)).toMatchObject({ versionId: head.version_id })
           expect(await b.byFileId(id)).toMatchObject({ versionId: head.version_id })
@@ -285,7 +322,7 @@ for (const variant of cases) {
       let ownerResumed = false
       const boundary = async (name: (typeof cuts)[number]) => {
         trace.push({ name, ownerResumed, disk: await fs.traceSnapshot() })
-        if (name === cut && !cutFired) {
+        if (String(name) === cut && !cutFired) {
           cutFired = true
           clock.crash()
           clock.fence(clock.epoch - 1)
