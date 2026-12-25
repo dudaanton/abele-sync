@@ -3,7 +3,7 @@ import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
 import { MemoryStateStore } from '../../src/state.js'
 import { ExpectedWrites } from '../../src/echo.js'
-import { applyStaged } from '../../src/puller.js'
+import { applyStaged, pull } from '../../src/puller.js'
 import { sha256 } from '../../src/hash.js'
 import { SyncEngine } from '../../src/engine.js'
 import { selectiveDefaults } from '../../src/selective.js'
@@ -228,4 +228,86 @@ it('D-016 engine startup settles a completed old-version pull before scan or a n
   expect(await f.state.get('file.bin')).toMatchObject({ versionId: 'new' })
   expect(await f.state.getMeta('pull-write:file')).toBeNull()
   await engine.stop()
+})
+
+it('re-places a same-version file from a complete current manifest', async () => {
+  const f = await fixture()
+  await f.state.setCursor(5)
+  await f.state.put({
+    path: f.change.path,
+    wirePath: f.change.path,
+    fileId: f.change.file_id,
+    versionId: f.change.version_id,
+    sha: f.sha,
+    size: 1,
+    mtime: 2,
+  })
+  await f.state.put({
+    path: 'gone.bin',
+    wirePath: 'gone.bin',
+    fileId: 'gone',
+    versionId: 'old',
+    sha: f.sha,
+    size: 1,
+    mtime: 1,
+  })
+  let manifests = 0
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+    getBlob: async () => f.bytes,
+    state: async () => ({ head_seq: 5 }),
+    manifest: async (cursor: string | null) => {
+      manifests++
+      return cursor === null
+        ? { items: [], next: 'last', head_seq: 5 }
+        : { items: [f.change], next: null, head_seq: 5 }
+    },
+  })
+  const options = {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+    protectMissing: true,
+    prefetchBytes: 0,
+  }
+  await pull(f.client, f.fs, f.state, options)
+  expect(manifests).toBe(0)
+  expect(await f.fs.stat(f.change.path)).toBeNull()
+  const report = await pull(f.client, f.fs, f.state, {
+    ...options,
+    testCurrentHeadPlacement: new Set([f.change.file_id, 'gone']),
+  })
+  expect(manifests).toBe(2)
+  expect(report.currentHeadAbsent).toEqual(['gone'])
+  expect(await f.state.byFileId('gone')).toBeNull()
+  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+  expect(await f.state.getCursor()).toBe(5)
+})
+
+it('does not place a version from a manifest whose last page changed heads', async () => {
+  const f = await fixture()
+  await f.state.setCursor(5)
+  let downloads = 0
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+    state: async () => ({ head_seq: 6 }),
+    getBlob: async () => {
+      downloads++
+      return f.bytes
+    },
+    manifest: async (cursor: string | null) =>
+      cursor === null
+        ? { items: [f.change], next: 'last', head_seq: 5 }
+        : { items: [], next: null, head_seq: 6 },
+  })
+  const report = await pull(f.client, f.fs, f.state, {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+    testCurrentHeadPlacement: new Set([f.change.file_id]),
+  })
+  expect(report.currentHeadUnavailable).toBe(true)
+  expect(report.currentHeadAbsent).toBeUndefined()
+  expect(await f.fs.stat(f.change.path)).toBeNull()
+  expect(downloads).toBe(0)
 })

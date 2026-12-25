@@ -26,6 +26,8 @@ import type { StateStore } from './state.js'
  */
 
 export interface PullOptions {
+  /** Internal experiment. Re-place missing IDs after a complete current-head walk. */
+  testCurrentHeadPlacement?: ReadonlySet<string>
   peerPublications?: import('./peerPublications.js').PeerPublications
   /** Refresh and verify the host's claim while manifest work is making progress. */
   stillHeld?: () => boolean
@@ -102,6 +104,10 @@ export interface PullOptions {
 }
 
 export interface PullReport {
+  /** Requested identities absent from the complete current manifest. */
+  currentHeadAbsent?: string[]
+  /** The manifest did not cover a single current head. */
+  currentHeadUnavailable?: true
   /** Explicit host directory refusals, passed over without content requests. */
   rejected?: Array<{ change: ChangeItem; code: ErrorCode; message: string }>
   /** Changes this run brought onto the disk. */

@@ -12,7 +12,14 @@ import { pathOccupant } from './pathOccupant.js'
 import { hasStoredDirectoryRefusals } from './v2Directories.js'
 import { placementRefusal } from './placementRefusal.js'
 import { hostPathRefusal } from './pathAdmission.js'
-import { olderPull, recordKnown, recordPull, recordWalk, walkedHead } from './pullHistory.js'
+import {
+  generationOf,
+  olderPull,
+  recordKnown,
+  recordPull,
+  recordWalk,
+  walkedHead,
+} from './pullHistory.js'
 import { transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { captureDepartures, dispatchDepartures } from './departureSettlement.js'
@@ -250,6 +257,7 @@ export class Puller {
   private walking = false
   private followedCheckpoint = false
   private latestSnapshot = false
+  private currentHeadPlacement = false
   private stagedReplay = false
   private lastCompleted: ChangeItem | null = null
   private feedCache: {
@@ -359,8 +367,59 @@ export class Puller {
     }
     if (this.opts.protectMissing && (await this.state.getMeta?.('pull-rewind-frontier')) != null)
       await this.state.setMeta?.('pull-rewind-frontier', null)
+    if (this.opts.testCurrentHeadPlacement?.size)
+      await this.placeCurrentHead(this.opts.testCurrentHeadPlacement)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
+  }
+
+  private async placeCurrentHead(ids: ReadonlySet<string>): Promise<void> {
+    const generation = await generationOf(this.state)
+    const head = this.reached
+    const selected = new Map<string, ManifestItem>()
+    const visited = new Set<string>()
+    let cursor: string | null = null
+    do {
+      checkCancellation(this.opts.signal)
+      const page = await this.client.manifest(
+        cursor,
+        MANIFEST_PAGE,
+        this.opts.signal,
+        this.assertClaim
+      )
+      if (page.head_seq !== head || (page.next !== null && visited.has(page.next))) {
+        this.report.currentHeadUnavailable = true
+        return
+      }
+      for (const item of page.items) if (ids.has(item.file_id)) selected.set(item.file_id, item)
+      cursor = page.next
+      if (cursor !== null) visited.add(cursor)
+    } while (cursor !== null)
+    if (
+      (await this.client.state()).head_seq !== head ||
+      (await generationOf(this.state)) !== generation
+    ) {
+      this.report.currentHeadUnavailable = true
+      return
+    }
+    this.report.currentHeadAbsent = [...ids].filter((id) => !selected.has(id))
+    const items = [...selected.values()]
+    const changes = items.map(asCreate)
+    for (const id of this.report.currentHeadAbsent) {
+      const entry = await this.state.byFileId(id)
+      // A completed scoped inventory can retire a missing baseline. A public
+      // occupant still needs the ordinary departure or preservation decision.
+      if (entry && (await this.fs.stat(entry.path)) === null) changes.push(goneFrom(entry, head))
+    }
+    if (!changes.length) return
+    if (items.length) await this.client.rememberManifest?.(items)
+    this.currentHeadPlacement = true
+    try {
+      await this.page(changes)
+      await this.save()
+    } finally {
+      this.currentHeadPlacement = false
+    }
   }
 
   private async changeRefusal(change: ChangeItem) {
@@ -941,6 +1000,11 @@ export class Puller {
     history: ChangeItem[] = []
   ): Promise<void> {
     this.lastCompleted = null
+    if (!this.currentHeadPlacement && this.opts.testCurrentHeadPlacement?.size) {
+      const current = this.opts.testCurrentHeadPlacement
+      changes = changes.filter((change) => !current.has(change.file_id))
+      history = history.filter((change) => !current.has(change.file_id))
+    }
     const peers = this.opts.peerPublications
       ? new PeerBaselines(
           this.opts.peerPublications,
@@ -1377,11 +1441,14 @@ export class Puller {
       attempt.held = await this.passOver(change, entry)
       return
     }
+    const placeAgain =
+      this.currentHeadPlacement && entry !== null && (await this.fs.stat(entry.path)) === null
     // Already here: a change re-read on the way back to the head, or one this device made.
     if (
       change.op !== 'delete' &&
       change.sha !== null &&
       entry?.versionId === change.version_id &&
+      !placeAgain &&
       !(this.opts.recheck?.has(entry.fileId) && (await this.fs.stat(entry.path)) === null)
     ) {
       await attempt.placer.settled(change)
@@ -1450,6 +1517,7 @@ export class Puller {
       entry !== null &&
       change.sha !== null &&
       change.op !== 'delete' &&
+      !placeAgain &&
       !this.opts.recheck?.has(entry.fileId) &&
       (await this.fs.stat(entry.path)) === null &&
       (await attempt.placer.pending.matching(change, entry)) === null
@@ -1643,6 +1711,7 @@ export class Puller {
         if (
           entry !== null &&
           this.opts.protectMissing &&
+          !this.currentHeadPlacement &&
           !this.opts.recheck?.has(entry.fileId) &&
           (await this.fs.stat(entry.path)) === null
         )
