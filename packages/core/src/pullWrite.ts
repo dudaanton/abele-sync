@@ -1,6 +1,7 @@
 import {
   currentHeadOwners,
   reconciliationById,
+  reconciliationByPath,
   releaseReconciliation,
   writeReconciliation,
 } from './pullReconciliation.js'
@@ -173,13 +174,22 @@ export class PendingPullWrites {
         const handoff = (await currentHeadOwners(tx)).get(change.file_id)
         if (handoff) {
           const restriction = await reconciliationById(tx, change.file_id)
-          if (
-            restriction?.revision !== handoff ||
-            [target, base.path, from].some(
-              (path) => path !== null && !restriction.paths.includes(path)
-            )
+          if (restriction?.revision !== handoff)
+            throw new EngineError('conflict', 'current-head placement lost its restriction')
+          const added = [...new Set([target, base.path, from])].filter(
+            (path): path is string => path !== null && !restriction.paths.includes(path)
           )
-            throw new EngineError('conflict', 'current-head placement needs more protected paths')
+          // A later rename may select a new target. Publish its restriction
+          // with the intent, before any public filesystem effect.
+          for (const path of added) {
+            if ((await reconciliationByPath(tx, path)).some((row) => row.fileId !== change.file_id))
+              throw new EngineError('conflict', 'current-head placement path is restricted')
+          }
+          if (added.length)
+            await writeReconciliation(tx, change.file_id, {
+              ...restriction,
+              paths: [...restriction.paths, ...added],
+            })
           await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
           return
         }

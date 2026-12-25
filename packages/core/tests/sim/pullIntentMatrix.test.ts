@@ -156,6 +156,12 @@ const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
 )
 
 const cells = [
+  ...installationCells
+    .filter(
+      ({ intent, event, local }) =>
+        (intent === 'update' || intent === 'move') && event === 'move' && local === 'nothing'
+    )
+    .map((cell) => ({ ...cell, extra: 'coordinated recovery' as const })),
   ...sourceRecoveryCells,
   ...installationCells,
   ...[
@@ -273,7 +279,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
   // Ordinary installs and move boundaries use the current-head handoff.
   const recoverFromHead =
     !peer &&
-    (!extra || extra === 'recovery crash' || extra === 'retry snapshot' || extra === 'changing') &&
+    (!extra ||
+      extra === 'coordinated recovery' ||
+      extra === 'recovery crash' ||
+      extra === 'retry snapshot' ||
+      extra === 'changing') &&
     (intent === 'create' ||
       intent === 'update' ||
       intent === 'installed update' ||
@@ -379,10 +389,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
       const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
         // B can read A's capture claim before or after bytes enter retention.
-        ...(peer &&
-        (intent === 'eviction' ||
-          (intent === 'move' && peer.cut.endsWith('install')) ||
-          (intent === 'removal' && peer.cut === 'after capture'))
+        ...(extra === 'coordinated recovery' ||
+        (peer &&
+          (intent === 'eviction' ||
+            (intent === 'move' && peer.cut.endsWith('install')) ||
+            (intent === 'removal' && peer.cut === 'after capture')))
           ? {
               reconciliationOwner: connection,
               lookupReconciliation: (key) => lookupReconciliation([other()], key),
@@ -409,7 +420,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               lookup: async () => ({ status: 'none' }),
               record: (tx, publication) => savePublication(fs, tx, publication),
             }
-          : peer || extra?.includes('peer')
+          : peer || extra === 'coordinated recovery' || extra?.includes('peer')
             ? port(() => peerState)
             : undefined
       const syncPeer = async () => {
@@ -690,6 +701,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         await engine.stop()
         fs = fs.reopen()
         state = state.reopen()
+        if (extra === 'coordinated recovery') peerState = peerState.reopen()
         const key = `pull-write:${id}`
         if (excludeBoth) {
           expect(await fs.read(path)).toEqual(bytes(base))
