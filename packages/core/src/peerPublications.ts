@@ -18,8 +18,8 @@ export type PeerPublication =
       status: 'published'
       /** The actual installed version, with its publication stamp. */
       entry: StateEntry
-      /** Current verified stamp. A different stamp asserts a subsequent edit of this placement. */
-      observed: FileInfo
+      /** Current verified stamp, or null when the installed file is now gone. */
+      observed: FileInfo | null
       /** Feed sequence of this exact version, independent of the publishing ledger's cursor. */
       seq: number
       /** Server restore generation of this publication. */
@@ -68,7 +68,11 @@ export type PeerPublicationRecord =
  * Recovery can settle the intent and publish the completed row before retiring its receipt.
  * An intent, equal bytes or the publishing ledger's cursor cannot prove an installation.
  * A host that cannot verify a recorded object's ownership must report unavailable until
- * it can distinguish a subsequent edit from another placement. Return none after a
+ * it can distinguish a subsequent edit from another placement. On hosts without
+ * stable file identity, a ready host index supplies this evidence: matching size
+ * and mtime preserve the verified baseline, a changed stamp denotes a subsequent
+ * edit, and an absent path has no live placement. An unready index is unavailable.
+ * Compare stable file identity in addition where available. Return none after a
  * successful lookup that found no applicable evidence. Lookups can run during conditional
  * filesystem effects, so they must neither acquire placement locks nor wait on an engine. */
 export interface PeerPublications {
@@ -241,7 +245,7 @@ export class PeerBaselines {
       )
         return reject()
       if ((await this.state.getMeta?.('pull-write:' + id)) != null) {
-        if (proof.status === 'published' && proof.observed.path === proof.entry.path)
+        if (proof.status === 'published' && proof.observed?.path === proof.entry.path)
           await pending.retirePeerStage(proof.entry, proof.observed, proof.seq)
         if ((await this.state.getMeta?.('pull-write:' + id)) != null) return reject()
       }
@@ -274,12 +278,14 @@ export class PeerBaselines {
         if (proof.status === 'removed') {
           const name = this.fs.pathKey?.(proof.path) ?? caseKey(proof.path)
           if (stat && !destinations.has(name)) return false
+        } else if (proof.observed === null) {
+          if (stat) return false
         } else if (
           !stat ||
           proof.observed.path !== proof.entry.path ||
           stat.size !== proof.observed.size ||
           stat.mtime !== proof.observed.mtime ||
-          stat.ctime !== proof.observed.ctime
+          (proof.observed.ctime !== undefined && stat.ctime !== proof.observed.ctime)
         )
           return false
       }

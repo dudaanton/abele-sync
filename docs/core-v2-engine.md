@@ -73,8 +73,13 @@ A published result identifies the file actually installed at that path. Its
 entry is the original baseline and its observed stamp identifies the current
 file. Only return a different observed stamp if you can establish that the
 current file is a subsequent edit of the same placement. Equal bytes by
-themselves cannot establish ownership. Use checked fingerprints when the host’s
-file stamps cannot distinguish replacements. A removed result records a
+themselves cannot establish ownership. Where stable file identity is available, compare it in addition to the stamp.
+On a host without file identity, use the ready host index. Matching size and
+mtime preserve the verified baseline, a differing stamp is an edit against
+the published identity, and a missing path is reported with a null observed stamp. The core retains
+the published baseline to classify the subsequent local deletion. A replacement
+with the same size and mtime is accepted as the original. Return
+`unavailable` until the index is ready. This comparison needs no content read. A removed result records a
 completed deletion of the identity.
 
 The publishing connection’s completed installations and deletions must remain
