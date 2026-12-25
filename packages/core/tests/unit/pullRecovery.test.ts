@@ -5,6 +5,7 @@ import {
   MemoryStateStore,
   recoverPullIntents,
   recoverPendingPullWrites,
+  scan,
   sha256,
   decodePullIntent,
   type FileSystem,
@@ -14,6 +15,31 @@ import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { EAGER_READ_CAP } from '../../src/fs.js'
 import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
+
+// BUG: After handoff the released client can see a missing tracked path
+// without any recovery record it understands.
+for (const image of releasedPulls.filter(({ phase }) => phase !== 'installed-stage'))
+  it.fails(
+    'protects missing source from a downgrade after the released ' + image.phase + ' handoff',
+    async () => {
+      const fs = new MemoryStreamingFS(new SimScheduler(9))
+      const state = new MemoryStateStore()
+      const key = `pull-write:${image.base.fileId}`
+      await state.put(image.base)
+      await state.setMeta(key, image.intent)
+      await recoverPullIntents(fs, state, [image.base.fileId])
+      expect((await currentHeadOwners(state)).has(image.base.fileId)).toBe(true)
+
+      // Project the ledger onto the recovery metadata the released client reads.
+      const released = new MemoryStateStore()
+      await released.put((await state.byFileId(image.base.fileId))!)
+      await released.setMeta(key, await state.getMeta(key))
+      const found = await scan(fs, released, { excluded: () => false }, { readOnly: true })
+      expect(found.ops).not.toContainEqual(
+        expect.objectContaining({ op: 'delete', file_id: image.base.fileId })
+      )
+    }
+  )
 
 it.each([
   ['startup', recoverPullIntents],
