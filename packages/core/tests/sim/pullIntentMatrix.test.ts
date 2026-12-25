@@ -1,0 +1,179 @@
+import { expect, it } from 'vitest'
+import { AbeleError, type CommitOp } from '@abele/sync-protocol'
+import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
+import { SyncEngine, V2EngineClient, selectiveDefaults } from '../../src/index.js'
+import { DurableStateStore } from './durableState.js'
+import { SimScheduler } from './scheduler.js'
+import { simServer } from './server.js'
+import { MemoryStreamingFS } from './streamingMemoryFs.js'
+
+const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
+const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
+const cells = (['buffered', 'streamed'] as const).flatMap((mode) =>
+  remoteEvents.flatMap((remote) => localEvents.map((local) => ({ mode, remote, local })))
+)
+
+// Same-path update intents do not record the base object's identity.
+const losesEqualRecreation = {
+  buffered: ['update', 'move', 'withdrawal'],
+  streamed: ['update', 'move', 'delete', 'replacement', 'withdrawal'],
+}
+for (const { mode, remote: event, local } of cells) {
+  const known = local === 'recreate equal' && losesEqualRecreation[mode].includes(event)
+  const test = known ? it.fails : it
+  const name = `settles an interrupted ${mode} update after remote ${event} and local ${local}`
+  test(
+    known ? `BUG: ${name}` : name,
+    async () => {
+      const scheduler = new SimScheduler(1)
+      const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+      const remote = new V2SyncClient(server.token, server.fetch)
+      const path = 'file.bin'
+      const moved = 'moved.bin'
+      const bytes = (text: string) => new TextEncoder().encode(text)
+      const base = 'original'
+      const pending = 'interrupted'
+      const edited = 'local bytes'
+      let fs = new MemoryStreamingFS(scheduler)
+      let state = new DurableStateStore(scheduler)
+      let withdrawn: string | undefined
+      const sent: CommitOp[] = []
+      const open = () => {
+        const client = new V2EngineClient(server.token, { fetch: server.fetch })
+        const send = client.commitRaw.bind(client)
+        const download = client.openVersion.bind(client)
+        const versionBytes = client.versionBytes.bind(client)
+        const checkVersion = (version: string) => {
+          if (version === withdrawn) throw new AbeleError('not_found', 'version withdrawn')
+        }
+        client.openVersion = async (...args) => {
+          checkVersion(args[1])
+          return download(...args)
+        }
+        client.versionBytes = async (...args) => {
+          checkVersion(args[1])
+          return versionBytes(...args)
+        }
+        client.commitRaw = (...args) => {
+          sent.push(...args[0])
+          return send(...args)
+        }
+        return new SyncEngine({
+          client,
+          fs,
+          state,
+          prefetchBytes: mode === 'buffered' ? 64 : 0,
+          selective: selectiveDefaults(),
+          deleteGuard: false,
+        })
+      }
+      let engine = open()
+      try {
+        const commit = async (op: CommitOp) => {
+          const result = (await remote.commit([op])).results[0]
+          if (result?.status !== 'applied') throw new Error(`remote ${op.op} failed`)
+          return result
+        }
+        const original = await commit({
+          op: 'create',
+          path,
+          ...(await remote.upload(Buffer.from(base))),
+          mtime: 1,
+        })
+        const id = original.file_id
+        const update = async (version: string, text: string) =>
+          commit({
+            op: 'modify',
+            file_id: id,
+            base_version_id: version,
+            ...(await remote.upload(Buffer.from(text))),
+            mtime: scheduler.now(),
+          })
+        await engine.sync()
+        const interrupted = await update(original.version_id, pending)
+        const crash = () => {
+          scheduler.crash()
+          throw new Error('interrupted before install')
+        }
+        const conditional = fs.conditionalFile.bind(fs)
+        fs.conditionalFile = (op) =>
+          mode === 'buffered' && op.path === path && op.effect.kind === 'write'
+            ? crash()
+            : conditional(op)
+        const begin = fs.beginAtomicWrite.bind(fs)
+        fs.beginAtomicWrite = async (...args) => {
+          const stage = await begin(...args)
+          if (mode === 'streamed' && event === 'withdrawal') {
+            const append = stage.append
+            stage.append = async (offset, chunk, signal) => {
+              await append(offset, chunk.subarray(0, 1), signal)
+              crash()
+            }
+          } else if (mode === 'streamed') stage.commit = async () => crash()
+          return stage
+        }
+        await expect(engine.sync()).rejects.toThrow()
+        expect(scheduler.epoch).toBe(1)
+        await engine.stop()
+        fs = fs.reopen()
+        state = state.reopen()
+        expect(await state.metadataKeys('pull-write:')).toEqual([`pull-write:${id}`])
+      expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
+        expect(await fs.read(path)).toEqual(bytes(base))
+        const version = interrupted.version_id
+        if (event === 'update' || event === 'withdrawal') await update(version, 'latest')
+        if (event === 'withdrawal') withdrawn = version
+        if (event === 'move')
+          await commit({ op: 'move', file_id: id, base_version_id: version, to_path: moved })
+        if (event === 'delete' || event === 'replacement' || event === 'restore')
+          await commit({ op: 'delete', file_id: id, base_version_id: version })
+        if (event === 'replacement')
+          await commit({
+            op: 'create',
+            path,
+            ...(await remote.upload(Buffer.from('replacement'))),
+            mtime: 2,
+          })
+        if (event === 'restore')
+          await commit({ op: 'restore', file_id: id, version_id: original.version_id })
+        if (local === 'delete' || local.startsWith('recreate')) await fs.remove(path)
+        if (local === 'edit' || local === 'recreate different')
+          await fs.writeAtomic(path, bytes(edited), scheduler.now())
+        if (local === 'recreate equal') await fs.writeAtomic(path, bytes(base), 1)
+
+        engine = open()
+        let held = 0
+        for (let round = 0; round < 4; round++) {
+          const report = await engine.sync()
+          held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+        }
+        const manifest = await remote.manifest()
+        expect(
+          sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
+        ).toEqual([])
+        if (local === 'nothing') expect(sent).toEqual([])
+        if (local === 'edit' || local.startsWith('recreate')) {
+          const expected = bytes(local === 'recreate equal' ? base : edited)
+          expect([...fs.snapshot().values()]).toContainEqual(expected)
+        }
+        expect(held).toBe(0)
+        expect(await state.metadataKeys('pull-write:')).toEqual([])
+        expect(fs.stages.size).toBe(0)
+        const live = [...fs.snapshot().keys()].filter((name) => !name.startsWith('.abele-sync/'))
+        const expectedPaths = manifest.items.map((row) => row.path).sort()
+        expect(live.sort()).toEqual(expectedPaths)
+        const ledgerPaths = []
+        for await (const row of state.all()) ledgerPaths.push(row.path)
+        expect(ledgerPaths.sort()).toEqual(expectedPaths)
+        for (const row of manifest.items) {
+          expect(await state.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
+          expect(await fs.read(row.path)).toEqual(new Uint8Array(await remote.content(row.file_id)))
+        }
+      } finally {
+        await engine.stop()
+        await server.close()
+      }
+    },
+    120_000
+  )
+}
