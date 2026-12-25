@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { constants } from 'node:fs'
+import { constants, type BigIntStats } from 'node:fs'
 import {
   link,
   lstat,
@@ -48,6 +48,13 @@ interface Host {
   acknowledgePublication(publication: RemovalPublication): Promise<void>
 }
 const same = (a: ContentIdentity, b: ContentIdentity) => a.size === b.size && a.sha === b.sha
+const sameRevision = (before: BigIntStats, after: BigIntStats) =>
+  after.isFile() &&
+  before.dev === after.dev &&
+  before.ino === after.ino &&
+  before.size === after.size &&
+  before.mtimeNs === after.mtimeNs &&
+  before.ctimeNs === after.ctimeNs
 
 /** Durable journal-owned data, separate from the disposable temporary directory. */
 export class NodeStages {
@@ -207,6 +214,7 @@ export class NodeStages {
   async reopen(id: string): Promise<AtomicStage> {
     const meta = await this.load(id)
     let offset = meta.offset
+    let sealedRevision: BigIntStats | undefined
     return {
       id,
       installed: async () => {
@@ -279,23 +287,30 @@ export class NodeStages {
         this.serial(id, async () => {
           this.check()
           const current = await this.load(id)
-          if (
-            current.offset !== expected.size ||
-            !same(await this.host.fingerprint(this.relative(id)), expected)
-          )
+          if (current.offset !== expected.size)
             throw new EngineError('conflict', 'stage size or digest mismatch')
-          if (current.phase === 'committed' && current.sealed && same(current.sealed, expected))
-            return
-          if (current.phase === 'installing' && current.sealed && same(current.sealed, expected))
-            return
+          const resuming =
+            (current.phase === 'committed' || current.phase === 'installing') &&
+            current.sealed !== null &&
+            same(current.sealed, expected)
           this.check()
           const data = await this.path(id, 'data')
-          const stats = await lstat(data)
-          await utimes(data, stats.atime, current.mtime / 1000)
-          await syncPath(data)
+          if (!resuming) {
+            const stats = await lstat(data)
+            await utimes(data, stats.atime, current.mtime / 1000)
+            await syncPath(data)
+          }
+          const revision = await lstat(data, { bigint: true })
+          if (
+            !same(await this.host.fingerprint(this.relative(id)), expected) ||
+            !sameRevision(revision, await lstat(data, { bigint: true }))
+          )
+            throw new EngineError('conflict', 'stage size or digest mismatch')
+          if (resuming) return
           current.sealed = expected
           current.phase = 'sealed'
           await this.persist(current)
+          sealedRevision = revision
         }),
       commit: (signal) =>
         this.serial(id, async () => {
@@ -304,9 +319,12 @@ export class NodeStages {
           const current = await this.load(id)
           if (!current.sealed || current.phase === 'receiving')
             throw new EngineError('conflict', 'stage is not sealed')
-          if (!same(await this.host.fingerprint(this.relative(id)), current.sealed))
-            throw new EngineError('conflict', 'sealed stage changed')
           const data = await this.path(id, 'data')
+          const stillSealed =
+            sealedRevision && current.phase === 'sealed'
+              ? sameRevision(sealedRevision, await lstat(data, { bigint: true }))
+              : same(await this.host.fingerprint(this.relative(id)), current.sealed)
+          if (!stillSealed) throw new EngineError('conflict', 'sealed stage changed')
           const backup = await this.path(id, 'base')
           let target = await containedIn(this.root, current.target)
           this.check()

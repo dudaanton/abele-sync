@@ -13,6 +13,24 @@ import { expect, it } from 'vitest'
 import { sha256, type FileSystem } from '@abele/sync-core'
 import { NodeFileSystem } from '../../src/nodeFs.js'
 
+it('publishes the live sealed stage without reading its payload again', async () => {
+  const root = await mkdtemp(join(process.cwd(), '.scratch', 'stage-sealed-'))
+  try {
+    const fs = new NodeFileSystem(root)
+    const bytes = new Uint8Array([1, 2, 3])
+    const stage = await fs.beginAtomicWrite('file', 1000, null)
+    await stage.append(0, bytes)
+    await stage.seal({ size: bytes.length, sha: await sha256(bytes) })
+    fs.fingerprint = async () => {
+      throw new Error('an already sealed stage was read during publication')
+    }
+    await stage.commit()
+    expect(await fs.read('file')).toEqual(bytes)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('D-016 awaits stage ownership before allocation and discards an interrupted allocation idempotently', async () => {
   const root = await mkdtemp(join(process.cwd(), '.stage-allocation-'))
   try {
