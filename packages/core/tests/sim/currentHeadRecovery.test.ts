@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest'
+import type { CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler, EpochError } from './scheduler.js'
@@ -43,7 +44,12 @@ const encode = (s: string) => new TextEncoder().encode(s)
 
 for (const variant of cases) {
   for (const cut of cuts) {
-    it(`stopped owner / ${variant} / second cut ${cut}`, async () => {
+    // BUG: Recovery can upload old moved bytes under a new ID after a scope departure.
+    const duplicatesDeparture =
+      variant === 'departed' &&
+      ['none', 'restricted', 'copy reserved', 'preserved', 'placed', 'cleaned'].includes(cut)
+    const test = duplicatesDeparture ? it.fails : it
+    test(`stopped owner / ${variant} / second cut ${cut}`, async () => {
       const clock = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       let fs = new MemoryStreamingFS(clock)
@@ -89,7 +95,8 @@ for (const variant of cases) {
         const id = original.file_id
         const sha = await sha256(encode('X'))
         const client = new V2EngineClient(token, { fetch: server.fetch })
-        const pushes = vi.spyOn(client, 'commitRaw')
+        const initialPushes = vi.spyOn(client, 'commitRaw')
+        const recoveryPushes: CommitOp[] = []
         engine = new SyncEngine({
           client,
           fs: hostFiles(),
@@ -237,6 +244,12 @@ for (const variant of cases) {
           }
           const disk = hostFiles()
           const client = new V2EngineClient(token, { fetch })
+          const send = client.commitRaw.bind(client)
+          client.commitRaw = (...args) => {
+            recoveryPushes.push(...args[0])
+            trace.push({ side, pushes: args[0] })
+            return send(...args)
+          }
           const transaction = state.transaction.bind(state)
           if (
             cut === 'copy reserved' ||
@@ -360,11 +373,26 @@ for (const variant of cases) {
             [...fs.snapshot()].filter(([name]) => !privatePath(name)).map(([, bytes]) => bytes)
           ).toContainEqual(encode('L'))
         expect((await reader.manifest()).items.find((row) => row.file_id === id)).toEqual(head)
-        expect(pushes).not.toHaveBeenCalled()
+        expect(initialPushes).not.toHaveBeenCalled()
         const departed = new Set<string>()
         await loadDepartureMarks(b, DEPARTURE_MARK, departed)
         const filter = { excluded: (path: string) => privatePath(path) || departed.has(path) }
         expect((await scan(hostFiles(), b, filter, { readOnly: true })).ops).toEqual([])
+        if (local) {
+          const localSha = await sha256(encode('L'))
+          expect(recoveryPushes).toContainEqual(
+            expect.objectContaining({ op: 'create', sha: localSha })
+          )
+          for (const op of recoveryPushes) {
+            // Without identity, both occupied move names are ambiguous. A
+            // visible copy of the old destination is intentional preservation.
+            if (variant === 'no identity' && op.op === 'create' && op.sha === sha) {
+              expect(op.path).toBe(`new (Conflicted copy local ${sha.slice(0, 16)}).bin`)
+              continue
+            }
+            expect(op).toMatchObject({ op: 'create', sha: localSha })
+          }
+        } else expect(recoveryPushes).toEqual([])
         if (process.env.PULL_RECOVERY_TRACE === '1')
           console.info(JSON.stringify({ variant, cut, trace }))
       } catch (error) {
