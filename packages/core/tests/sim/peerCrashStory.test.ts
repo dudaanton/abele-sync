@@ -1463,7 +1463,7 @@ it(
   120_000
 )
 it(
-  "publishes a recreation after the original is captured and departs (seed 14)",
+  'publishes a recreation after the original is captured and departs (seed 14)',
   () => recoveryMutationStory(14),
   120_000
 )
