@@ -1,3 +1,4 @@
+import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { lookupPublication, savePublication } from './peerHost.js'
 import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import { expect, it } from 'vitest'
@@ -148,6 +149,60 @@ it('refreshes the final inventory when a peer moves a file and fills its old pat
     expect(await fs.read('b.bin')).toEqual(new TextEncoder().encode('original'))
   } finally {
     await Promise.all(engines.map((engine) => engine.stop()))
+    await server.close()
+  }
+})
+
+it('follows a live move even when the first peer excludes its destination', async () => {
+  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+  const remote = new V2SyncClient(server.token, server.fetch)
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const states = [new MemoryStateStore(), new MemoryStateStore()]
+  const settings = [selectiveDefaults(), selectiveDefaults()]
+  const withEffectTurn = peerEffectQueue()
+  const [first, second] = states.map(
+    (state, index) =>
+      new SyncEngine({
+        client: new V2EngineClient(server.token, { fetch: server.fetch }),
+        fs,
+        state,
+        selective: settings[index]!,
+        deleteGuard: false,
+        peerPublications: {
+          withEffectTurn,
+          lookup: (key) => lookupPublication(fs, states[1 - index]!, key, true),
+          record: (tx, publication) => savePublication(fs, tx, publication),
+        },
+      })
+  ) as [SyncEngine, SyncEngine]
+  try {
+    const original = await remote.create('a.bin', 'original')
+    if (original.status !== 'applied') throw new Error('test create failed')
+    await first.sync()
+    await second.sync()
+    settings[0]!.excludedFolders.push('Private')
+    const [move] = (
+      await remote.commit([
+        {
+          op: 'move',
+          file_id: original.file_id,
+          base_version_id: original.version_id,
+          to_path: 'Private/a.bin',
+        },
+      ])
+    ).results
+    if (move?.status !== 'applied') throw new Error('test move failed')
+    await first.sync()
+    expect(await fs.stat('Private/a.bin')).toBeNull()
+    await second.sync()
+    expect(new TextDecoder().decode(await fs.read('Private/a.bin'))).toBe('original')
+    expect(await states[1]!.byFileId(original.file_id)).toMatchObject({
+      versionId: move.version_id,
+      path: 'Private/a.bin',
+    })
+  } finally {
+    await first.stop()
+    await second.stop()
     await server.close()
   }
 })

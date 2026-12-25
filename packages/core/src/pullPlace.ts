@@ -472,7 +472,13 @@ export class PullPlacer {
           await commitRemoval(tx, entry, this.fs)
           if (change) {
             await recordPull(tx, change, true)
-            await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
+            // A filtered live move retires the old placement only. Its live
+            // version still needs to reach peers that include the destination.
+            const removal =
+              change.op === 'delete' || change.sha === null
+                ? change
+                : { seq: change.seq, version_id: entry.versionId }
+            await publishPeerSettlement(this.opts.peerPublications, tx, entry, removal, {
               status: 'removed',
             })
           }
