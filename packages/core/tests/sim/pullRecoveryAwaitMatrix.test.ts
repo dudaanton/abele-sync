@@ -318,7 +318,8 @@ async function trial(
     }
   }
   const recover = async () => {
-    if (kind === 'delete') await recoverRemovals(fs, state)
+    if (kind === 'delete')
+      await recoverRemovals(fs, state, currentHead ? { currentHead: client } : {})
     else {
       if (currentHead) await recoverRemovals(fs, state, { now: schedule.now })
       const retries = new FileRetries(state, schedule.now, () => {})
@@ -439,32 +440,6 @@ ${JSON.stringify({ mutationEvidence, requests, openedVersions, disk, head, heads
 
 const pointsPerShard = 16
 const shardCount = 32
-// BUG: Retention rollback can expose the old bytes as a public conflict copy
-// when a replacement appears before the remote deletion settles.
-const capturedDeleteRollbackCuts = new Set([
-  'fs.conditionalFile#2',
-  'fs.fileIdentity#5',
-  'fs.fileIdentity#6',
-  'fs.openRead#2',
-  'fs.openRead#3',
-  'fs.read#3',
-  'fs.read#4',
-  'fs.read#5',
-  'fs.read#6',
-  'fs.source.assertUnchanged#2',
-  'fs.source.assertUnchanged#3',
-  'fs.source.close#2',
-  'fs.source.close#3',
-  'fs.source.read#2',
-  'fs.source.read#3',
-  'fs.stat#10',
-  'fs.stat#11',
-  'fs.stat#8',
-  'fs.stat#9',
-  'state.getMeta#2',
-  'state.getMeta#3',
-  'state.metadataKeys#2',
-])
 // Withdrawn buffered move: 257 observed current-head cuts, crossed with two
 // locations and three mutations (1,542 cells). This trace includes the handoff,
 // manifest verification, retention, current body fetch, placement and cleanup.
@@ -488,8 +463,10 @@ const capturedDeleteRollbackCuts = new Set([
 // (1,488 cells), including local reuse and the conditional move.
 // Moved rename: 173 cuts (1,038 cells) per mode, including adoption of the
 // bytes at the destination and cleanup of the interrupted intent.
-// Delete: 160 prepared cuts (960 cells) and 171 captured cuts (1,026 cells)
-// per mode, including retention recovery before and after the pull.
+// Delete: 161 prepared cuts (966 cells) per mode. For confirmed captured
+// deletions, the rollback and recapture trace (171 cuts, 1,026 cells per mode)
+// is replaced by victim verification, manifest verification, ledger settlement
+// and retention cleanup (82 cuts, 492 cells per mode).
 // The historical replay matrix still runs below.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
@@ -552,23 +529,11 @@ for (const [kind, mode, start] of [
       for (const point of batch) {
         for (const location of locations) {
           for (const action of actions) {
-            const known =
-              kind === 'delete' &&
-              start === 'captured' &&
-              action === 'replace' &&
-              capturedDeleteRollbackCuts.has(point)
             try {
               await trial(kind, mode, start, { point, location, action }, true)
             } catch (error) {
-              if (
-                known &&
-                String(error).split('\n', 1)[0]?.includes('foreign content SHA / original bytes')
-              )
-                continue
               failures.push(`${point} ${location} ${action}: ${String(error)}`)
-              continue
             }
-            if (known) failures.push(`${point} ${location} ${action}: unexpectedly passed`)
           }
         }
       }

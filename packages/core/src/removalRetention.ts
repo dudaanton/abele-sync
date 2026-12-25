@@ -1140,7 +1140,6 @@ export async function recoverRemovals(
         row.decision === decisionKey(decision.id) &&
         decision.id === row.id &&
         decision.base.path === row.path &&
-        (await fs.stat(row.path)) !== null &&
         (await matches(fs, row))
       ) {
         const base = decision.base
