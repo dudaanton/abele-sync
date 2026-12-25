@@ -50,11 +50,6 @@ for (const cell of `rollback recovery buffered absence check / destination repla
 rollback recovery buffered rollback effect / destination replace
 rollback recovery streamed absence check / destination replace`.split('\n'))
   v2Failures.set(cell, 'not settled / rollback owner remains')
-for (const cell of `peer recovery buffered removal after capture / move on
-peer recovery buffered removal after capture / update
-peer recovery streamed removal after capture / move on
-peer recovery streamed removal after capture / update`.split('\n'))
-  v2Failures.set(cell, 'not settled / peer capture')
 for (const cell of `rollback recovery streamed rollback effect / destination edit
 rollback recovery streamed rollback effect / destination remove
 rollback recovery streamed rollback effect / destination replace`.split('\n'))

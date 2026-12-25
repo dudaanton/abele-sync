@@ -367,7 +367,10 @@ export class PeerBaselines {
         const row = rows.get(id)
         if (row) {
           // Retiring the baseline also hands its captured bytes to retention.
-          if (proof.status === 'removed' && proof.path === row.path)
+          if (
+            (proof.status === 'removed' && proof.path === row.path) ||
+            (proof.status === 'published' && proof.observed !== null)
+          )
             await commitRemoval(tx, row, this.fs)
           await tx.delete(row.path)
         }

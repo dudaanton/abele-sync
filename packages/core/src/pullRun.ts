@@ -273,6 +273,7 @@ export class Puller {
   private followedCheckpoint = false
   private latestSnapshot = false
   private currentHeadPlacement = false
+  private peerCapturePlacement: { fileId: string; revision: string } | null = null
   private recoveryOwners = new Map<string, string>()
 
   private wantsCurrentHead(id: string): boolean {
@@ -297,6 +298,30 @@ export class Puller {
     private readonly opts: PullOptions,
     private readonly report: PullReport
   ) {
+    const peers = opts.peerPublications
+    if (peers?.lookupReconciliation) {
+      this.opts = {
+        ...opts,
+        peerPublications: {
+          withEffectTurn: peers.withEffectTurn.bind(peers),
+          lookup: peers.lookup.bind(peers),
+          record: peers.record?.bind(peers),
+          reconciliationOwner: peers.reconciliationOwner,
+          lookupReconciliation: async (key) => {
+            const result = await peers.lookupReconciliation!(key)
+            if (result.status !== 'unresolved' || result.records.length !== 1) return result
+            const record = result.records[0]
+            // Only the single current-head placement may pass its matching
+            // capture restriction. The owning ledger keeps the victim.
+            return record &&
+              this.peerCapturePlacement?.fileId === record.fileId &&
+              this.peerCapturePlacement.revision === record.revision
+              ? { status: 'none' }
+              : result
+          },
+        },
+      }
+    }
     this.confirm = new Set(opts.recheck)
     placementLimit(opts.placementConcurrency)
     if ((opts.placementConcurrency ?? 1) > 1) this.state = state = placementState(state)
@@ -307,7 +332,7 @@ export class Puller {
       (id) => `pull-refused:${encodeURIComponent(id)}`
     )
     this.hash = opts.hash ?? sha256
-    this.placer = new PullPlacer(client, fs, state, opts, this.hash)
+    this.placer = new PullPlacer(client, fs, state, this.opts, this.hash)
   }
 
   /** Staged changes, one page's worth of work with no cursor to move. */
@@ -393,8 +418,7 @@ export class Puller {
       ...(this.opts.testCurrentHeadPlacement ?? []),
     ])
     for (const change of this.heldFiles.values()) {
-      if (change.op === 'delete' && (await this.peerCaptureRevision(change)))
-        selected.add(change.file_id)
+      if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
     }
     if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
@@ -411,7 +435,9 @@ export class Puller {
       record.generation ===
         (generation === undefined ? await generationOf(this.state) : generation) &&
       record.paths.length === 1 &&
-      record.paths[0] === change.path &&
+      (record.paths[0] === change.path ||
+        record.paths[0] === change.prev_path ||
+        (change.op !== 'delete' && !(await this.state.byFileId(change.file_id)))) &&
       record.artifacts.some((artifact) => artifact.kind === 'capture')
       ? record.revision
       : null
@@ -479,9 +505,17 @@ export class Puller {
     this.report.currentHeadAbsent = [...ids].filter((id) => !selected.has(id))
     const items = [...selected.values()]
     const changes: ChangeItem[] = []
+    const captures: { change: ChangeItem; revision: string }[] = []
     for (const row of items) {
       const change = asCreate(row)
-      if (await this.preserveMoveEdits(row, generation)) changes.push(change)
+      const revision = await this.peerCaptureRevision(change, generation)
+      if (
+        revision &&
+        !(await this.state.byFileId(row.file_id)) &&
+        (await this.fs.stat(row.path)) === null
+      )
+        captures.push({ change, revision })
+      else if (await this.preserveMoveEdits(row, generation)) changes.push(change)
       else this.hold(change)
     }
     let clearedAbsentHold = false
@@ -508,6 +542,14 @@ export class Puller {
     this.currentHeadPlacement = true
     try {
       if (changes.length) await this.page(changes)
+      for (const { change, revision } of captures) {
+        this.peerCapturePlacement = { fileId: change.file_id, revision }
+        try {
+          await this.page([change])
+        } finally {
+          this.peerCapturePlacement = null
+        }
+      }
       await this.finishCurrentHeadOwners(selected, generation)
       if (items.length || changes.length || clearedAbsentHold) await this.save()
     } finally {

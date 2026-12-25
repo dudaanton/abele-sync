@@ -1145,9 +1145,14 @@ export async function recoverRemovals(
             row,
             state && policy.peerPublications
               ? (path) =>
-                  peerOwnershipAllowed(policy.peerPublications, state, [{ path }], {
-                    row: path === row.path ? (decision?.base ?? rolledBack ?? null) : null,
-                  })
+                  peerOwnershipAllowed(
+                    policy.peerPublications,
+                    state,
+                    [{ path }, ...(decision?.restricted ? [{ fileId: decision.base.fileId }] : [])],
+                    {
+                      row: path === row.path ? (decision?.base ?? rolledBack ?? null) : null,
+                    }
+                  )
               : undefined
           )
         )
