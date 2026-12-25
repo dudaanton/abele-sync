@@ -2,6 +2,8 @@ import { expect, it } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import {
   ExpectedWrites,
+  MemoryFileSystem,
+  MemoryStateStore,
   pull,
   recoverPendingPullWrites,
   sha256,
@@ -11,6 +13,10 @@ import {
 import type { PeerPublications, PeerPublicationRecord } from '../../src/peerPublications.js'
 import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
+import { VerdictRecorder } from '../../src/pushRecord.js'
+import type { PushReport } from '../../src/pusher.js'
+import type { PushDisk } from '../../src/pushDisk.js'
+import type { Verdicts } from '../../src/pushVerdicts.js'
 import { SimScheduler } from './scheduler.js'
 
 it.each(['install', 'remove'])('restarts a rolled-back %s publication', async (cut) => {
@@ -110,3 +116,93 @@ it.each(['install', 'remove'])('restarts a rolled-back %s publication', async (c
   })
   expect(await state.byFileId('f')).toBeNull()
 })
+
+it.each(['both deleted', 'push replacement'])(
+  'publishes the departed identity even when %s',
+  async (scenario) => {
+    const fs = new MemoryFileSystem()
+    const state = new MemoryStateStore()
+    const data = new Uint8Array([1])
+    const base = {
+      path: 'a.bin',
+      wirePath: 'a.bin',
+      fileId: 'old',
+      versionId: 'v1',
+      sha: await sha256(data),
+      size: 1,
+      mtime: 1,
+    }
+    await state.put(base)
+    await state.setCursor(1)
+    const change: ChangeItem = {
+      file_id: 'old',
+      path: 'a.bin',
+      seq: 2,
+      version_id: 'v2',
+      op: 'delete',
+      prev_path: null,
+      sha: null,
+      size: null,
+      mtime: null,
+      kind: 'attachment',
+      actor: { kind: 'system', id: 'test', name: 'test' },
+      at: '',
+    }
+    const peers: PeerPublications = {
+      lookup: async () => ({ status: 'none' }),
+      async record(tx, publication) {
+        await tx.setMeta!('host-publication:old', JSON.stringify(publication))
+      },
+    }
+    if (scenario === 'both deleted') {
+      const client = {
+        changes: async () => ({ items: [change], next_since: 2, head_seq: 2 }),
+      } as unknown as EngineClient
+      const paths = new Set([base.path])
+      await pull(client, fs, state, {
+        expected: new ExpectedWrites(),
+        dirty: paths,
+        noted: paths,
+        filter: { excluded: () => false },
+        peerPublications: peers,
+      })
+    } else {
+      await fs.writeAtomic(base.path, data, 1)
+      await state.transaction(async (tx) => {
+        const recorder = new VerdictRecorder(
+          fs,
+          tx,
+          { expected: new ExpectedWrites(), peerPublications: peers },
+          { applied: 0 } as PushReport,
+          sha256,
+          new Map(),
+          {} as PushDisk
+        )
+        await recorder.take(
+          { op: 'delete', file_id: 'old', base_version_id: 'v1' },
+          {
+            status: 'applied',
+            file_id: 'old',
+            version_id: 'v2',
+            seq: 2,
+            path: 'a.bin',
+            sha: null,
+            size: 0,
+            mtime: 2,
+          },
+          0,
+          { bad: new Map() } as unknown as Verdicts
+        )
+      })
+      expect(await fs.read(base.path)).toEqual(data)
+    }
+    expect(await state.byFileId('old')).toBeNull()
+    expect(JSON.parse((await state.getMeta('host-publication:old')) ?? 'null')).toMatchObject({
+      status: 'removed',
+      fileId: 'old',
+      path: 'a.bin',
+      seq: 2,
+      versionId: 'v2',
+    })
+  }
+)

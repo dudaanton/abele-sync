@@ -81,6 +81,38 @@ export interface PeerPublications {
   record?(tx: StateStore, publication: PeerPublicationRecord): Promise<void>
 }
 
+/** The sole host publication boundary. Call inside the transaction settling the row. */
+export async function publishPeerSettlement(
+  port: PeerPublications | undefined,
+  tx: StateStore,
+  entry: StateEntry,
+  change: Pick<ChangeItem, 'seq' | 'version_id'>,
+  effect:
+    | { status: 'removed' }
+    | {
+        status: 'published'
+        from?: string
+        stageId?: string
+        receiptId?: string
+      }
+): Promise<void> {
+  if (!port?.record) return
+  const shared = { seq: change.seq, generation: await generationOf(tx) }
+  await port.record(
+    tx,
+    effect.status === 'removed'
+      ? {
+          ...shared,
+          status: 'removed',
+          fileId: entry.fileId,
+          path: entry.path,
+          wirePath: entry.wirePath,
+          versionId: change.version_id,
+        }
+      : { ...shared, ...effect, entry }
+  )
+}
+
 type Proof = Extract<PeerPublication, { revision: string }>
 const identity = (proof: Proof) =>
   proof.status === 'published' ? proof.entry.fileId : proof.fileId

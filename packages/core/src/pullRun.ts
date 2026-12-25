@@ -1,4 +1,4 @@
-import { PeerBaselines, peerPullAllowed } from './peerPublications.js'
+import { PeerBaselines, peerPullAllowed, publishPeerSettlement } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 import { prepareCaptureCohort } from './removalRetention.js'
 import {
@@ -1433,11 +1433,16 @@ export class Puller {
           await pathOccupant(this.fs, tx, entry.path, entry.fileId)
         ) ||
         (await this.fs.stat(entry.path)) !== null ||
-        (await this.changeRefusal(change))
+        (await this.changeRefusal(change)) ||
+        (this.opts.peerPublications &&
+          !(await peerPullAllowed(this.opts.peerPublications, tx, change, current, entry.path)))
       )
         return
       await tx.delete(entry.path)
       await recordPull(tx, change, true)
+      await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
+        status: 'removed',
+      })
       settled = true
     })
     if (!settled) return false

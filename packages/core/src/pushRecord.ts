@@ -15,6 +15,7 @@ import { inTheWay, sentBy, type Content, type PushDisk } from './pushDisk.js'
 import type { PushReport, Refusal, ResumeOptions } from './pusher.js'
 import type { Aside, Verdicts } from './pushVerdicts.js'
 import type { StateEntry, StateStore } from './state.js'
+import { publishPeerSettlement } from './peerPublications.js'
 import { generationOf, recordKnown, recordPull } from './pullHistory.js'
 import { rejectedOp } from './pushRefusal.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
@@ -133,17 +134,9 @@ export class VerdictRecorder {
     if (result.status === 'applied' && op.op === 'delete') {
       if (previous !== null) {
         await this.state.delete(previous.path)
-        const peers = this.opts.peerPublications
-        if (peers?.record && (await this.fs.stat(previous.path)) === null)
-          await peers.record(this.state, {
-            status: 'removed',
-            fileId: result.file_id,
-            path: previous.path,
-            wirePath: previous.wirePath,
-            versionId: result.version_id,
-            seq: result.seq,
-            generation: await this.generation(),
-          })
+        await publishPeerSettlement(this.opts.peerPublications, this.state, previous, result, {
+          status: 'removed',
+        })
       }
       this.report.applied++
       return
@@ -516,11 +509,8 @@ export class VerdictRecorder {
     }
     await this.state.put(entry)
     if (sha === result.sha)
-      await this.opts.peerPublications?.record?.(this.state, {
+      await publishPeerSettlement(this.opts.peerPublications, this.state, entry, result, {
         status: 'published',
-        entry,
-        seq: result.seq,
-        generation: await this.generation(),
       })
   }
 }

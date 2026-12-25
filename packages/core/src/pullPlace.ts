@@ -1,9 +1,9 @@
-import { peerOwnershipAllowed, peerPullAllowed } from './peerPublications.js'
+import { peerOwnershipAllowed, peerPullAllowed, publishPeerSettlement } from './peerPublications.js'
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
-import { generationOf, olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
+import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
@@ -404,14 +404,8 @@ export class PullPlacer {
         await commitRemoval(tx, entry, this.fs)
         if (change) {
           await recordPull(tx, change, true)
-          await this.opts.peerPublications?.record?.(tx, {
+          await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
             status: 'removed',
-            fileId: entry.fileId,
-            path: entry.path,
-            wirePath: entry.wirePath,
-            versionId: change.version_id,
-            seq: change.seq,
-            generation: await generationOf(tx),
           })
         }
         await tx.setMeta?.(scanHintKey(entry.path), null)
@@ -1268,11 +1262,8 @@ export class PullPlacer {
         await tx.put(entry)
         if (this.sequenceKnown) {
           await recordPull(tx, change)
-          await this.opts.peerPublications?.record?.(tx, {
+          await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
             status: 'published',
-            entry,
-            seq: change.seq,
-            generation: await generationOf(tx),
             from: from ?? undefined,
             stageId,
             receiptId,
