@@ -239,10 +239,13 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
-  // These 20 create cells exercise the handoff and current body placement
-  // through V2, including withdrawal of the intent's historical body.
+  // These 30 create cells exercise current placement after a remote update,
+  // move, or withdrawal of the intent's historical body.
   const recoverCreateFromHead =
-    intent === 'create' && !peer && !extra && (event === 'update' || event === 'withdrawal')
+    intent === 'create' &&
+    !peer &&
+    !extra &&
+    (event === 'update' || event === 'move' || event === 'withdrawal')
   const run = known ? it.fails : it
   run(
     known ? `${cell} [BUG: ${known}]` : cell,

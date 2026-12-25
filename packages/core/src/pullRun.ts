@@ -704,8 +704,13 @@ export class Puller {
               path !== entry?.path &&
               !record?.preservedCopies?.includes(path) &&
               (await this.fs.stat(path)) !== null
-            )
-              return
+            ) {
+              // A create never owned a previous baseline at this name. A
+              // separately published identity can own it after the head moves.
+              if (!row || record?.baseline !== null || record.interruptedMove) return
+              const occupant = await tx.get(path)
+              if (!occupant || occupant.fileId === id) return
+            }
           if (record) await releaseReconciliation(tx, id, revision)
           owners.delete(id)
           await saveCurrentHeadOwners(tx, owners)
