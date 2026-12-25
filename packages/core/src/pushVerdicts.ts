@@ -1,5 +1,5 @@
 import { assertHostPath } from './pathAdmission.js'
-import { normalisePath, type CommitOp, type CommitOpResult } from '@abele/sync-protocol'
+import { kindOf, normalisePath, type CommitOp, type CommitOpResult } from '@abele/sync-protocol'
 import {
   bytesFor,
   localContentSource,
@@ -10,6 +10,8 @@ import {
   shaIndex,
 } from './apply.js'
 import type { EngineClient } from './engineClient.js'
+import { ConflictCopyError, keepCopy } from './conflictCopy.js'
+import { peerOwnershipAllowed } from './peerPublications.js'
 import { checkCancellation } from './cancellation.js'
 import { isFileFailure } from './fileRetry.js'
 import { touchesDeferred, type Staged } from './defer.js'
@@ -206,6 +208,35 @@ export class VerdictPlanner {
         if (sent !== null && this.opts.filter?.excluded(result.path, result.size)) {
           aside.set(at, await this.asideOf(op, result, sent.sha, previous))
           continue
+        }
+        // Binary races can keep the submitted edit only in version history.
+        // Publish a visible copy before installing the winning head.
+        if (
+          op.op === 'modify' &&
+          result.status === 'merged' &&
+          kindOf(result.path, '') !== 'note' &&
+          incoming !== op.sha
+        ) {
+          const peers = this.opts.peerPublications
+          const copy = await keepCopy(
+            this.client,
+            this.fs,
+            this.opts.filter,
+            { path: file, label: 'local ', content: op },
+            peers && {
+              peers,
+              state: this.state,
+              authorize: (path) =>
+                peerOwnershipAllowed(peers, this.state, [{ path: file }, { path }], {
+                  row: previous,
+                }),
+              signal: this.opts.signal,
+            }
+          ).catch((error: unknown) => {
+            if (!(error instanceof ConflictCopyError)) throw error
+            throw new EngineError('io', error.message, error)
+          })
+          this.opts.log?.(`push: ${file}: kept submitted bytes as ${copy}`)
         }
         writes.set(at, incoming)
         wanted.add(incoming)

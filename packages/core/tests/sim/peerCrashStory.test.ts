@@ -1430,8 +1430,7 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
-// BUG: The local edit disappears after a sealed update and a second crash.
-it.fails(
+it(
   'preserves the offline edit in the mixed recovery story (seed 2061)',
   () => recoveryMutationStory(2061),
   120_000
@@ -1439,6 +1438,11 @@ it.fails(
 it(
   'preserves an equal-content recreation in the mixed recovery story (seed 983)',
   () => recoveryMutationStory(983),
+  120_000
+)
+it(
+  'preserves the offline edit and clears stages with a stopped peer (seed 4745)',
+  () => recoveryMutationStory(4745),
   120_000
 )
 if (recoveryMutationSeeds.length)
