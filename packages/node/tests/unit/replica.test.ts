@@ -2,7 +2,7 @@ import { mkdtemp, rm, readFile, readdir, symlink, unlink } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { selectiveDefaults, SyncEngine } from '@abele/sync-core'
+import { selectiveDefaults, sha256, SyncEngine } from '@abele/sync-core'
 import { encodeAccessToken } from '@abele/sync-protocol'
 import releasedPulls from '../../../core/tests/fixtures/released-pull-5ee4498.json' with { type: 'json' }
 import {
@@ -13,6 +13,7 @@ import {
   SqliteStateStore,
   stateDbFile,
 } from '../../src/index.js'
+import { NodeFileSystem } from '../../src/nodeFs.js'
 
 // A stable boot clock keeps these composition checks independent of host OS permissions.
 vi.mock('node:os', async (original) => ({
@@ -232,7 +233,16 @@ it('opens from a key, recovers before writes, and releases its owned lock on clo
     try {
       expect(transport).toHaveBeenCalledTimes(1)
       expect(readConfig(dir)?.deviceToken).toBe(key)
-      await replica.fs.writeAtomic('example.md', new TextEncoder().encode('example'), 1000)
+      const path = 'example.md'
+      const body = new TextEncoder().encode('example')
+      await replica.fs.writeAtomic(path, body, 1000)
+      await replica.state.put({
+        ...(await replica.fs.stat(path))!,
+        wirePath: path,
+        fileId: 'example',
+        versionId: 'v1',
+        sha: await sha256(body),
+      })
       expect(await readFile(join(dir, 'example.md'), 'utf8')).toBe('example')
       await expect(acquireLock(dir)).rejects.toThrow(/another abele-sync/)
     } finally {
@@ -241,14 +251,27 @@ it('opens from a key, recovers before writes, and releases its owned lock on clo
     const lock = await acquireLock(dir)
     lock()
     replica.close()
-    const reopened = await openNodeReplica({
-      dir,
-      key,
-      fetch: async () => {
-        throw new Error('unexpected request')
-      },
-    })
-    reopened.close()
+    const read = vi.spyOn(NodeFileSystem.prototype, 'read')
+    const openRead = vi.spyOn(NodeFileSystem.prototype, 'openRead')
+    try {
+      const reopened = await openNodeReplica({
+        dir,
+        key,
+        fetch: async () => {
+          throw new Error('unexpected request')
+        },
+      })
+      try {
+        expect(await reopened.state.byFileId('example')).toMatchObject({ path: 'example.md' })
+        expect(read.mock.calls.map(([path]) => path)).not.toContain('example.md')
+        expect(openRead.mock.calls.map(([path]) => path)).not.toContain('example.md')
+      } finally {
+        reopened.close()
+      }
+    } finally {
+      read.mockRestore()
+      openRead.mockRestore()
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
