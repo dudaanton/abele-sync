@@ -660,7 +660,7 @@ export class SyncCycle {
       peerScanFilter(this.ctx.opts.peerPublications, scanningFs, state, this.scanFilter, scheduling)
     )
     if (peers?.changed) invalidateInventory()
-    const known = peers?.changed || peers?.blocked.size ? undefined : observed
+    const known = peers?.changed || currentFilter !== this.scanFilter ? undefined : observed
     const verifyPaths = await work.set(
       chain(known === undefined ? inspection.found.dirty : [], reported)
     )

@@ -1,4 +1,9 @@
-import { lookupReconciliation, type ReconciliationLookup } from './pullReconciliation.js'
+import {
+  currentHeadOwners,
+  lookupReconciliation,
+  reconciliationById,
+  type ReconciliationLookup,
+} from './pullReconciliation.js'
 import { caseKey, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -403,6 +408,16 @@ export async function peerScanFilter(
   filter: ScanFilter,
   scheduling: ScanScheduling
 ) {
+  const protectedPaths = new Set<string>()
+  for (const [id, revision] of await currentHeadOwners(state)) {
+    const record = await reconciliationById(state, id)
+    if (record?.revision !== revision || !record.interruptedMove || !record.baseline) continue
+    const entry = await state.byFileId(id)
+    if (entry?.versionId !== record.baseline.versionId) continue
+    for (const path of record.paths) protectedPaths.add(caseKey(path))
+  }
+  const excluded = (path: string, size: number) =>
+    protectedPaths.has(caseKey(path)) || filter.excluded(path, size)
   const peers = port
     ? new PeerBaselines(port, fs, state, filter, scheduling.signal, true)
     : undefined
@@ -422,13 +437,14 @@ export async function peerScanFilter(
     }
   }
   return {
-    filter: peers?.blocked.size
-      ? {
-          unresolved,
-          excluded: (path: string, size: number) =>
-            peers.blocked.has(path) || filter.excluded(path, size),
-        }
-      : filter,
+    filter:
+      peers?.blocked.size || protectedPaths.size
+        ? {
+            unresolved,
+            excluded: (path: string, size: number) =>
+              peers?.blocked.has(path) === true || excluded(path, size),
+          }
+        : filter,
     peers,
   }
 }

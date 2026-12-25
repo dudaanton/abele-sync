@@ -245,7 +245,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
   // Ordinary installs and move boundaries use the current-head handoff.
   const recoverFromHead =
     !peer &&
-    (!extra || extra === 'recovery crash') &&
+    (!extra || extra === 'recovery crash' || extra === 'retry snapshot' || extra === 'changing') &&
     (intent === 'create' ||
       intent === 'update' ||
       intent === 'installed update' ||
@@ -848,6 +848,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
                 : interrupted
             if (extra?.includes('withdrawal')) withdrawn = interrupted.version_id
             if (extra === 'delete withdrawal cleanup') {
+              // Exercise the same late save at current-head artifact cleanup
+              // in place of cleanup during historical absence replay (2 cells).
               const nextPath = 'current.bin'
               const latest = await commit({
                 op: 'move',
@@ -858,7 +860,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               let failed = false
               const failCleanup = async () => {
                 failed = true
-                expect(await state.byFileId(id)).toBeNull()
+                expect((await currentHeadOwners(state)).has(id)).toBe(true)
                 await fs.writeAtomic(target, bytes(edited), scheduler.now())
                 throw Object.assign(new Error('cleanup failed'), { code: 'EIO' })
               }
@@ -871,18 +873,29 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               } else {
                 const discard = fs.discardStage.bind(fs)
                 fs.discardStage = async (stage) => {
-                  // The old stage first gives way to one conditional on absence.
-                  if (!failed && stage !== recorded.stageId) await failCleanup()
+                  if (!failed && stage === recorded.stageId) await failCleanup()
                   await discard(stage)
                 }
               }
-              engine = open()
-              await engine.sync()
+              const client = makeClient(peerToken)
+              await client.prepare(fs, state)
+              await recoverPendingPullWrites(fs, state, [id], client, {
+                currentHeadConnection: 'A',
+                currentHeadMoves: true,
+              })
+              await expect(
+                pull(client, fs, state, {
+                  expected: new ExpectedWrites(),
+                  filter: { excluded: () => false },
+                  dirty: new Set(),
+                  prefetchBytes: mode === 'buffered' ? 64 : 0,
+                })
+              ).rejects.toThrow('cleanup failed')
               expect(failed).toBe(true)
-              await engine.retryNow()
-              await engine.sync()
+              engine = open()
+              for (let round = 0; round < 4; round++) await engine.sync()
               expect(await fs.read(nextPath)).toEqual(bytes('latest'))
-              expect(await fs.read(target)).toEqual(bytes(edited))
+              expect([...fs.snapshot().values()]).toContainEqual(bytes(edited))
               expect(await state.byFileId(id)).toMatchObject({ versionId: latest.version_id })
               expect(await state.getMeta(key)).toBeNull()
               expect(engine.status.waitingFiles ?? []).toEqual([])
@@ -892,12 +905,23 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             peerState = peerState.reopen()
             await syncPeer()
             expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+            const handoff = () =>
+              recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+                currentHeadConnection: 'A',
+                currentHeadMoves: true,
+                peerPublications,
+              })
+            await handoff()
             if (extra === 'delete save') {
-              const save = () => fs.writeAtomic(target, bytes(edited), scheduler.now())
+              let saved = false
+              const save = async () => {
+                saved = true
+                await fs.writeAtomic(target, bytes(edited), scheduler.now())
+              }
               if (mode === 'buffered') {
                 const effect = fs.conditionalFile.bind(fs)
                 fs.conditionalFile = async (op) => {
-                  if (op.path === target && op.effect.kind === 'write') {
+                  if (!saved && op.path === target && op.effect.kind === 'write') {
                     expect(op.expected).toBeNull()
                     await save()
                   }
@@ -910,22 +934,27 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
                   const stage = await begin(...args)
                   const commit = stage.commit
                   stage.commit = async (signal) => {
-                    await save()
+                    if (!saved) await save()
                     await commit(signal)
                   }
                   return stage
                 }
               }
               engine = open()
-              await engine.sync()
-              expect(await fs.read(target)).toEqual(bytes(edited))
+              for (let round = 0; round < 4; round++) await engine.sync()
+              expect(saved).toBe(true)
+              expect([...fs.snapshot().values()]).toContainEqual(bytes(edited))
+              expect(await state.getMeta(key)).toBeNull()
+              expect(await currentHeadOwners(state)).toEqual(new Map())
               expect(sent.filter((op) => op.op === 'delete')).toEqual([])
               return
             }
             if (extra?.endsWith('restart')) {
+              // The original restart cuts now interrupt current-head placement
+              // with the same destination, mode, and peer setup (8 cells).
               const interrupt = () => {
                 scheduler.crash()
-                throw new Error('interrupted during absence replay')
+                throw new Error('interrupted during current-head placement')
               }
               if (mode === 'buffered') {
                 const effect = fs.conditionalFile.bind(fs)
@@ -943,24 +972,16 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               }
               engine = open()
               await expect(engine.sync()).rejects.toThrow(
-                /interrupted during absence replay|abandoned epoch/
+                /interrupted during current-head placement|abandoned epoch/
               )
               expect(scheduler.epoch).toBe(2)
               await engine.stop()
               fs = fs.reopen()
               state = state.reopen()
               peerState = peerState.reopen()
-              expect(await state.getMeta(key)).not.toBeNull()
+              expect((await currentHeadOwners(state)).has(id)).toBe(true)
+              await handoff()
             }
-            if (
-              extra === 'delete' ||
-              extra === 'delete withdrawal' ||
-              extra === 'delete withdrawal tombstone'
-            )
-              await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-                currentHeadConnection: 'A',
-                currentHeadMoves: true,
-              })
             engine = open()
             const recovery = await engine.sync()
             expect(recovery.pull.held.filter((change) => change.op === 'delete')).toEqual([])
@@ -1005,22 +1026,22 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               if (name === target) reads++
               return openRead(name)
             }
-            await recoverPendingPullWrites(fs, state, [id], initialClient)
-            if (extra === 'incoming proof') {
-              expect(await state.getMeta(key)).not.toBeNull()
-              expect(reads).toBe(0)
-              // A content match does not establish that this stage installed the bytes.
-              const reopen = fs.reopenStage.bind(fs)
-              fs.reopenStage = async (stageId) => {
-                const stage = await reopen(stageId)
-                stage.installed = async () => stageId === recorded.stageId
-                return stage
-              }
-              await recoverPendingPullWrites(fs, state, [id], initialClient)
-            }
-            expect(await state.getMeta(key)).toBeNull()
-            expect(await fs.read(target)).toEqual(bytes(pending))
+            await recoverPendingPullWrites(fs, state, [id], initialClient, {
+              currentHeadConnection: 'A',
+              currentHeadMoves: true,
+            })
+            // Equal bytes do not prove that the private stage installed them.
+            expect(await state.byFileId(id)).toMatchObject({ versionId: original.version_id })
+            expect((await currentHeadOwners(state)).has(id)).toBe(true)
             expect(reads).toBe(0)
+            engine = open()
+            for (let round = 0; round < 4; round++) await engine.sync()
+            expect(await state.byFileId(id)).toMatchObject({ versionId: interrupted.version_id })
+            expect(await state.getMeta(key)).toBeNull()
+            expect(await currentHeadOwners(state)).toEqual(new Map())
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            expect(fs.stages.size).toBe(0)
+            expect(sent.filter((op) => op.op === 'delete')).toEqual([])
             return
           }
         }
@@ -1137,6 +1158,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
             return openRead(name)
           }
+          await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+            currentHeadConnection: 'A',
+            currentHeadMoves: true,
+          })
           engine = open()
           await engine.sync()
           expect(changed).toBe(true)
@@ -1147,17 +1172,27 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         if (extra === 'changing') {
           const openRead = fs.openRead.bind(fs)
           let attempts = 0
+          let changing = true
           fs.openRead = async (name) => {
-            if (name === target && attempts++ < 2)
+            if (name === target && changing) {
+              attempts++
               throw new EngineError('conflict', 'edited during read')
+            }
             return openRead(name)
           }
           await fs.writeAtomic('other.bin', bytes('independent edit'), scheduler.now())
+          await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+            currentHeadConnection: 'A',
+            currentHeadMoves: true,
+          })
           engine = open()
           await engine.sync()
-          expect(attempts).toBe(2)
-          expect(await state.getMeta(key)).not.toBeNull()
+          expect(attempts).toBeGreaterThan(0)
+          expect((await currentHeadOwners(state)).has(id)).toBe(true)
+          expect(await fs.read(target)).toEqual(bytes(edited))
+          expect(sent.filter((op) => op.op === 'delete')).toEqual([])
           expect((await remote.manifest()).items.map((row) => row.path)).toContain('other.bin')
+          changing = false
           await engine.retryNow()
           await engine.stop()
         }
@@ -1169,9 +1204,13 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           }
           Object.assign(fs, { boundedReadAvailable: async (name: string) => name !== target })
           await fs.writeAtomic('other.bin', bytes('independent edit'), scheduler.now())
+          await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+            currentHeadConnection: 'A',
+            currentHeadMoves: true,
+          })
           engine = open()
           await engine.rescan()
-          expect(await state.getMeta(key)).not.toBeNull()
+          expect((await currentHeadOwners(state)).has(id)).toBe(true)
           expect(await fs.stat(path)).toBeNull()
           expect(await fs.read(target)).toEqual(bytes(edited))
           expect(sent.filter((op) => op.op === 'delete')).toEqual([])

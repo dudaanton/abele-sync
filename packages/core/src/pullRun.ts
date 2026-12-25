@@ -598,9 +598,9 @@ export class Puller {
         const identity = (await this.fs.fileIdentity?.(path)) ?? undefined
         const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal).catch(
           async (error: unknown) => {
-            if (error instanceof EngineError && error.code === 'io' && !(await this.fs.stat(path)))
-              return null
-            throw error
+            if (!(error instanceof EngineError) || error.code !== 'io') throw error
+            if (!(await this.fs.stat(path))) return null
+            throw new ConflictCopyError(error.message)
           }
         )
         if (!proof) continue
