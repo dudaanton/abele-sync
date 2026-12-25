@@ -234,50 +234,69 @@ export function recoverPullIntents(
   state: StateStore,
   fileIds: readonly string[],
   client?: Parameters<typeof recoverPendingPullWrites>[3],
-  opts: Omit<
-    NonNullable<Parameters<typeof recoverPendingPullWrites>[4]>,
-    'currentHeadConnection' | 'currentHeadMoves'
-  > = {}
+  opts: PullRecoveryOptions = {}
 ) {
-  return recoverPendingPullWrites(fs, state, fileIds, client, {
-    ...opts,
-    currentHeadConnection: opts.peerPublications?.reconciliationOwner ?? 'local',
-    currentHeadMoves: true,
-  })
+  return recoverPullWrites(
+    fs,
+    state,
+    fileIds,
+    client,
+    opts,
+    opts.peerPublications?.reconciliationOwner ?? 'local'
+  )
+}
+
+interface PullRecoveryOptions {
+  signal?: AbortSignal
+  filter?: ScanFilter
+  expected?: ExpectedWrites
+  retries?: FileRetries
+  peerPublications?: PeerPublicationAccess
+  log?: (message: string) => void
 }
 
 /** Settle durable pull effects before scan can classify their missing source as a delete. */
-export async function recoverPendingPullWrites(
+export function recoverPendingPullWrites(
   fs: FileSystem,
   state: StateStore,
   fileIds: readonly string[],
   client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal'>,
-  opts: {
-    signal?: AbortSignal
-    filter?: ScanFilter
-    expected?: ExpectedWrites
-    retries?: FileRetries
-    peerPublications?: PeerPublicationAccess
-    currentHeadConnection?: string
-    currentHeadMoves?: boolean
+  opts: PullRecoveryOptions = {}
+) {
+  return recoverPullWrites(fs, state, fileIds, client, opts, null)
+}
+
+async function recoverPullWrites(
+  fs: FileSystem,
+  state: StateStore,
+  fileIds: readonly string[],
+  client: Parameters<typeof recoverPendingPullWrites>[3],
+  opts: PullRecoveryOptions & {
     replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
-    log?: (message: string) => void
-  } = {}
+  },
+  connection: string | null
 ): Promise<{ held: ChangeItem[] }> {
   const peers = opts.peerPublications
   if (peers?.withEffectTurn) {
     const pending: (() => Promise<void>)[] = []
     const recover = () =>
-      recoverPendingPullWrites(fs, state, fileIds, client, {
-        ...opts,
-        replay: { peers, pending },
-        peerPublications: {
-          lookup: peers.lookup.bind(peers),
-          lookupReconciliation: peers.lookupReconciliation?.bind(peers),
-          reconciliationOwner: peers.reconciliationOwner,
-          record: peers.record?.bind(peers),
+      recoverPullWrites(
+        fs,
+        state,
+        fileIds,
+        client,
+        {
+          ...opts,
+          replay: { peers, pending },
+          peerPublications: {
+            lookup: peers.lookup.bind(peers),
+            lookupReconciliation: peers.lookupReconciliation?.bind(peers),
+            reconciliationOwner: peers.reconciliationOwner,
+            record: peers.record?.bind(peers),
+          },
         },
-      })
+        connection
+      )
     const report = await runPeerRecovery(peers, recover, opts.signal)
     for (const replay of pending) await replay()
     return report
@@ -380,12 +399,7 @@ export async function recoverPendingPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
-      const connection = opts.currentHeadConnection
-      if (
-        connection &&
-        (opts.currentHeadMoves ||
-          (intent.from === null && (!intent.base || intent.base.path === intent.target)))
-      ) {
+      if (connection !== null) {
         if (
           intent.heldOrder !== undefined ||
           (await readStaged(state)).some((decision) => decision.file_id === fileId)

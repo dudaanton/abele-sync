@@ -19,7 +19,7 @@ import { sha256 } from '../../src/hash.js'
 import { SyncEngine } from '../../src/engine.js'
 import { selectiveDefaults } from '../../src/selective.js'
 import type { EngineClient } from '../../src/engineClient.js'
-import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
+import { recoverPendingPullWrites, recoverPullIntents } from '../../src/pullRecovery.js'
 
 async function seedCurrentHeadHandoff(
   state: MemoryStateStore,
@@ -561,18 +561,12 @@ it('hands a private in-place receipt to the current head without replaying it', 
     'unused-receipt'
   )
   const requests: string[] = []
-  await recoverPendingPullWrites(
-    f.fs,
-    f.state,
-    [f.change.file_id],
-    {
-      getBlob: async (hash) => {
-        requests.push(hash)
-        throw new Error('historical download')
-      },
+  await recoverPullIntents(f.fs, f.state, [f.change.file_id], {
+    getBlob: async (hash) => {
+      requests.push(hash)
+      throw new Error('historical download')
     },
-    { currentHeadConnection: 'owner' }
-  )
+  })
   expect(requests).toEqual([])
   expect(await f.state.getMeta('pull-write:file')).toBeNull()
   expect(await lookupReconciliation([f.state], { path })).toMatchObject({ status: 'unresolved' })
@@ -620,9 +614,7 @@ it('keeps the in-place handoff owner through protected current-head preparation'
   await f.state.put(base)
   await f.fs.writeAtomic(path, old, 1)
   await new PendingPullWrites(f.state).prepare(f.change, base, path, null, undefined, 'legacy')
-  await recoverPendingPullWrites(f.fs, f.state, [base.fileId], undefined, {
-    currentHeadConnection: 'owner',
-  })
+  await recoverPullIntents(f.fs, f.state, [base.fileId], undefined, {})
   const restriction = await lookupReconciliation([f.state], { path })
   const conditional = f.fs.conditionalFile!.bind(f.fs)
   f.fs.conditionalFile = async (op) => {
@@ -668,15 +660,13 @@ it('keeps a partial in-place stage owned across restart until cleanup', async ()
     null,
     stage.id
   )
-  await recoverPendingPullWrites(fs, f.state, [f.change.file_id], undefined, {
-    currentHeadConnection: 'owner',
-  })
+  await recoverPullIntents(fs, f.state, [f.change.file_id], undefined, {})
   expect(fs.stages.has(stage.id)).toBe(true)
   expect(await f.state.getMeta('pull-cleanup-head')).not.toBeNull()
   expect(await f.state.getMeta('pull-write:file')).toBeNull()
 
   // A new recovery instance reloads the durable cleanup owner.
-  await recoverPendingPullWrites(fs, f.state, [])
+  await recoverPullIntents(fs, f.state, [])
   expect(fs.stages.has(stage.id)).toBe(false)
   expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
   expect(await fs.stat(f.change.path)).toBeNull()
@@ -733,18 +723,12 @@ it.each(['absent', 'edited', 'original', 'unproven'] as const)(
     )
     const before = await f.fs.stat(target)
     const reads: string[] = []
-    await recoverPendingPullWrites(
-      f.fs,
-      f.state,
-      [base.fileId],
-      {
-        getBlob: async (hash) => {
-          reads.push(hash)
-          throw new Error('historical download')
-        },
+    await recoverPullIntents(f.fs, f.state, [base.fileId], {
+      getBlob: async (hash) => {
+        reads.push(hash)
+        throw new Error('historical download')
       },
-      { currentHeadConnection: 'owner', currentHeadMoves: true }
-    )
+    })
     expect(reads).toEqual([])
     expect(await f.state.getMeta('pull-write:file')).toBeNull()
     if (occupied) expect(await f.fs.read(source)).toEqual(new Uint8Array([8]))
@@ -793,13 +777,15 @@ it.each(['absent', 'edited', 'original', 'unproven'] as const)(
     }
     const report = await pull(f.client, f.fs, f.state, opts)
     if (unproven) {
-      expect(report.held).toMatchObject([{ file_id: base.fileId }])
-      expect(await f.fs.read(target)).toEqual(old)
+      // Equal old bytes without the original identity are user content.
+      // Placement can finish once a public copy preserves those bytes.
+      const copies: Uint8Array[] = []
+      for await (const file of f.fs.list())
+        if (file.path !== target && !file.path.startsWith('.abele-sync/'))
+          copies.push(await f.fs.read(file.path))
+      expect(copies).toContainEqual(old)
       expect(await retentionSnapshot(f.fs)).toEqual([])
-      expect(await lookupReconciliation([f.state], { path: target })).toMatchObject({
-        status: 'unresolved',
-      })
-      return
+      expect(report.held).toEqual([])
     }
     expect(await f.fs.stat(source)).toBeNull()
     expect(await f.fs.read(target)).toEqual(f.bytes)

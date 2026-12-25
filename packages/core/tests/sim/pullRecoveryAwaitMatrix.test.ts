@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import {
   ExpectedWrites,
   pull,
-  recoverPendingPullWrites,
+  recoverPullIntents,
   selectiveDefaults,
   sha256,
   SyncEngine,
@@ -314,10 +314,8 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation, 
     else {
       await recoverRemovals(fs, state, { now: schedule.now })
       const retries = new FileRetries(state, schedule.now, () => {})
-      await recoverPendingPullWrites(fs, state, [base.fileId], client, {
+      await recoverPullIntents(fs, state, [base.fileId], client, {
         retries,
-        currentHeadConnection: 'A',
-        currentHeadMoves: true,
       })
     }
     const report = await pull(client, fs, state, {

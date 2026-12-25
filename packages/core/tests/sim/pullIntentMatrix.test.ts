@@ -11,7 +11,7 @@ import {
   decodePullIntent,
   pull,
   peerEffectQueue,
-  recoverPendingPullWrites,
+  recoverPullIntents,
   selectiveDefaults,
 } from '../../src/index.js'
 import { PullPlacer } from '../../src/pullPlace.js'
@@ -656,10 +656,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           }
           const client = makeClient(peerToken)
           await client.prepare(fs, state)
-          await recoverPendingPullWrites(fs, state, [id], client, {
-            currentHeadConnection: 'A',
-            currentHeadMoves: true,
-          })
+          await recoverPullIntents(fs, state, [id], client, {})
           const manifest = client.manifest.bind(client)
           client.manifest = async (...args) => {
             if (!fired && recoveryCut.boundary === 'manifest read') await alter()
@@ -759,9 +756,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
           }
           if (intent !== 'removal')
-            await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-              currentHeadConnection: 'A',
-              currentHeadMoves: true,
+            await recoverPullIntents(fs, state, [id], makeClient(peerToken), {
               peerPublications,
             })
           engine = open()
@@ -892,10 +887,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               }
               const client = makeClient(peerToken)
               await client.prepare(fs, state)
-              await recoverPendingPullWrites(fs, state, [id], client, {
-                currentHeadConnection: 'A',
-                currentHeadMoves: true,
-              })
+              await recoverPullIntents(fs, state, [id], client, {})
               await expect(
                 pull(client, fs, state, {
                   expected: new ExpectedWrites(),
@@ -919,9 +911,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             await syncPeer()
             expect(sent.filter((op) => op.op === 'delete')).toEqual([])
             const handoff = () =>
-              recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-                currentHeadConnection: 'A',
-                currentHeadMoves: true,
+              recoverPullIntents(fs, state, [id], makeClient(peerToken), {
                 peerPublications,
               })
             await handoff()
@@ -1039,10 +1029,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               if (name === target) reads++
               return openRead(name)
             }
-            await recoverPendingPullWrites(fs, state, [id], initialClient, {
-              currentHeadConnection: 'A',
-              currentHeadMoves: true,
-            })
+            await recoverPullIntents(fs, state, [id], initialClient, {})
             // Equal bytes do not prove that the private stage installed them.
             expect(await state.byFileId(id)).toMatchObject({ versionId: original.version_id })
             expect((await currentHeadOwners(state)).has(id)).toBe(true)
@@ -1134,10 +1121,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           // the local edit, before current-head placement finishes.
           const client = makeClient(peerToken)
           await client.prepare(fs, state)
-          await recoverPendingPullWrites(fs, state, [id], client, {
-            currentHeadConnection: 'A',
-            currentHeadMoves: true,
-          })
+          await recoverPullIntents(fs, state, [id], client, {})
           const conditional = fs.conditionalFile.bind(fs)
           fs.conditionalFile = async (op) => {
             const applied = await conditional(op)
@@ -1171,10 +1155,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
             return openRead(name)
           }
-          await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-            currentHeadConnection: 'A',
-            currentHeadMoves: true,
-          })
+          await recoverPullIntents(fs, state, [id], makeClient(peerToken), {})
           engine = open()
           await engine.sync()
           expect(changed).toBe(true)
@@ -1194,10 +1175,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             return openRead(name)
           }
           await fs.writeAtomic('other.bin', bytes('independent edit'), scheduler.now())
-          await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-            currentHeadConnection: 'A',
-            currentHeadMoves: true,
-          })
+          await recoverPullIntents(fs, state, [id], makeClient(peerToken), {})
           engine = open()
           await engine.sync()
           expect(attempts).toBeGreaterThan(0)
@@ -1217,10 +1195,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           }
           Object.assign(fs, { boundedReadAvailable: async (name: string) => name !== target })
           await fs.writeAtomic('other.bin', bytes('independent edit'), scheduler.now())
-          await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-            currentHeadConnection: 'A',
-            currentHeadMoves: true,
-          })
+          await recoverPullIntents(fs, state, [id], makeClient(peerToken), {})
           engine = open()
           await engine.rescan()
           expect((await currentHeadOwners(state)).has(id)).toBe(true)
