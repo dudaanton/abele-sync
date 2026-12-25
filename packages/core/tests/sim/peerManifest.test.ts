@@ -99,3 +99,35 @@ it('uses an older tombstone to separate a replacement that now owns its path', a
   expect(await state.byFileId(old.fileId)).toBeNull()
   expect(await state.byFileId(replacement.fileId)).toEqual(replacement)
 })
+
+it.each([1, 2])(
+  'retires a tombstone without touching a local recreation with byte %s',
+  async (byte) => {
+    const fs = new MemoryFileSystem()
+    const state = new MemoryStateStore()
+    const old = await row()
+    const recreated = new Uint8Array([byte])
+    await fs.writeAtomic(old.path, recreated, 1)
+    await state.put(old)
+    const port: PeerPublications = {
+      async lookup(key) {
+        if ('path' in key) return { status: 'none' }
+        return {
+          status: 'removed',
+          fileId: old.fileId,
+          versionId: 'deleted',
+          seq: 2,
+          path: old.path,
+          wirePath: old.wirePath,
+          generation: null,
+          revision: 'd',
+        }
+      },
+    }
+    await new PeerBaselines(port, fs, state, { excluded: () => false }).reconcile({
+      fileId: old.fileId,
+    })
+    expect(await state.byFileId(old.fileId)).toBeNull()
+    expect(await fs.read(old.path)).toEqual(recreated)
+  }
+)

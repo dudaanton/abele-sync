@@ -288,7 +288,14 @@ export class PeerBaselines {
         const stat = await this.fs.stat(physical(proof))
         if (proof.status === 'removed') {
           const name = this.fs.pathKey?.(proof.path) ?? caseKey(proof.path)
-          if (stat && !destinations.has(name)) return false
+          if (
+            stat &&
+            !destinations.has(name) &&
+            !checked.some(
+              ({ key, status }) => 'path' in key && key.path === proof.path && status === 'none'
+            )
+          )
+            return false
         } else if (proof.observed === null) {
           if (stat) return false
         } else if (
