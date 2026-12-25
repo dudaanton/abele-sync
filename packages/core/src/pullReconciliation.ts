@@ -116,3 +116,33 @@ export function classifyReconciliation(evidence: ReconciliationEvidence) {
   if (present.content === 'local') return { state: 'local content present' } as const
   return { state: 'received bytes present' } as const
 }
+
+export type ReconciliationKey = { fileId: string } | { path: string }
+export type ReconciliationLookup =
+  | { status: 'none' | 'unavailable' }
+  | { status: 'unresolved'; records: readonly ReconciliationRecord[] }
+
+/** Read durable committed ledgers, including stopped connections. An unavailable
+ * ledger cannot be treated as an empty one. The host supplies overlapping ledgers
+ * in the caller's physical path space, under its shared effect turn for mutations.
+ * This lookup neither starts an engine nor reads the filesystem.
+ */
+export async function lookupReconciliation(
+  ledgers: readonly (StateStore | null)[],
+  key: ReconciliationKey
+): Promise<ReconciliationLookup> {
+  const records: ReconciliationRecord[] = []
+  for (const ledger of ledgers) {
+    if (!ledger?.getMeta) return { status: 'unavailable' }
+    try {
+      if ('path' in key) records.push(...(await reconciliationByPath(ledger, key.path)))
+      else {
+        const record = await reconciliationById(ledger, key.fileId)
+        if (record) records.push(record)
+      }
+    } catch {
+      return { status: 'unavailable' }
+    }
+  }
+  return records.length ? { status: 'unresolved', records } : { status: 'none' }
+}

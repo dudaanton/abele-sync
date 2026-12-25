@@ -1,3 +1,4 @@
+import type { ReconciliationLookup } from './pullReconciliation.js'
 import { caseKey, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -85,6 +86,11 @@ export interface PeerPublicationAccess {
   withEffectTurn?: PeerEffectTurn
 
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
+  /** Optional index over other overlapping durable ledgers, including stopped
+   * engines. Paths are physical paths in the caller's vault. Read committed
+   * rows without acquiring the effect turn. A single-connection host omits it.
+   */
+  lookupReconciliation?(key: PeerPublicationKey): Promise<ReconciliationLookup>
   /** Called after the filesystem effect, inside the transaction that updates the ledger
    * and acknowledges the intent. Use only tx for state writes and expose the record only
    * after commit. The callback may replay after rollback. Receipt references are available
