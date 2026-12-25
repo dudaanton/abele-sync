@@ -510,7 +510,31 @@ export class PendingPullWrites {
     }
   }
 
-  /** A newer peer state can supersede an update whose write never installed. */
+  /** A peer can replace a move baseline once its original object has left the
+   * source. At the old destination, that object must either be accounted for
+   * by the peer installation or have left as well. A recreated object belongs
+   * to the scanner. Keep the intent when the host cannot establish this. */
+  private async relinquishedMove(
+    pending: PendingPullWrite,
+    peerOwnsTarget: boolean
+  ): Promise<boolean> {
+    if (!this.fs || pending.from === null || pending.base?.path !== pending.from) return false
+    const fs = this.fs
+    const stillOwns = async (path: string) => {
+      if ((await fs.stat(path)) === null) return false
+      const identity = await fs.fileIdentity?.(path)
+      return (
+        identity == null ||
+        pending.sourceIdentity === undefined ||
+        identity === pending.sourceIdentity
+      )
+    }
+    return (
+      !(await stillOwns(pending.from)) && (peerOwnsTarget || !(await stillOwns(pending.target)))
+    )
+  }
+
+  /** A newer peer state can supersede a write that no longer owns public bytes. */
   async retireUnwrittenUpdate(
     fileId: string,
     versionId: string,
@@ -519,20 +543,19 @@ export class PendingPullWrites {
   ): Promise<void> {
     const pending = await this.read(fileId)
     if (
-      !pending?.base ||
-      pending.from !== null ||
-      pending.target !== pending.base.path ||
+      !pending ||
+      (pending.from === null && pending.base !== null && pending.target !== pending.base.path) ||
       pending.versionId === versionId ||
       pending.seq === undefined ||
       pending.seq >= seq
     )
       return
-    await this.retire(
-      pending,
-      undefined,
-      undefined,
-      async () => (await this.provenUninstalled(pending)) && (await reverify())
-    )
+    await this.retire(pending, undefined, undefined, async () => {
+      if (pending.from !== null && !(await this.relinquishedMove(pending, false))) return false
+      // The buffered move records its receipt before the installation.
+      const onlyMove = pending.from !== null && !pending.stageId && !pending.receiptId
+      return (onlyMove || (await this.provenUninstalled(pending))) && (await reverify())
+    })
   }
 
   /** A verified peer owns the same target. Release a superseded private download
@@ -553,11 +576,6 @@ export class PendingPullWrites {
     }
     const movedBeyondTarget = !sameVersion && pending.from !== null && pending.target !== entry.path
     if (pending.target !== entry.path && !movedBeyondTarget) return
-    const completedRename = async () =>
-      isUnreceiptedMove(pending) &&
-      pending.sourceIdentity !== undefined &&
-      (await this.fs?.fileIdentity?.(pending.target)) === pending.sourceIdentity &&
-      (await this.fs?.fileIdentity?.(pending.from)) !== pending.sourceIdentity
     const current = await this.fs.stat(entry.path)
     if (
       current === null ||
@@ -566,30 +584,14 @@ export class PendingPullWrites {
       current.ctime !== observed.ctime
     )
       return
-    if (!movedBeyondTarget && (await completedRename())) {
-      await this.retire(
-        pending,
-        undefined,
-        undefined,
-        async () => (await completedRename()) && (await reverify())
-      )
-      return
-    }
-    if (
-      pending.from !== null &&
-      !movedBeyondTarget &&
-      (!sameVersion || pending.receiptId !== undefined) &&
-      (!pending.sourceIdentity ||
-        (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
-    )
-      return
     await this.retire(
       pending,
       undefined,
       undefined,
       async () =>
-        ((sameVersion && pending.from === null) || (await this.provenUninstalled(pending))) &&
-        (await reverify())
+        (pending.from !== null
+          ? await this.relinquishedMove(pending, !movedBeyondTarget)
+          : sameVersion || (await this.provenUninstalled(pending))) && (await reverify())
     )
   }
 
