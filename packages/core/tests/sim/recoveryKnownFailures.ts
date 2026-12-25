@@ -1,12 +1,10 @@
 // Baseline of individually reproduced recovery failures, indexed by generated cell name.
 export const v2Failures = new Map<string, string>()
-for (const cell of `peer recovery buffered move after install / complete
-peer recovery buffered move after install / move on
+for (const cell of `peer recovery buffered move after install / move on
 peer recovery buffered move after install / update
 peer recovery buffered move before install / complete
 peer recovery buffered move before install / move on
 peer recovery buffered move before install / update
-peer recovery streamed move after install / complete
 peer recovery streamed move after install / move on
 peer recovery streamed move after install / update
 peer recovery streamed move before install / complete

@@ -336,7 +336,9 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
         // B can read A's capture claim before or after bytes enter retention.
         ...(peer &&
-        (intent === 'eviction' || (intent === 'removal' && peer.cut === 'after capture'))
+        (intent === 'eviction' ||
+          (intent === 'move' && peer.cut === 'after install') ||
+          (intent === 'removal' && peer.cut === 'after capture'))
           ? {
               reconciliationOwner: connection,
               lookupReconciliation: (key) => lookupReconciliation([other()], key),

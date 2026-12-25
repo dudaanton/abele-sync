@@ -4,6 +4,7 @@ import type {
   PeerPublicationKey,
   PeerPublicationRecord,
 } from '../../src/peerPublications.js'
+import { reconciliationById } from '../../src/pullReconciliation.js'
 
 type PeerDisk = Pick<FileSystem, 'stat' | 'read'> & {
   fileIdentity?(path: string): Promise<string | null>
@@ -43,11 +44,19 @@ async function publicationPending(
       from: string | null
       target: string
       moveCompleted?: true
+      restriction?: string
     }
     // A private download makes no claim under a coordinated turn. A move
     // already performed makes the host index incomplete until recovery settles.
     if (effectsOnly && !(intent.from && intent.moveCompleted)) continue
     if (!affects(intent.fileId, intent.from, intent.target)) continue
+    // The structured lookup reports this exact claim separately.
+    if (
+      effectsOnly &&
+      intent.restriction &&
+      (await reconciliationById(state, intent.fileId))?.revision === intent.restriction
+    )
+      continue
     return true
   }
   if (effectsOnly) return false

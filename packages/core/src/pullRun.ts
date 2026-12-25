@@ -279,6 +279,7 @@ export class Puller {
     target: string
     replacing: boolean
     beforeCapture: boolean
+    installation?: { sha: string; receipt: string }
   } | null = null
   private recoveryOwners = new Map<string, string>()
 
@@ -317,12 +318,23 @@ export class Puller {
             const result = await peers.lookupReconciliation!(key)
             if (result.status !== 'unresolved' || result.records.length !== 1) return result
             const record = result.records[0]
-            // Only the single current-head placement may pass its matching
-            // capture restriction. The owning ledger keeps the victim.
+            // Only the selected current-head placement may pass its matching
+            // restriction. The owning ledger keeps its recovery artifacts.
             return record &&
               this.peerCapturePlacement?.fileId === record.fileId &&
               this.peerCapturePlacement.revision === record.revision &&
               record.generation === (await generationOf(this.state)) &&
+              (!this.peerCapturePlacement.installation ||
+                (record.baseline &&
+                  (await this.fs.stat(record.baseline.path)) === null &&
+                  record.artifacts.some(
+                    ({ id }) => id === this.peerCapturePlacement?.installation?.receipt
+                  ) &&
+                  (await this.fs.installedFile?.(
+                    this.peerCapturePlacement.installation.receipt,
+                    this.peerCapturePlacement.target,
+                    this.peerCapturePlacement.installation.sha
+                  )) === true)) &&
               (!this.peerCapturePlacement.beforeCapture ||
                 (await this.captureHasNoVictim(record.revision))) &&
               (!this.peerCapturePlacement.replacing ||
@@ -430,6 +442,7 @@ export class Puller {
     const selected = new Set(this.recoveryOwners.keys())
     for (const change of this.heldFiles.values()) {
       if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
+      if (await this.peerMoveInstallation(change)) selected.add(change.file_id)
       const predecessor = await this.replacementCapture(change)
       if (predecessor) {
         selected.add(predecessor.fileId)
@@ -439,6 +452,40 @@ export class Puller {
     if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
+  }
+
+  private async peerMoveInstallation(change: ChangeItem, generation?: string | null) {
+    const peers = this.opts.peerPublications
+    if (!peers?.record || !peers.lookupReconciliation || change.sha === null) return null
+    const lookup = await peers.lookupReconciliation({ fileId: change.file_id })
+    if (lookup.status !== 'unresolved' || lookup.records.length !== 1) return null
+    const [record] = lookup.records
+    if (
+      !record?.baseline ||
+      record.generation !==
+        (generation === undefined ? await generationOf(this.state) : generation) ||
+      record.paths[0] !== change.path ||
+      record.baseline.path === change.path ||
+      record.incoming?.versionId !== change.version_id ||
+      record.incoming.sha !== change.sha ||
+      record.incoming.size !== change.size
+    )
+      return null
+    const entry = await this.state.byFileId(change.file_id)
+    if (
+      entry?.path !== record.baseline.path ||
+      entry.versionId !== record.baseline.versionId ||
+      (await this.fs.stat(entry.path)) !== null
+    )
+      return null
+    for (const artifact of record.artifacts) {
+      if (
+        (artifact.kind === 'receipt' || artifact.kind === 'stage') &&
+        (await this.fs.installedFile?.(artifact.id, change.path, change.sha))
+      )
+        return { entry, revision: record.revision, sha: change.sha, receipt: artifact.id }
+    }
+    return null
   }
 
   private async replacementCapture(change: ChangeItem, generation?: string | null) {
@@ -544,6 +591,26 @@ export class Puller {
     const captures: { change: ChangeItem; fileId: string; revision: string }[] = []
     for (const row of items) {
       const change = asCreate(row)
+      const installation = await this.peerMoveInstallation(change, generation)
+      if (installation) {
+        this.peerCapturePlacement = {
+          fileId: change.file_id,
+          revision: installation.revision,
+          target: change.path,
+          replacing: false,
+          beforeCapture: false,
+          installation,
+        }
+        try {
+          if ((await this.placer.adoptExisting(change, installation.entry, true)) === true) {
+            this.resolve(change)
+            this.report.applied++
+            continue
+          }
+        } finally {
+          this.peerCapturePlacement = null
+        }
+      }
       const revision = await this.peerCaptureRevision(change, generation)
       const entry = revision ? await this.state.byFileId(row.file_id) : null
       if (
