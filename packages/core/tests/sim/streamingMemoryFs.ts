@@ -133,6 +133,17 @@ export class MemoryStreamingFS {
   async discardInstallation(id: string) {
     await this.disk.fs.discardInstallation(id)
   }
+  // Observe the disk without introducing another scheduled filesystem boundary.
+  async traceSnapshot() {
+    return Promise.all(
+      [...this.snapshot()].map(async ([path, bytes]) => ({
+        path,
+        identity: await this.disk.fs.fileIdentity(path),
+        size: bytes.length,
+        sha: await sha256(bytes),
+      }))
+    )
+  }
   snapshot() {
     return this.disk.fs.snapshot()
   }

@@ -12,7 +12,7 @@ import {
 import type { EngineClient } from './engineClient.js'
 import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
-import { checkCancellation } from './cancellation.js'
+import { checkCancellation, SyncCancelled } from './cancellation.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
 import { FileOperationError, isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites, type PullRollback } from './pullWrite.js'
@@ -333,6 +333,11 @@ export async function recoverPendingPullWrites(
         try {
           await placer.pending.recoverRetirement(fileId, image)
         } catch (error) {
+          if (
+            error instanceof SyncCancelled ||
+            (error instanceof Error && error.name === 'AbortError')
+          )
+            throw error
           throw new FileOperationError(path, error)
         }
         if ((await state.getMeta?.(owner)) === null) await transact(state, clearRetries)

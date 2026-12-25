@@ -1,6 +1,7 @@
 export class EpochError extends Error {
   constructor() {
     super('abandoned epoch')
+    this.name = 'AbortError'
   }
 }
 
