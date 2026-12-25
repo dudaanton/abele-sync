@@ -29,6 +29,7 @@ export interface RemovalRetentionPolicy extends ScanScheduling {
   log?: (message: string) => void
   peerPublications?: PeerPublicationAccess
   currentHead?: CurrentHeadClient
+  preparedHead?: Awaited<ReturnType<typeof prepareRemovalHeads>>
 }
 export interface RemovalPublication {
   kind: 'installation' | 'stage'
@@ -54,6 +55,32 @@ interface Decision {
   base: StateEntry
   committed: boolean
   restricted?: true
+}
+
+/** Read the remote head before entering the shared filesystem effect turn. */
+export async function prepareRemovalHeads(
+  state: StateStore,
+  client: CurrentHeadClient,
+  signal?: AbortSignal
+) {
+  const generation = await generationOf(state)
+  const decisions = new Map<string, string>()
+  const ids = new Set<string>()
+  for (const key of (await state.metadataKeys?.('removal-decision:')) ?? []) {
+    checkCancellation(signal)
+    const raw = await state.getMeta?.(key)
+    if (!raw) continue
+    const decision = JSON.parse(raw) as Decision
+    if (decision.committed) continue
+    decisions.set(key, raw)
+    ids.add(decision.base.fileId)
+  }
+  if (!ids.size) return undefined
+  const head = (await client.state()).head_seq
+  const heads = await readCurrentHeads(client, ids, head, signal, undefined, {
+    skipDirectoryEffects: true,
+  })
+  return { generation, decisions, heads }
 }
 const decisionKey = (id: string) => `removal-decision:${id}`
 const pointerKey = (base: StateEntry) => `removal-source:${base.fileId}`
@@ -1152,7 +1179,7 @@ export async function recoverRemovals(
       // A replacement at the public path belongs to the next inventory.
       if (
         state &&
-        policy.currentHead &&
+        (policy.currentHead || policy.preparedHead?.decisions.get(row.decision ?? '') === raw) &&
         decision &&
         !decision.committed &&
         (row.phase === 'held' || row.phase === 'prepared') &&
@@ -1164,20 +1191,19 @@ export async function recoverRemovals(
         const base = decision.base
         const generation = await generationOf(state)
         const client = policy.currentHead
-        const head = (await client.state()).head_seq
-        // Recovery can already own the peer effect turn. Directory placement
-        // belongs to the ordinary pull, where it can acquire its own turn.
-        const heads = await readCurrentHeads(
-          client,
-          new Set([base.fileId]),
-          head,
-          policy.signal,
-          undefined,
-          {
-            skipDirectoryEffects: true,
-          }
-        )
-        if (heads === null) continue
+        const heads = client
+          ? await readCurrentHeads(
+              client,
+              new Set([base.fileId]),
+              (await client.state()).head_seq,
+              policy.signal,
+              undefined,
+              { skipDirectoryEffects: true }
+            )
+          : policy.preparedHead?.generation === generation
+            ? policy.preparedHead.heads
+            : null
+        if (!heads) continue
         if (!heads.has(base.fileId)) {
           const settled = await transact(state, async (tx) => {
             const current = await tx.byFileId(base.fileId)

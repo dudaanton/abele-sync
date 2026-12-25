@@ -1,7 +1,7 @@
 import { olderPull } from './pullHistory.js'
 import { peerScanFilter } from './peerPublications.js'
 import type { StateStore } from './state.js'
-import { recoverRemovals } from './removalRetention.js'
+import { prepareRemovalHeads, recoverRemovals } from './removalRetention.js'
 import { transact } from './stateTransaction.js'
 import type { CommitOp } from '@abele/sync-protocol'
 import { bytesFor } from './apply.js'
@@ -309,7 +309,7 @@ export class SyncCycle {
       record: peerPort.record?.bind(peerPort),
     }
     const connectionPrepared = !!peerPort && !!client.prepareConnection
-    const recover = async () => {
+    const recover = async (preparedHead?: Awaited<ReturnType<typeof prepareRemovalHeads>>) => {
       await this.retries.load()
       if (this.retryRefusedDirectories) this.rewind = true
       const generationBefore = await state.getMeta?.(GENERATION_KEY)
@@ -356,7 +356,8 @@ export class SyncCycle {
       )
       await recoverRemovals(fs, state, {
         ...this.ctx.opts.removalRetention,
-        currentHead: client,
+        currentHead: peerPort ? undefined : client,
+        preparedHead,
         peerPublications: recoveryPeers,
         log,
         signal: this.ctx.signal?.(),
@@ -415,7 +416,14 @@ export class SyncCycle {
     }
     const startup = async () => {
       if (connectionPrepared) await client.prepareConnection?.(scheduling.signal)
-      const recovered = await runPeerRecovery(peerPort, recover, scheduling.signal)
+      const preparedHead = peerPort
+        ? await prepareRemovalHeads(state, client, scheduling.signal)
+        : undefined
+      const recovered = await runPeerRecovery(
+        peerPort,
+        () => recover(preparedHead),
+        scheduling.signal
+      )
       if (peerPort) {
         await resumeReceipts(client, fs, state, recovered.common)
         await client.settleDirectory?.()

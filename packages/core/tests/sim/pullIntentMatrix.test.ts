@@ -318,7 +318,13 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const effects: unknown[] = []
       const verifiedNoOps = new Set<CommitOp>()
       const makeClient = (token = server.token, connection = 'A') => {
-        const client = new V2EngineClient(token, { fetch: server.fetch })
+        const client = new V2EngineClient(token, {
+          fetch: (input, init) => {
+            if (peer?.action === 'new directory' && inTurn)
+              throw new Error('network request inside peer effect turn')
+            return server.fetch(input, init)
+          },
+        })
         const send = client.commitRaw.bind(client)
         const download = client.openVersion.bind(client)
         const versionBytes = client.versionBytes.bind(client)
