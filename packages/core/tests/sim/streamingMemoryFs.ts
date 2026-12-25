@@ -35,6 +35,13 @@ export class MemoryStreamingFS {
     this.epoch = scheduler.epoch
     this.stages = disk.stages
   }
+  static caseInsensitive(scheduler: SimScheduler) {
+    return new MemoryStreamingFS(scheduler, {
+      fs: new MemoryFileSystem({ caseInsensitive: true }),
+      stages: new Map(),
+      dirs: new Map(),
+    })
+  }
   reopen() {
     return new MemoryStreamingFS(this.scheduler, this.disk)
   }

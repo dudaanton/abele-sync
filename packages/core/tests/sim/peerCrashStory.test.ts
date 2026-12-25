@@ -1,4 +1,6 @@
-import type { AtomicStage } from '../../src/streaming.js'
+import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
+
+import { TransferBudget, type AtomicStage } from '../../src/streaming.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { expect, it } from 'vitest'
 import type { CommitOp } from '@abele/sync-protocol'
@@ -59,6 +61,8 @@ function traceSaves<T extends object>(
       if (kind === 'disk' && (key === 'beginAtomicWrite' || key === 'reopenStage'))
         return async (...args: unknown[]) => {
           const stage = (await Reflect.apply(value, target, args)) as AtomicStage
+          if (key === 'beginAtomicWrite' && saves.has(key))
+            await scheduler.point('saved.disk.stage.allocate', epoch)
           return {
             ...stage,
             get offset() {
@@ -1119,3 +1123,284 @@ it.each(reviewShards)(
   },
   120_000
 )
+
+async function recoveryMutationStory(seed: number) {
+  const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
+  const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
+  const effect = pick(['create', 'update', 'move', 'case rename', 'remove', 'depart'])
+  const local = pick(['edit', 'delete', 'recreate', 'rename', 'exclude'])
+  const remoteAction = pick(['update', 'rename', 'delete', 'restore', 'depart', 'folder'])
+  const topology = pick(['standalone', 'running peer', 'stopped peer'])
+  const transfer = pick(['eager', 'sealed', 'partial'])
+  const identity = pick([true, false])
+  const bounded = pick([true, false])
+  const scenario = { effect, local, remoteAction, topology, transfer, identity, bounded }
+  if (process.env.PEER_STORY_TRACE) console.info({ seed, scenario })
+  const clock = new SimScheduler(seed)
+  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+  const remote = new V2SyncClient(server.token, server.fetch)
+  let fs =
+    effect === 'case rename'
+      ? MemoryStreamingFS.caseInsensitive(clock)
+      : new MemoryStreamingFS(clock)
+  let ledgers = Array.from(
+    { length: topology === 'standalone' ? 1 : 2 },
+    () => new DurableStateStore(clock)
+  )
+  const { active, withEffectTurn } = guardedQueue()
+  const sent: CommitOp[] = []
+  const cuts: string[] = []
+  const stageSaves = new Set([...diskSaves, 'beginAtomicWrite'])
+  const settings = selectiveDefaults()
+  const bytes = (value: string) => new TextEncoder().encode(value)
+  const commit = async (op: CommitOp) => {
+    const row = (await remote.commit([op])).results[0]!
+    if (row.status !== 'applied') throw new Error(JSON.stringify({ op, row }))
+    return row
+  }
+  try {
+    const scope =
+      effect === 'depart' || remoteAction === 'depart'
+        ? await commit({ op: 'mkdir', path: 'Shared' })
+        : null
+    const token = scope ? (await remote.share(scope.file_id)).token : server.token
+    const scopedRemote = new V2SyncClient(token, server.fetch)
+    const prefix = scope ? 'Shared/' : ''
+    const source = prefix + 'Files/Name.bin'
+    const target = prefix + 'Files/' + (effect === 'case rename' ? 'name.bin' : 'moved.bin')
+    const sync = async (index: number) => {
+      const client = new V2EngineClient(token, {
+        fetch: (input, init) => {
+          expect(active.getStore(), 'network ran inside an effect turn').toBeUndefined()
+          return server.fetch(input, init)
+        },
+      })
+      const commitRaw = client.commitRaw.bind(client)
+      client.commitRaw = (...args) => {
+        sent.push(...args[0])
+        return commitRaw(...args)
+      }
+      const disk = new Proxy(traceSaves(fs, clock, stageSaves, 'disk'), {
+        get(target, key) {
+          if (!identity && key === 'fileIdentity') return undefined
+          if (!bounded && key === 'boundedReadAvailable') return async () => false
+          return Reflect.get(target, key)
+        },
+      })
+      const other = ledgers[1 - index]
+      const engine = new SyncEngine({
+        client,
+        fs: disk,
+        state: traceSaves(ledgers[index]!, clock, stateSaves, 'state'),
+        selective: settings,
+        deleteGuard: false,
+        prefetchBytes: transfer === 'eager' ? 64 : 0,
+        transferBudget: new TransferBudget({ maxChunkBytes: 4 }),
+        now: clock.now,
+        ...(other && {
+          peerPublications: {
+            withEffectTurn,
+            reconciliationOwner: String(index),
+            lookup: (key) => lookupPublication(disk, other, key, true),
+            lookupReconciliation: (key) => lookupReconciliation([other], key),
+            record: (tx, publication) => savePublication(disk, tx, publication),
+          },
+        }),
+      })
+      try {
+        return await engine.sync()
+      } finally {
+        await engine.stop()
+      }
+    }
+    const crashDuringSync = async (preferred?: RegExp, overlap = false) => {
+      let remaining = 1 + Math.floor(random.random() * 48)
+      const epoch = clock.epoch
+      if (process.env.PEER_STORY_TRACE) console.info({ seed, epoch, preferred, overlap })
+      clock.hook = async (point) => {
+        if (clock.epoch !== epoch) return
+        if (
+          preferred?.test(point) ||
+          (!preferred &&
+            /^(saved\.|state\.commit#|stage\.allocate#)/.test(point) &&
+            --remaining === 0)
+        ) {
+          cuts.push(point)
+          clock.crash()
+        }
+      }
+      try {
+        const results = await Promise.allSettled(overlap ? [sync(0), sync(1)] : [sync(0)])
+        for (const result of results) {
+          if (result.status === 'fulfilled') continue
+          if (!(result.reason instanceof EpochError) || clock.epoch === epoch) throw result.reason
+        }
+      } finally {
+        clock.hook = undefined
+      }
+      if (clock.epoch === epoch) {
+        cuts.push('cycle boundary')
+        clock.crash()
+      }
+      fs = fs.reopen()
+      ledgers = ledgers.map((state) => state.reopen())
+    }
+    const first = await commit({
+      op: 'create',
+      path: source,
+      ...(await remote.upload(Buffer.from('original content'))),
+      mtime: 1,
+    })
+    if (effect !== 'create') for (const index of ledgers.keys()) await sync(index)
+    let current = first
+    const upload = await remote.upload(Buffer.from('remote revision'))
+    const update = () =>
+      commit({
+        op: 'modify',
+        file_id: first.file_id,
+        base_version_id: current.version_id,
+        ...upload,
+        mtime: 4,
+      })
+    const move = (path: string) =>
+      commit({
+        op: 'move',
+        file_id: first.file_id,
+        base_version_id: current.version_id,
+        to_path: path,
+      })
+    const remove = () =>
+      commit({ op: 'delete', file_id: first.file_id, base_version_id: current.version_id })
+    const restore = () =>
+      commit({ op: 'restore', file_id: first.file_id, version_id: first.version_id })
+    if (effect === 'move' || effect === 'case rename') {
+      current = await move(target)
+      if (effect === 'move' && transfer !== 'eager') current = await update()
+    } else if (effect === 'update') current = await update()
+    else if (effect === 'remove') current = await remove()
+    else if (effect === 'depart') current = await move('outside.bin')
+
+    const firstBoundary = pick(['any', 'transfer', 'effect'])
+    const stageBoundary = transfer === 'partial' ? 'append' : 'seal'
+    await crashDuringSync(
+      firstBoundary === 'any'
+        ? undefined
+        : firstBoundary === 'transfer' && transfer !== 'eager'
+          ? new RegExp('^saved\\.disk\\.stage\\.' + stageBoundary + '#')
+          : /^saved\.disk\.conditionalFile#/
+    )
+    const diskPath = (await fs.stat(target)) ? target : source
+    let written: Uint8Array | undefined
+    let userDeleted = false
+    if (local === 'edit' || local === 'recreate') {
+      const path = local === 'recreate' ? source : diskPath
+      const value = local === 'recreate' && pick([true, false]) ? 'original content' : 'person edit'
+      written = bytes(value)
+      if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
+      else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
+    } else if (local === 'delete' && (await fs.stat(diskPath))) {
+      await fs.remove(diskPath)
+      userDeleted = true
+    } else if (local === 'rename' && (await fs.stat(diskPath))) {
+      written = await fs.read(diskPath)
+      await fs.move(diskPath, prefix + 'Files/local.bin')
+    } else if (local === 'exclude') settings.excludedFolders.push(prefix + 'Files')
+
+    if (remoteAction === 'folder') await commit({ op: 'mkdir', path: prefix + 'Arrived' })
+    else if (remoteAction === 'restore') {
+      if (effect !== 'remove') await remove()
+      current = await restore()
+    } else {
+      if (effect === 'remove') current = await restore()
+      if (remoteAction === 'update') current = await update()
+      if (remoteAction === 'rename') current = await move(prefix + 'Final.bin')
+      if (remoteAction === 'delete') current = await remove()
+      if (remoteAction === 'depart') current = await move('departed.bin')
+    }
+    if (topology === 'running peer') await sync(1)
+    await crashDuringSync(undefined, topology === 'running peer')
+    for (let round = 0; round < 6; round++) {
+      clock.time += 300_001
+      for (const index of ledgers.keys()) {
+        const report = await sync(index)
+        if (round === 5) {
+          expect(report.pull.held).toEqual([])
+          expect(report.secondPull?.held ?? []).toEqual([])
+        }
+      }
+    }
+    expect(
+      sent.filter((op) => op.op === 'delete' && !(userDeleted && op.file_id === first.file_id))
+    ).toEqual([])
+    const head = await scopedRemote.manifest()
+    const excluded = (path: string) =>
+      settings.excludedFolders.some((dir) => path.startsWith(dir + '/'))
+    const live = head.items.filter((row) => row.kind !== 'directory' && !excluded(row.path))
+    for (const state of ledgers) {
+      expect(await currentHeadOwners(state)).toEqual(new Map())
+      expect(await lookupReconciliation([state], { fileId: first.file_id })).toEqual({
+        status: 'none',
+      })
+      expect(await state.metadataKeys('pull-write:')).toEqual([])
+      const tracked = []
+      for await (const row of state.all()) if (!excluded(row.wirePath)) tracked.push(row.fileId)
+      expect(tracked.sort()).toEqual(live.map((row) => row.file_id).sort())
+      for (const row of live) {
+        expect(await state.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
+        expect(await fs.read(row.path)).toEqual(
+          new Uint8Array(await scopedRemote.content(row.file_id))
+        )
+      }
+    }
+    expect(fs.stages.size).toBe(0)
+    if (written) {
+      const visible = [...fs.snapshot()]
+        .filter(([name]) => !name.startsWith('.abele-sync/'))
+        .map(([, content]) => content)
+      expect(visible).toContainEqual(written)
+      expect(
+        await Promise.all(
+          live.map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
+        )
+      ).toContainEqual(written)
+      if (
+        local === 'recreate' &&
+        effect === 'move' &&
+        !live.some((row) => row.path === source && row.file_id === first.file_id)
+      ) {
+        expect(
+          await Promise.all(
+            live
+              .filter((row) => row.file_id !== first.file_id)
+              .map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
+          )
+        ).toContainEqual(written)
+      }
+    }
+  } catch (cause) {
+    throw new Error(
+      JSON.stringify({ seed, scenario, cuts, sent, disk: await fs.traceSnapshot() }),
+      { cause }
+    )
+  } finally {
+    await server.close()
+  }
+}
+
+const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
+const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
+const recoveryMutationSeeds =
+  process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
+  Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+// BUG: The local edit disappears after a sealed update and a second crash.
+it.fails(
+  'preserves the offline edit in the mixed recovery story (seed 2061)',
+  () => recoveryMutationStory(2061),
+  120_000
+)
+if (recoveryMutationSeeds.length)
+  it.each(recoveryMutationSeeds)(
+    'recovers mixed offline mutations after two crashes (seed %i)',
+    recoveryMutationStory,
+    120_000
+  )
