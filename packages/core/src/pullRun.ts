@@ -881,7 +881,11 @@ export class Puller {
     const peers = this.opts.peerPublications
     const preserve = async () => {
       const record = await reconciliationById(this.state, id)
-      if (!record || (!record.interruptedMove && !peers?.reconciliationOwner)) return true
+      if (
+        !record ||
+        (!record.interruptedMove && !record.baselineIdentity && !peers?.reconciliationOwner)
+      )
+        return true
       if (record.revision !== revision || (await generationOf(this.state)) !== generation)
         return false
       if (
@@ -1005,6 +1009,12 @@ export class Puller {
           record.artifacts.some(({ kind }) => kind === 'stage')
         // Two public names on a host without identity are ambiguous even
         // when they have equal content. Keep the source in a visible copy.
+        const replacedBaseline =
+          record.baselineIdentity !== undefined &&
+          path === record.baseline?.path &&
+          identity !== undefined &&
+          identity !== record.baselineIdentity &&
+          (proof.sha !== record.incoming?.sha || proof.size !== record.incoming.size)
         const recreatedSource =
           record.interruptedMove &&
           path === record.baseline?.path &&
@@ -1025,6 +1035,7 @@ export class Puller {
           : [path === base?.path ? record.baseline : null]
         if (
           !recreatedSource &&
+          !replacedBaseline &&
           !occupiesHead &&
           knownBytes.some((item) => item?.sha === proof.sha && item.size === proof.size)
         )

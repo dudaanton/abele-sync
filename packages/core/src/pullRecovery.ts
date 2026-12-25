@@ -449,6 +449,9 @@ async function recoverPullWrites(
                 ? { movedObject: existing.movedObject }
                 : {}),
             ...(existing?.preservedCopies ? { preservedCopies: existing.preservedCopies } : {}),
+            ...(intent.from === null && intent.sourceIdentity !== undefined
+              ? { baselineIdentity: intent.sourceIdentity }
+              : {}),
             baseline: intent.base,
             incoming:
               intent.sha === null || intent.size === null

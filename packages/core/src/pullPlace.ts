@@ -937,7 +937,7 @@ export class PullPlacer {
             from,
             undefined,
             receipt,
-            undefined,
+            entry ? ((await this.fs.fileIdentity?.(target)) ?? undefined) : undefined,
             undefined,
             peers?.reconciliationOwner
           )
