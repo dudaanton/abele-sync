@@ -10,6 +10,71 @@ import {
 } from '../../src/index.js'
 import { SimScheduler } from '../sim/scheduler.js'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
+import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
+
+// Captured from the released PullPlacer at the first successful buffered move,
+// immediately before stage commit, and after stage commit before ledger settlement.
+it.each(releasedPulls)('takes over the released $phase checkpoint', async (image) => {
+  const fs = new MemoryStreamingFS(new SimScheduler(9))
+  const state = new MemoryStateStore()
+  const intent = decodePullIntent(image.intent, image.base.fileId)
+  await state.put(image.base)
+  await state.setMeta(`pull-write:${intent.fileId}`, image.intent)
+  for (const { id, ...stage } of image.stages)
+    fs.stages.set(id, { ...stage, bytes: Uint8Array.from(stage.bytes) })
+  for (const file of image.files) {
+    const bytes = Uint8Array.from(file.bytes)
+    if (image.phase === 'installed-stage') {
+      // Re-create the host receipt associated with the captured committed stage.
+      expect(
+        await fs.conditionalFile({
+          path: file.path,
+          expected: null,
+          effect: { kind: 'write', bytes, mtime: file.mtime, receipt: intent.stageId },
+        })
+      ).toBe(true)
+    } else await fs.writeAtomic(file.path, bytes, file.mtime)
+  }
+  const withdrawn = image.phase === 'buffered-move'
+  if (withdrawn) expect(intent.sourceIdentity).toBeUndefined()
+  const getBlob = vi.fn(async () => {
+    throw new AbeleError('not_found', 'version withdrawn')
+  })
+  const openVersion = vi.fn(async () => {
+    throw new Error('complete stage must recover without fetching')
+  })
+  const reopenStage = fs.reopenStage.bind(fs)
+  let commits = 0
+  fs.reopenStage = async (id) => {
+    const stage = await reopenStage(id)
+    const commit = stage.commit
+    stage.commit = (signal) => {
+      commits++
+      return commit(signal)
+    }
+    return stage
+  }
+  const report = await recoverPendingPullWrites(fs, state, [intent.fileId], {
+    getBlob,
+    openVersion: withdrawn ? undefined : openVersion,
+  })
+  expect(report.held).toEqual([])
+  expect(getBlob).toHaveBeenCalledTimes(withdrawn ? 1 : 0)
+  expect(openVersion).not.toHaveBeenCalled()
+  expect(commits).toBe(image.phase === 'sealed-move' ? 1 : 0)
+  expect(await state.getMeta(`pull-write:${intent.fileId}`)).toBeNull()
+  expect(fs.stages.size).toBe(0)
+  expect(await state.byFileId(intent.fileId)).toMatchObject({
+    versionId: withdrawn ? image.base.versionId : intent.versionId,
+    path: withdrawn ? image.base.path : intent.target,
+  })
+  expect([...fs.snapshot()]).toEqual([
+    [
+      withdrawn ? image.base.path : intent.target,
+      Uint8Array.from(withdrawn ? image.files[0]!.bytes : image.bytes),
+    ],
+  ])
+})
 
 async function fixture() {
   const fs = new MemoryFileSystem(),
