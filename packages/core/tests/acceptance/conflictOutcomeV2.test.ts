@@ -506,9 +506,32 @@ it('finishes going over the whole content while a copy waits', async () => {
   expect(await history('new.md')).toBe(renamed)
   expect((await state.get(path))?.fileId).toBe(fileId)
 
+  // Reusing the old path creates a different file that must keep reconciliation open.
+  await b.sync(S)
+  await b.write(path, 'another\n')
+  await b.sync(S)
+  const replacement = await history(path)
+  expect(replacement).toBeDefined()
+  expect(replacement).not.toBe(fileId)
+  await requestReconciliation(state)
+  for (let n = 0; n < 2; n++) {
+    await a.sync(S)
+    expect(engine.status.reconciliation?.phase).toBe('review')
+    expect(Object.values(await files(a))).not.toContain('another\n')
+    expect((await state.get(path))?.fileId).toBe(fileId)
+  }
+
   answer()
   for (const d of [a, b, a, b]) await d.sync(S)
-  expect(Object.values(await files(a)).sort()).toEqual(['D/1.md\n', 'mine\n', 'old.md\n'])
+  expect(engine.status.reconciliation?.phase).toBe('complete')
+  expect(await a.text(path)).toBe('another\n')
+  expect((await state.get(path))?.fileId).toBe(replacement)
+  expect(Object.values(await files(a)).sort()).toEqual([
+    'D/1.md\n',
+    'another\n',
+    'mine\n',
+    'old.md\n',
+  ])
   expect(await b.text('F/M.md')).toBe(LONG)
   await quiet()
 })

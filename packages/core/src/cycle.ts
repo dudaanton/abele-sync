@@ -781,7 +781,7 @@ export class SyncCycle {
         (
           await work.collect(
             (secondPull ?? before).held,
-            (one) => open(one.path) && !this.retries.copying(one.file_id)
+            (one) => !settledNo.has(one.path) && !this.retries.copying(one.file_id)
           )
         ).length > 0 ||
         this.ctx.stopping()
