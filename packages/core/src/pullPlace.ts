@@ -459,11 +459,13 @@ export class PullPlacer {
         this.state,
         async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
         async (tx) => {
-          // A save after the conditional capture occupies a fresh object.
-          // Settle the retired identity and leave that object for the scanner.
+          // A sequenced deletion can retire the captured identity even if a
+          // later save occupies the path. Leave that object for the scanner.
           if (
             !(await authorized(tx, !ownsTurn)) ||
-            (!ownsTurn && (await this.fs.stat(entry.path)) !== null)
+            (!ownsTurn &&
+              (await this.fs.stat(entry.path)) !== null &&
+              !(change?.op === 'delete' && change.seq > 0))
           )
             return
           await tx.delete(entry.path)

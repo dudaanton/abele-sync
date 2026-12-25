@@ -441,77 +441,29 @@ const pointsPerShard = 16
 const shardCount = 32
 // BUG: Retention rollback can expose the old bytes as a public conflict copy
 // when a replacement appears before the remote deletion settles.
-const deleteRollbackCuts: ReadonlyMap<Start, ReadonlySet<string>> = new Map([
-  [
-    'prepared',
-    new Set([
-      'fs.fileIdentity#4',
-      'fs.fileIdentity#5',
-      'fs.fileIdentity#6',
-      'fs.openRead#5',
-      'fs.read#10',
-      'fs.read#9',
-      'fs.source.assertUnchanged#5',
-      'fs.source.close#5',
-      'fs.source.read#5',
-      'fs.stat#12',
-      'fs.stat#13',
-      'fs.stat#14',
-      'state.all#4',
-      'state.all#5',
-      'state.begin#4',
-      'state.byFileId#7',
-      'state.byFileId#8',
-      'state.getMeta#33',
-      'state.getMeta#34',
-    ]),
-  ],
-  [
-    'captured',
-    new Set([
-      'fs.conditionalFile#2',
-      'fs.fileIdentity#10',
-      'fs.fileIdentity#11',
-      'fs.fileIdentity#5',
-      'fs.fileIdentity#6',
-      'fs.fileIdentity#9',
-      'fs.openRead#2',
-      'fs.openRead#3',
-      'fs.openRead#7',
-      'fs.read#13',
-      'fs.read#14',
-      'fs.read#3',
-      'fs.read#4',
-      'fs.read#5',
-      'fs.read#6',
-      'fs.source.assertUnchanged#2',
-      'fs.source.assertUnchanged#3',
-      'fs.source.assertUnchanged#7',
-      'fs.source.close#2',
-      'fs.source.close#3',
-      'fs.source.close#7',
-      'fs.source.read#2',
-      'fs.source.read#3',
-      'fs.source.read#7',
-      'fs.stat#10',
-      'fs.stat#11',
-      'fs.stat#16',
-      'fs.stat#17',
-      'fs.stat#18',
-      'fs.stat#8',
-      'fs.stat#9',
-      'state.all#4',
-      'state.all#5',
-      'state.begin#4',
-      'state.byFileId#7',
-      'state.byFileId#8',
-      'state.getMeta#2',
-      'state.getMeta#3',
-      'state.getMeta#33',
-      'state.getMeta#34',
-      'state.metadataKeys#2',
-    ]),
-  ],
+const capturedDeleteRollbackCuts = new Set([
+  'fs.conditionalFile#2',
+  'fs.fileIdentity#5',
+  'fs.fileIdentity#6',
+  'fs.openRead#2',
+  'fs.openRead#3',
+  'fs.read#3',
+  'fs.read#4',
+  'fs.read#5',
+  'fs.read#6',
+  'fs.source.assertUnchanged#2',
+  'fs.source.assertUnchanged#3',
+  'fs.source.close#2',
+  'fs.source.close#3',
+  'fs.source.read#2',
+  'fs.source.read#3',
+  'fs.stat#10',
+  'fs.stat#11',
+  'fs.stat#8',
+  'fs.stat#9',
+  'state.getMeta#2',
+  'state.getMeta#3',
+  'state.metadataKeys#2',
 ])
 // Withdrawn buffered move: 257 observed current-head cuts, crossed with two
 // locations and three mutations (1,542 cells). This trace includes the handoff,
@@ -601,7 +553,10 @@ for (const [kind, mode, start] of [
         for (const location of locations) {
           for (const action of actions) {
             const known =
-              kind === 'delete' && action === 'replace' && deleteRollbackCuts.get(start)?.has(point)
+              kind === 'delete' &&
+              start === 'captured' &&
+              action === 'replace' &&
+              capturedDeleteRollbackCuts.has(point)
             try {
               await trial(kind, mode, start, { point, location, action }, true)
             } catch (error) {
