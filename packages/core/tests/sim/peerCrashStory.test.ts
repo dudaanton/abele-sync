@@ -1027,8 +1027,8 @@ const concurrentShards = Array.from({ length: Math.ceil(concurrentCount / 20) },
   return [start, start + Math.min(concurrentCount - offset, 20) - 1] as const
 })
 
-it.fails(
-  'BUG: a peer delete and replacement settle on a host without file identities (seed 1)',
+it(
+  'a peer delete and replacement settle on a host without file identities (seed 1)',
   async () => {
     const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
     try {
@@ -1040,8 +1040,8 @@ it.fails(
   120_000
 )
 
-it.fails(
-  'BUG: returning peers settle an interrupted rename chain after an outage (seed 2)',
+it(
+  'returning peers settle an interrupted rename chain after an outage (seed 2)',
   async () => {
     const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
     try {

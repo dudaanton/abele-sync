@@ -513,8 +513,14 @@ export class PendingPullWrites {
     )
   }
 
-  /** A verified peer owns the same target. Release only a superseded private download. */
-  async retirePeerStage(entry: StateEntry, observed: FileInfo, seq: number): Promise<void> {
+  /** A verified peer owns the same target. Release a superseded private download
+   * or a rename whose original object has already reached that target. */
+  async retirePeerStage(
+    entry: StateEntry,
+    observed: FileInfo,
+    seq: number,
+    reverify: () => Promise<boolean>
+  ): Promise<void> {
     const pending = await this.read(entry.fileId)
     if (
       !this.fs ||
@@ -529,13 +535,11 @@ export class PendingPullWrites {
     } else {
       if (pending.seq === undefined || pending.seq >= seq) return
     }
-    if (
-      pending.from !== null &&
-      (!sameVersion || pending.receiptId !== undefined) &&
-      (!pending.sourceIdentity ||
-        (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
-    )
-      return
+    const completedRename = async () =>
+      isUnreceiptedMove(pending) &&
+      pending.sourceIdentity !== undefined &&
+      (await this.fs?.fileIdentity?.(pending.target)) === pending.sourceIdentity &&
+      (await this.fs?.fileIdentity?.(pending.from)) !== pending.sourceIdentity
     const current = await this.fs.stat(entry.path)
     if (
       current === null ||
@@ -544,7 +548,28 @@ export class PendingPullWrites {
       current.ctime !== observed.ctime
     )
       return
-    await this.retire(pending, undefined, undefined, () => this.provenUninstalled(pending))
+    if (await completedRename()) {
+      await this.retire(
+        pending,
+        undefined,
+        undefined,
+        async () => (await completedRename()) && (await reverify())
+      )
+      return
+    }
+    if (
+      pending.from !== null &&
+      (!sameVersion || pending.receiptId !== undefined) &&
+      (!pending.sourceIdentity ||
+        (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
+    )
+      return
+    await this.retire(
+      pending,
+      undefined,
+      undefined,
+      async () => (await this.provenUninstalled(pending)) && (await reverify())
+    )
   }
 
   async superseded(change: ChangeItem, preserveMove = false): Promise<boolean> {

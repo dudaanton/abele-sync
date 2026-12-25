@@ -286,7 +286,7 @@ export class PeerBaselines {
           if (proof.status === 'removed' || proof.observed?.path === proof.entry.path)
             await pending.retireUnwrittenUpdate(id, version(proof), proof.seq, reverify)
           if (proof.status === 'published' && proof.observed?.path === proof.entry.path)
-            await pending.retirePeerStage(proof.entry, proof.observed, proof.seq)
+            await pending.retirePeerStage(proof.entry, proof.observed, proof.seq, reverify)
         }
         if (this.port.withEffectTurn) await this.port.withEffectTurn(retire, this.signal)
         else await retire()

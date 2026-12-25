@@ -668,7 +668,10 @@ async function executeRetained(
     // Bind the object selected for capture to a fresh ownership check. An
     // equal-byte replacement between the check and the effect must fail the
     // host's conditional object comparison before it leaves its public name.
-    if (peerAware && (!op.expected?.identity || !op.authorize || !(await op.authorize()))) {
+    if (
+      peerAware &&
+      ((fs.fileIdentity && !op.expected?.identity) || !op.authorize || !(await op.authorize()))
+    ) {
       await dropped()
       return false
     }
