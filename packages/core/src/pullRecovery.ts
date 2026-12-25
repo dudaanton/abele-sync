@@ -21,13 +21,14 @@ import { runPeerRecovery } from './peerEffectQueue.js'
 import { pathOccupant } from './pathOccupant.js'
 import { pullRecheckPrefix } from './scanHints.js'
 import type { ScanFilter } from './scanner.js'
+import { transact } from './stateTransaction.js'
+import { recordPull } from './pullHistory.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
   sourceIdentity?: string
   moveCompleted?: true
   rollback?: PullRollback
-  withdrawn?: true
   heldOrder?: number
   retiring?: boolean
   seq?: number
@@ -50,8 +51,6 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
     const value = JSON.parse(raw) as Intent
     if (value?.moveCompleted !== undefined && value.moveCompleted !== true)
       throw new Error('invalid move completion')
-    if (value?.withdrawn !== undefined && (value.withdrawn !== true || !value.from))
-      throw new Error('invalid withdrawn move')
     const rollback = value?.rollback
     if (
       rollback !== undefined &&
@@ -322,13 +321,22 @@ export async function recoverPendingPullWrites(
         report.held.push(change)
         continue
       }
-      if (intent.retiring) {
-        await placer.pending.recoverRetirement(fileId, raw)
-        continue
+      const owner = `pull-write:${fileId}`
+      if (intent.from !== null) protectedPaths.add(normalisePath(intent.from))
+      const clearRetries = async (tx: StateStore) => {
+        for (const name of [...protectedPaths, owner])
+          await opts.retries?.succeeded(name, 'recovery', tx, owner)
       }
-      if (intent.withdrawn) {
-        if (intent.stageId) await discardPullStage(fs, intent.stageId)
-        if (intent.receiptId) await fs.discardInstallation?.(intent.receiptId)
+      const retire = async (image: string) => {
+        try {
+          await placer.pending.recoverRetirement(fileId, image)
+        } catch (error) {
+          throw new FileOperationError(path, error)
+        }
+        if ((await state.getMeta?.(owner)) === null) await transact(state, clearRetries)
+      }
+      if (intent.retiring) {
+        await retire(raw)
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
@@ -550,17 +558,27 @@ export async function recoverPendingPullWrites(
                   report.held.push(change)
                   return
                 }
-                if (
-                  intent.from !== null &&
-                  (await fs.stat(intent.from)) === null &&
-                  (await fs.stat(intent.target)) === null
-                ) {
-                  if (await placer.pending.markWithdrawn(change, entry)) {
-                    if (current.stageId) await discardPullStage(fs, current.stageId)
-                    if (current.receiptId) await fs.discardInstallation?.(current.receiptId)
-                    for (const name of [...protectedPaths, `pull-write:${fileId}`])
-                      await opts.retries?.succeeded(name, 'recovery')
-                  }
+                const absent = async () =>
+                  (intent.from !== null
+                    ? (await fs.stat(intent.from)) === null
+                    : intent.base === null) && (await fs.stat(intent.target)) === null
+                if (await absent()) {
+                  const retiring = JSON.stringify({ ...current, retiring: true })
+                  await transact(state, async (tx) => {
+                    const ledger = await tx.byFileId(fileId)
+                    const writes = new PendingPullWrites(tx, fs, true, client)
+                    if (
+                      !(await writes.matching(change, ledger)) ||
+                      (await writes.refused(fileId)) ||
+                      !(await absent())
+                    )
+                      return
+                    if (ledger) await tx.delete(ledger.path)
+                    await recordPull(tx, change, true)
+                    await tx.setMeta?.(owner, retiring)
+                    await clearRetries(tx)
+                  })
+                  if ((await state.getMeta?.(owner)) === retiring) await retire(retiring)
                   return
                 }
                 if (!(await undoMove(fs, intent, peerAuthority, !peers))) {

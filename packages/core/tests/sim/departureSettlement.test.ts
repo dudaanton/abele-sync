@@ -210,7 +210,7 @@ describe.each(['remove', 'retain', 'defer'] as const)(
   }
 )
 
-it.each(['none', 'single', 'cohort'] as const)(
+it.each(['none', 'single', 'cohort', 'cohort veto'] as const)(
   'acknowledges a captured departure already published by a peer (callback=%s)',
   async (callback) => {
     const scheduler = new SimScheduler(1)
@@ -281,14 +281,24 @@ it.each(['none', 'single', 'cohort'] as const)(
         acknowledged++
         return true
       }
-    if (callback === 'cohort')
+    if (callback === 'cohort' || callback === 'cohort veto')
       client.onRemovalCohort = async (row, cohort) => {
         expect(row.event.file_id).toBe(base.fileId)
         acknowledged++
-        return cohort.retain({ path, expected: base, effect: { kind: 'remove' } })
+        return cohort.retain({
+          path,
+          expected: base,
+          effect: { kind: 'remove' },
+          authorize: async () => callback !== 'cohort veto',
+        })
       }
     await dispatchDepartures(state, client)
     expect(acknowledged).toBe(callback === 'none' ? 0 : 1)
+    if (callback === 'cohort veto') {
+      expect(await state.byFileId(base.fileId)).toEqual(base)
+      expect(await fs.read(path)).toEqual(recreation)
+      return
+    }
     expect(await state.byFileId(base.fileId)).toBeNull()
     expect(
       JSON.parse((await state.getMeta('settlement-departure:row:00000000000003'))!)

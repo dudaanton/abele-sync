@@ -628,7 +628,8 @@ export class V2EngineClient implements EngineClient {
                   operation.path === base?.path &&
                   operation.expected?.sha === base?.sha &&
                   operation.expected?.mtime === base?.mtime &&
-                  operation.expected?.size === base?.size,
+                  operation.expected?.size === base?.size &&
+                  (!operation.authorize || (await operation.authorize())),
               }
             : cohort
         )

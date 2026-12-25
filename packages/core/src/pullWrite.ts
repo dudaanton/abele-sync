@@ -23,7 +23,6 @@ interface PendingPullWrite {
   sourceIdentity?: string
   moveCompleted?: true
   rollback?: PullRollback
-  withdrawn?: true
   heldOrder?: number
   retiring?: boolean
   seq?: number
@@ -173,24 +172,6 @@ export class PendingPullWrites {
         JSON.stringify({ ...pending, moveCompleted: true, ...(rollback && { rollback }) })
       )
     return true
-  }
-
-  async markWithdrawn(change: ChangeItem, base: StateEntry | null): Promise<boolean> {
-    const pending = await this.matching(change, base)
-    if (!pending?.from || pending.retiring || (await this.refused(change.file_id))) return false
-    const { heldOrder: _heldOrder, ...intent } = pending
-    await this.state.setMeta?.(
-      keyFor(change.file_id),
-      JSON.stringify({ ...intent, withdrawn: true })
-    )
-    return true
-  }
-
-  async withdrawnMove(fileId: string, base: StateEntry | null) {
-    const pending = await this.read(fileId)
-    return pending?.withdrawn && pending.from !== null && sameEntry(pending.base, base)
-      ? pending
-      : null
   }
 
   async matching(change: ChangeItem, base: StateEntry | null): Promise<PendingPullWrite | null> {

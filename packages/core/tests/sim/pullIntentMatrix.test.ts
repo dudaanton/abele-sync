@@ -148,6 +148,7 @@ const cells = [
     ...peerAbsenceCuts,
     ...absenceSaves,
     ...withdrawnAbsences,
+    ...secondAbsenceCuts.map((cell) => ({ ...cell, extra: 'delete withdrawal cleanup' as const })),
     ...installedMoveSaves,
     ...secondAbsenceCuts.flatMap((cell) =>
       (['ordinary peer delete', 'ordinary local delete'] as const).map((extra) => ({
@@ -503,6 +504,48 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
                 ? await update(interrupted.version_id, 'latest')
                 : interrupted
             if (extra?.includes('withdrawal')) withdrawn = interrupted.version_id
+            if (extra === 'delete withdrawal cleanup') {
+              const nextPath = 'current.bin'
+              const latest = await commit({
+                op: 'move',
+                file_id: id,
+                base_version_id: head.version_id,
+                to_path: nextPath,
+              })
+              let failed = false
+              const failCleanup = async () => {
+                failed = true
+                expect(await state.byFileId(id)).toBeNull()
+                await fs.writeAtomic(target, bytes(edited), scheduler.now())
+                throw Object.assign(new Error('cleanup failed'), { code: 'EIO' })
+              }
+              if (mode === 'buffered') {
+                const discard = fs.discardInstallation.bind(fs)
+                fs.discardInstallation = async (receipt) => {
+                  if (!failed) await failCleanup()
+                  await discard(receipt)
+                }
+              } else {
+                const discard = fs.discardStage.bind(fs)
+                fs.discardStage = async (stage) => {
+                  // The old stage first gives way to one conditional on absence.
+                  if (!failed && stage !== recorded.stageId) await failCleanup()
+                  await discard(stage)
+                }
+              }
+              engine = open()
+              await engine.sync()
+              expect(failed).toBe(true)
+              await engine.retryNow()
+              await engine.sync()
+              expect(await fs.read(nextPath)).toEqual(bytes('latest'))
+              expect(await fs.read(target)).toEqual(bytes(edited))
+              expect(await state.byFileId(id)).toMatchObject({ versionId: latest.version_id })
+              expect(await state.getMeta(key)).toBeNull()
+              expect(engine.status.waitingFiles ?? []).toEqual([])
+              expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+              return
+            }
             peerState = peerState.reopen()
             await syncPeer()
             expect(sent.filter((op) => op.op === 'delete')).toEqual([])

@@ -18,7 +18,7 @@ export const generationOf = async (state: StateStore): Promise<string | null> =>
  * old pages after a later version landed. Opaque version ids alone cannot order them. */
 export async function olderPull(
   state: StateStore,
-  change: Pick<ChangeItem, 'file_id' | 'seq'>,
+  change: Pick<ChangeItem, 'file_id' | 'seq'> & Partial<Pick<ChangeItem, 'version_id'>>,
   entry: StateEntry | null
 ): Promise<boolean> {
   const raw = await state.getMeta?.(pullHistoryKey(change.file_id))
@@ -36,7 +36,8 @@ export async function olderPull(
   // The generation is asked for last: most events are of what is on record already, and a first
   // upload gets every one of its own files back this way.
   return (
-    change.seq < applied.seq &&
+    (change.seq < applied.seq ||
+      (applied.absent && change.seq === applied.seq && change.version_id === applied.version)) &&
     (applied.absent ? entry === null : entry?.versionId === applied.version) &&
     applied.generation === (await generationOf(state))
   )

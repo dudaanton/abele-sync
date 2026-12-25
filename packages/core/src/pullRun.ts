@@ -1347,20 +1347,7 @@ export class Puller {
       attempt.held = true
       return
     }
-    const withdrawn = await attempt.placer.pending.withdrawnMove(change.file_id, entry)
-    if (
-      withdrawn &&
-      (change.version_id === withdrawn.versionId || change.seq <= (withdrawn.seq ?? 0))
-    )
-      return
-    const recoveringMissingMove =
-      withdrawn !== null &&
-      (await this.fs.stat(withdrawn.from!)) === null &&
-      (await this.fs.stat(withdrawn.target)) === null
-    if (
-      !withdrawn &&
-      !(await attempt.placer.pending.superseded(change, !!this.opts.peerPublications))
-    ) {
+    if (!(await attempt.placer.pending.superseded(change, !!this.opts.peerPublications))) {
       attempt.held = true
       return
     }
@@ -1460,7 +1447,6 @@ export class Puller {
 
     if (
       this.opts.protectMissing &&
-      !recoveringMissingMove &&
       entry !== null &&
       change.sha !== null &&
       change.op !== 'delete' &&

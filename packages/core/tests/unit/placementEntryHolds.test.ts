@@ -8,7 +8,13 @@ import { recoverPullEvictions } from '../../src/pullEvictions.js'
 import { pull } from '../../src/puller.js'
 import type { EngineClient } from '../../src/engineClient.js'
 
-async function fixture(intent = true, live = false, retiring = false, move = false) {
+async function fixture(
+  intent = true,
+  live = false,
+  retiring = false,
+  move = false,
+  absent = false
+) {
   const fs = new MemoryFileSystem(),
     state = new MemoryStateStore()
   const bytes = new Uint8Array([1, 2, 3]),
@@ -36,7 +42,7 @@ async function fixture(intent = true, live = false, retiring = false, move = fal
     actor: { kind: 'system', id: 'test', name: 'test' },
     at: '',
   }
-  await fs.writeAtomic(entry.path, bytes, 1)
+  if (!absent) await fs.writeAtomic(entry.path, bytes, 1)
   await state.put(entry)
   const pending = new PendingPullWrites(state, fs)
   if (intent)
@@ -118,7 +124,6 @@ const placerEffects = {
 const pendingEffects = {
   prepare: true,
   markMoveCompleted: true,
-  markWithdrawn: true,
   settled: true,
   clear: true,
   superseded: true,
@@ -135,10 +140,7 @@ const pendingEffects = {
   recoverCleanup: true,
   retain: true,
 } satisfies Record<
-  Exclude<
-    keyof PendingPullWrites,
-    'refused' | 'matching' | 'authorizes' | 'stageId' | 'receiptId' | 'withdrawnMove'
-  >,
+  Exclude<keyof PendingPullWrites, 'refused' | 'matching' | 'authorizes' | 'stageId' | 'receiptId'>,
   true
 >
 const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
@@ -150,7 +152,6 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   adoptExisting: (f) => f.placer.adoptExisting(f.change, f.entry),
   settled: (f) => f.placer.settled(f.change),
   edited: (f) => f.placer.edited(f.entry),
-  markWithdrawn: (f) => f.pending.markWithdrawn(f.change, f.entry),
   markMoveCompleted: (f) => f.pending.markMoveCompleted(f.change, f.entry),
   prepare: (f) => f.pending.prepare(f.change, f.entry, f.entry.path, null),
   pendingSettled: (f) =>
@@ -180,6 +181,7 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   flushCleanup: (f) => f.pending.flushCleanup(),
   recoverCleanup: (f) => f.pending.recoverCleanup(),
   recoverPending: (f) => recoverPendingPullWrites(f.fs, f.state, ['f'], f.client),
+  recoverAbsentMove: (f) => recoverPendingPullWrites(f.fs, f.state, ['f'], f.client),
   recoverEvictions: (f) => recoverPullEvictions(f.fs, f.state, undefined, undefined, f.client),
 }
 it('covers every public effectful placer and intent method', () => {
@@ -190,17 +192,20 @@ it('covers every public effectful placer and intent method', () => {
 it.each(Object.keys(entries).flatMap((name) => [false, true].map((live) => ({ name, live }))))(
   'D-206/D-207 $name has no effects under a directory hold (live=$live)',
   async ({ name, live }) => {
+    const absent = name === 'recoverAbsentMove'
     const f = await fixture(
       name !== 'adoptExisting',
       live,
       name === 'finishRetirement' || name === 'recoverRetirement',
-      name === 'markMoveCompleted' || name === 'markWithdrawn'
+      name === 'markMoveCompleted' || absent,
+      absent
     )
     expect(await f.placer.refusal(f.change, f.entry)).toBeTruthy()
     await entries[name]!(f)
     for (const effect of f.effects) expect(effect).not.toHaveBeenCalled()
     expect(await f.state.byFileId('f')).toEqual(f.entry)
-    expect(await f.fs.read(f.entry.path)).toEqual(f.bytes)
+    if (absent) expect(await f.fs.stat(f.entry.path)).toBeNull()
+    else expect(await f.fs.read(f.entry.path)).toEqual(f.bytes)
   }
 )
 

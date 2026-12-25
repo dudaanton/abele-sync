@@ -5,7 +5,12 @@ import {
   type PeerPublicationAccess,
 } from './peerPublications.js'
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
-import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
+import {
+  captureRemoval,
+  commitRemoval,
+  recoverRemovals,
+  type RemovalCohort,
+} from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
 import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
@@ -1575,6 +1580,10 @@ export class PullPlacer {
       const intent = evictionKey(occupant.fileId)
       const raw = JSON.stringify(occupant)
       const durableIntent = !!(this.state.getMeta && this.state.setMeta)
+      // Restoring an earlier capture retires its eviction marker. Finish that
+      // rollback before publishing an identical marker for this attempt.
+      if ((await this.state.getMeta?.(intent)) != null)
+        await recoverRemovals(this.fs, this.state, { signal: this.opts.signal }, occupant.path)
       await this.state.setMeta?.(intent, raw)
       if (!(await this.clearPath(occupant.path, occupant))) return 'held'
       let recorded = false
