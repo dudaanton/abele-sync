@@ -20,7 +20,6 @@ import { PendingPullWrites, type PullRollback } from './pullWrite.js'
 import { PeerBaselines, peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import { runPeerRecovery } from './peerEffectQueue.js'
 import { pathOccupant } from './pathOccupant.js'
-import { pullRecheckPrefix } from './scanHints.js'
 import type { ScanFilter } from './scanner.js'
 import { transact } from './stateTransaction.js'
 import { generationOf } from './pullHistory.js'
@@ -177,7 +176,7 @@ async function proveMoveTarget(
       identity !== (await fs.fileIdentity?.(path))
     )
       throw changed()
-    return { target, identity, content }
+    return content
   })
 }
 
@@ -352,7 +351,7 @@ async function recoverPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
-      if (connection !== null) {
+      if (connection !== null || intent.rollback) {
         if (
           intent.heldOrder !== undefined ||
           (await readStaged(state)).some((decision) => decision.file_id === fileId)
@@ -390,7 +389,7 @@ async function recoverPullWrites(
           const revision = existing?.revision ?? crypto.randomUUID()
           await writeReconciliation(tx, fileId, {
             schema: 1,
-            connection: existing?.connection ?? connection,
+            connection: existing?.connection ?? connection ?? peers?.reconciliationOwner ?? 'local',
             generation,
             revision,
             fileId,
@@ -493,38 +492,13 @@ async function recoverPullWrites(
       const sourcePresent = from !== null && (await fs.stat(from)) !== null
       const targetAbsent = move && (await fs.stat(intent.target)) === null
       const pathsAbsent = move && !sourcePresent && targetAbsent
-      // A completed rollback leaves the edit at its tracked source.
+      // A completed rename marker with only the source present owns no destination.
       if (
         intent.moveCompleted &&
         sourcePresent &&
         targetAbsent &&
         (await placer.pending.matching(change, entry)) !== null
       ) {
-        if (intent.rollback && from !== null) {
-          const { identity, mtime, sha, size } = intent.rollback
-          // The old stage or receipt cannot tell whether rollback completed.
-          // Prove the current source, including its identity on capable hosts.
-          const observed = await proveMoveTarget(fs, from, null, null, opts.signal).catch(
-            (error: unknown) => {
-              if (changedUnderRead(error) || (error instanceof EngineError && error.code === 'io'))
-                throw new FileOperationError(from, error)
-              throw error
-            }
-          )
-          if (
-            observed.content.sha !== sha ||
-            observed.content.size !== size ||
-            observed.target.mtime !== mtime ||
-            (fs.fileIdentity && observed.identity !== identity)
-          ) {
-            opts.log?.(`pull: local source changed after rollback of ${path}`)
-          }
-          if ((await fs.stat(from)) === null || (await fs.stat(intent.target)) !== null)
-            throw new FileOperationError(
-              path,
-              new EngineError('conflict', 'pull paths changed after rollback')
-            )
-        }
         await placer.pending.retireDecision(change)
         for (const name of [...protectedPaths, `pull-write:${fileId}`])
           await opts.retries?.succeeded(name, 'recovery')
@@ -566,62 +540,10 @@ async function recoverPullWrites(
             if (opts.retries) throw new FileOperationError(intent.target, error)
             continue
           }
-          const { target, identity, content } = proven
-          matchesOnlyBase = content.sha === intent.base.sha && content.sha !== intent.sha
-          // A copy with exactly the old base's bytes is equivalent to that base.
-          if (content.sha !== intent.base.sha && content.sha !== intent.sha) {
-            const sourceMissing = (await fs.stat(intent.from)) === null
-            // On a checked host, a completed move plus matching size and mtime
-            // lets recovery return the current bytes to the tracked name intact.
-            const movedByPull = fs.fileIdentity
-              ? identity != null && identity === intent.sourceIdentity
-              : intent.moveCompleted === true &&
-                target.size === intent.base.size &&
-                target.mtime === intent.base.mtime
-            if (sourceMissing && !movedByPull) {
-              report.held.push(change)
-              if (opts.retries) throw new ExternalStateError('recovery-required')
-              continue
-            }
-            // The unfinished pull displaced the tracked name. Return the local
-            // bytes to it before the scan can mistake that absence for a deletion.
-            if (sourceMissing) {
-              const occupant = await pathOccupant(fs, state, intent.from, fileId)
-              const rollback = {
-                ...content,
-                mtime: target.mtime,
-                ...(identity == null ? {} : { identity }),
-              }
-              if (
-                (occupant !== null && occupant.fileId !== fileId) ||
-                !(await peerAuthority()) ||
-                !fs.conditionalFile ||
-                !(await placer.pending.markMoveCompleted(change, entry, rollback))
-              )
-                throw new ExternalStateError('recovery-required')
-              // The restored source may have the old size and mtime while
-              // carrying edited bytes. Keep verification tied to this base
-              // across a crash between the move and the next scan.
-              await state.setMeta?.(
-                pullRecheckPrefix + fileId,
-                JSON.stringify({ path: intent.base.path, versionId: intent.base.versionId })
-              )
-              if (
-                !(await fs.conditionalFile({
-                  path: intent.target,
-                  expected: rollback,
-                  effect: { kind: 'move', to: intent.from },
-                }))
-              )
-                throw new FileOperationError(
-                  intent.target,
-                  new EngineError('conflict', 'pull paths changed before recovery move')
-                )
-            }
-            await placer.pending.retireDecision(change)
-            await opts.retries?.succeeded(path, 'recovery')
-            await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
-            for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
+          matchesOnlyBase = proven.sha === intent.base.sha && proven.sha !== intent.sha
+          if (proven.sha !== intent.base.sha && proven.sha !== intent.sha) {
+            const converted = await recoverPullIntents(fs, state, [fileId], client, opts)
+            report.held.push(...converted.held)
             continue
           }
         }
@@ -672,7 +594,7 @@ async function recoverPullWrites(
               const { error } = failure
               const gone = error instanceof AbeleError && error.code === 'not_found'
               if (!gone && (!stageMissing(error) || intent.stageId === undefined)) throw error
-              // Only the still-current intent can authorize rollback of the moved base.
+              // Retire only the exact intent that still owns this placement.
               const current = await placer.pending.matching(change, await state.byFileId(fileId))
               if (!current) return
               if (gone) {

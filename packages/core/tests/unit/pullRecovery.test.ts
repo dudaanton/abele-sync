@@ -246,6 +246,8 @@ describe('normal-pull recovery before engine activation', () => {
     'legacy already moved',
     'legacy edited at target',
     'legacy not moved yet',
+    'compatibility edited at target',
+    'released rollback at source',
   ] as const)('protects both names of an interrupted move during handoff (%s)', async (where) => {
     const fs = new MemoryFileSystem(),
       state = new MemoryStateStore(),
@@ -264,9 +266,14 @@ describe('normal-pull recovery before engine activation', () => {
     const edited =
       where === 'moved and then edited here' ||
       where === 'legacy edited at target' ||
+      where === 'compatibility edited at target' ||
+      where === 'released rollback at source' ||
       noConditionalMove ||
       noIdentity
-    const at = where.endsWith('not moved yet') ? 'old.bin' : 'new.bin'
+    const at =
+      where.endsWith('not moved yet') || where === 'released rollback at source'
+        ? 'old.bin'
+        : 'new.bin'
     const here = noIdentity ? new Uint8Array([7, 8, 9]) : edited ? new Uint8Array([7]) : bytes
     await fs.writeAtomic(at, here, edited && !noIdentity ? 5 : 1)
     if (noIdentity) Object.defineProperty(fs, 'fileIdentity', { value: undefined })
@@ -281,6 +288,12 @@ describe('normal-pull recovery before engine activation', () => {
       target: 'new.bin',
       from: 'old.bin',
       base,
+      ...(where === 'released rollback at source'
+        ? {
+            moveCompleted: true,
+            rollback: { sha: await sha256(here), size: here.length, mtime: 5 },
+          }
+        : {}),
       ...(noIdentity
         ? { moveCompleted: true }
         : where.startsWith('legacy')
@@ -295,7 +308,11 @@ describe('normal-pull recovery before engine activation', () => {
     }
     if (noConditionalMove) Object.defineProperty(fs, 'conditionalFile', { value: undefined })
     const before = [...fs.snapshot()]
-    await recoverPullIntents(fs, state, ['file'], client)
+    const recover =
+      where === 'compatibility edited at target' || where === 'released rollback at source'
+        ? recoverPendingPullWrites
+        : recoverPullIntents
+    await recover(fs, state, ['file'], client)
     expect(await state.getMeta('pull-write:file')).toBeNull()
     expect(await state.byFileId('file')).toEqual(base)
     expect([...fs.snapshot()]).toEqual(before)
