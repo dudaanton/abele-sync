@@ -55,7 +55,8 @@ function traceSaves<T extends object>(
 async function story(
   server: Awaited<ReturnType<typeof simServer>>,
   seed: number,
-  cut?: string
+  cut?: string,
+  scenario = seed
 ): Promise<string[]> {
   const scheduler = new SimScheduler(seed)
   const remote = new V2SyncClient(server.token, server.fetch)
@@ -65,6 +66,7 @@ async function story(
   const allowed: CommitOp[] = []
   const attempts: CommitOp[] = []
   let downloads = 0
+  let pageSize = 1000
   const makeEngine = (index: number) => {
     const epoch = scheduler.epoch
     const transport = new V2EngineClient(server.token, { fetch: server.fetch })
@@ -72,6 +74,9 @@ async function story(
       get(target, key) {
         // Use the ordinary prefetch path so the replacement can finish
         // while the first engine holds only downloaded private bytes.
+        if (key === 'changes')
+          return (since: number, limit: number, signal?: AbortSignal) =>
+            target.changes(since, Math.min(pageSize, limit), signal)
         if (key === 'openVersion') return undefined
         if (key === 'versionBytes')
           return async (...args: Parameters<EngineClient['versionBytes']>) => {
@@ -112,11 +117,11 @@ async function story(
   const stop = () => Promise.all(engines.map((engine) => engine.stop()))
   let remainingCut = cut
   const savedSteps: string[] = []
-  const sync = async (index: number) => {
+  const sync = async (index: number, afterCrash?: () => Promise<void>) => {
     const from = scheduler.points.length
     scheduler.cut = remainingCut
     try {
-      await engines[index]!.sync()
+      return await engines[index]!.sync()
     } catch (error) {
       if (!(error instanceof EpochError) || scheduler.epoch === 0 || !scheduler.cut) throw error
       remainingCut = undefined
@@ -124,8 +129,9 @@ async function story(
       await stop()
       fs = fs.reopen()
       states = states.map((state) => state.reopen())
+      await afterCrash?.()
       engines = [makeEngine(0), makeEngine(1)]
-      await engines[index]!.sync()
+      return await engines[index]!.sync()
     } finally {
       scheduler.cut = undefined
       const observed = scheduler.points.slice(from)
@@ -152,12 +158,18 @@ async function story(
     expect(results[0]?.status).toBe('applied')
   }
 
+  const recreations = new Map<string, Uint8Array>()
+  const recreate = async (path: string, value: Uint8Array, mtime: number) => {
+    await fs.writeAtomic(path, value, mtime)
+    recreations.set(path, value)
+    allowed.push({ op: 'create', path, sha: await sha256(value), size: value.length, mtime })
+  }
   try {
     const old = await create('x.bin', 'old')
     const left = await create('left.bin', 'left')
     const right = await create('right.bin', 'right')
-    await sync(seed % 2)
-    await sync(1 - (seed % 2))
+    await sync(scenario % 2)
+    await sync(1 - (scenario % 2))
 
     const current = await head(old.file_id)
     await remote.commit([
@@ -185,40 +197,43 @@ async function story(
     expect(await fs.read('x.bin')).toEqual(new Uint8Array(Buffer.from('new')))
     expect(attempts).toEqual([])
 
-    // Attribute an atomic editor save to the exact published object. Reuse
-    // the old identity's bytes deliberately: content alone cannot own a path.
-    const object = await fs.fileIdentity('x.bin')
-    const publications = await Promise.all(
-      states.map(
-        async (state) =>
-          JSON.parse(
-            (await state.getMeta(publicationKey(newer.file_id))) ?? 'null'
-          ) as StoredPublication | null
+    const remoteOnly = scenario % 3 === 2
+    const preserved = Buffer.from(remoteOnly ? 'new' : 'old')
+    if (!remoteOnly) {
+      // Attribute an atomic editor save to the exact published object. Reuse
+      // the old identity's bytes deliberately: content alone cannot own a path.
+      const object = await fs.fileIdentity('x.bin')
+      const publications = await Promise.all(
+        states.map(
+          async (state) =>
+            JSON.parse(
+              (await state.getMeta(publicationKey(newer.file_id))) ?? 'null'
+            ) as StoredPublication | null
+        )
       )
-    )
-    const publisher = publications.findIndex((record) => record?.object === object)
-    expect(publisher, 'the current object has a durable publisher').toBeGreaterThanOrEqual(0)
-    const record = publications[publisher]!
-    await fs.writeAtomic('x.bin', new Uint8Array(Buffer.from('old')), 1000)
-    await states[publisher]!.setMeta(
-      publicationKey(newer.file_id),
-      JSON.stringify({
-        ...record,
-        object: await fs.fileIdentity('x.bin'),
+      const publisher = publications.findIndex((record) => record?.object === object)
+      expect(publisher, 'the current object has a durable publisher').toBeGreaterThanOrEqual(0)
+      const record = publications[publisher]!
+      await fs.writeAtomic('x.bin', new Uint8Array(Buffer.from('old')), 1000)
+      await states[publisher]!.setMeta(
+        publicationKey(newer.file_id),
+        JSON.stringify({
+          ...record,
+          object: await fs.fileIdentity('x.bin'),
+        })
+      )
+      allowed.push({
+        op: 'modify',
+        file_id: newer.file_id,
+        base_version_id: newer.version_id,
+        sha: await sha256(new Uint8Array(Buffer.from('old'))),
+        size: 3,
+        mtime: 1000,
       })
-    )
-    allowed.push({
-      op: 'modify',
-      file_id: newer.file_id,
-      base_version_id: newer.version_id,
-      sha: await sha256(new Uint8Array(Buffer.from('old'))),
-      size: 3,
-      mtime: 1000,
-    })
-    await sync(1 - publisher)
-    expect(await remote.content(newer.file_id)).toEqual(Buffer.from('old'))
-
-    const destination = seed % 3 === 0 ? 'new-name.bin' : 'moved.bin'
+      await sync(1 - publisher)
+      expect(await remote.content(newer.file_id)).toEqual(Buffer.from('old'))
+    }
+    const destination = scenario % 3 === 0 ? 'new-name.bin' : 'moved.bin'
     const edited = await head(newer.file_id)
     await remote.commit([
       {
@@ -228,15 +243,16 @@ async function story(
         to_path: destination,
       },
     ])
-    await sync(seed % 2)
-    await sync(1 - (seed % 2))
+    await sync(scenario % 2)
+    await sync(1 - (scenario % 2))
     expect(await fs.stat('x.bin')).toBeNull()
-    expect(await fs.read(destination)).toEqual(new Uint8Array(Buffer.from('old')))
+    expect(await fs.read(destination)).toEqual(new Uint8Array(preserved))
+    pageSize = [1000, 1, 2, 4][scenario % 4]!
 
     // Let one engine receive the whole permutation in a single page. The
     // other starts from the old placement and can learn the finished group.
     const ids = [left.file_id, right.file_id, newer.file_id]
-    if (seed % 2 === 0) ids.reverse()
+    if (scenario % 2 === 0) ids.reverse()
     for (const length of [2, 3]) {
       const members = ids.slice(0, length)
       const rows = await Promise.all(members.map(head))
@@ -244,6 +260,21 @@ async function story(
       for (let index = 1; index < length; index++)
         await move(members[index]!, rows[index - 1]!.path)
       await move(members[0]!, rows[length - 1]!.path)
+      const edit = length === 2 && scenario % 3 !== 2
+      const reuse = length === 3 && scenario % 3 !== 1
+      if (edit) {
+        const file = await head(members.find((id) => id !== newer.file_id)!)
+        await remote.commit([
+          {
+            op: 'modify',
+            file_id: left.file_id,
+            base_version_id: file.version_id,
+            ...(await remote.upload(Buffer.from('remote cycle edit'))),
+            mtime: 3000,
+          },
+        ])
+      }
+      const temporary = reuse ? await create('temporary.bin', 'reused') : null
       const expected = await remote.manifest()
       const sent = attempts.length
       const fetched = downloads
@@ -256,16 +287,38 @@ async function story(
           })
           expect(await fs.read(row.path)).toEqual(new Uint8Array(await remote.content(row.file_id)))
         }
-        expect(await fs.stat('temporary.bin')).toBeNull()
+        if (!reuse) expect(await fs.stat('temporary.bin')).toBeNull()
       }
       expect(attempts.slice(sent)).toEqual([])
-      expect(downloads).toBe(fetched)
+      if (!edit && !reuse) expect(downloads).toBe(fetched)
       expect(await remote.manifest()).toEqual(expected)
+      if (temporary) {
+        const file = await head(temporary.file_id)
+        await remote.commit([
+          { op: 'delete', file_id: file.file_id, base_version_id: file.version_id },
+        ])
+        await sync(scenario % 2)
+        await sync(1 - (scenario % 2))
+      }
     }
+    const beforeMove = await head(newer.file_id)
+    await move(newer.file_id, 'final.bin')
+    const recreateMovedSource = async () => {
+      if (scenario % 3 === 2 || recreations.has(beforeMove.path)) return
+      if ((await fs.stat('final.bin')) === null || (await fs.stat(beforeMove.path)) !== null) return
+      await recreate(
+        beforeMove.path,
+        new Uint8Array(Buffer.from(scenario % 2 ? 'old' : 'new local bytes')),
+        beforeMove.mtime
+      )
+    }
+    await sync(scenario % 2, recreateMovedSource)
+    await recreateMovedSource()
+    await sync(1 - (scenario % 2))
     const finalPath = (await head(newer.file_id)).path
 
     const deletions: [number, typeof left][] =
-      seed % 2
+      scenario % 2
         ? [
             [1, right],
             [0, left],
@@ -277,18 +330,42 @@ async function story(
     for (const [index, original] of deletions) {
       await sync(index)
       const current = await head(original.file_id)
-      await fs.remove(current.path)
-      allowed.push({ op: 'delete', file_id: current.file_id, base_version_id: current.version_id })
+      const originalBytes = await fs.read(current.path)
+      const deletion = {
+        op: 'delete' as const,
+        file_id: current.file_id,
+        base_version_id: current.version_id,
+      }
+      if (remoteOnly) await remote.commit([deletion])
+      else {
+        await fs.remove(current.path)
+        allowed.push(deletion)
+      }
       await sync(index)
+      if (scenario % 3 !== 2) {
+        const data = scenario % 2 ? originalBytes : Buffer.from('local recreation')
+        await recreate(current.path, new Uint8Array(data), current.mtime)
+      }
       await sync(1 - index)
       for (const state of states) expect(await state.byFileId(original.file_id)).toBeNull()
     }
+    for (const index of [0, 1]) expect((await sync(index)).pull.held).toEqual([])
     for (const op of attempts) expect(allowed).toContainEqual(op)
-    expect((await remote.manifest()).items.map((item) => item.file_id)).toEqual([newer.file_id])
-    expect(await fs.read(finalPath)).toEqual(new Uint8Array(Buffer.from('old')))
-    expect([...fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/'))).toEqual([
-      finalPath,
-    ])
+    for (const engine of engines) expect(engine.status.waitingFiles ?? []).toEqual([])
+    const final = await remote.manifest()
+    expect(new Set(final.items.map((item) => item.path))).toEqual(
+      new Set([finalPath, ...recreations.keys()])
+    )
+    for (const [path, content] of recreations) {
+      expect(await fs.read(path)).toEqual(content)
+      const file = final.items.find((item) => item.path === path)!
+      expect(await remote.content(file.file_id)).toEqual(Buffer.from(content))
+      for (const state of states) expect(await state.byFileId(file.file_id)).toMatchObject({ path })
+    }
+    expect(await fs.read(finalPath)).toEqual(new Uint8Array(preserved))
+    expect(
+      new Set([...fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/')))
+    ).toEqual(new Set([finalPath, ...recreations.keys()]))
     if (cut) expect(scheduler.epoch, cut).toBe(1)
     return savedSteps
   } finally {
@@ -315,10 +392,15 @@ it('covers crashable saved steps across two overlapping engines', async () => {
   try {
     const points = await story(server, 1)
     console.info(`peer crash story: ${points.length} saved steps`)
+    // Keep the experiment fixed within a shard so its available cuts can be
+    // measured once. Use the reference scenario for cuts the variant lacks.
+    const variant = Math.floor((start - 1) / 20) % 12 + 1
+    const available = new Set(variant === 1 ? points : await story(server, variant))
     for (let seed = start; seed < start + count; seed++) {
       const cut = points[(seed - 1) % points.length]!
       try {
-        await story(server, seed, cut)
+        const scenario = available.has(cut) ? variant : 1
+        await story(server, seed, cut, scenario)
       } catch (error) {
         throw new Error(`peer story seed ${seed}, cut ${cut}`, { cause: error })
       }
