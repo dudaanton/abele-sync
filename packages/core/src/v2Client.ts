@@ -805,8 +805,15 @@ export class V2EngineClient implements EngineClient {
         }
       )
     }
+    const isRecreated = async (tx: StateStore) =>
+      this.connectionInfo?.scope.kind === 'folder' &&
+      (base
+        ? !this.onRemoval && !this.onRemovalCohort && event.path === base.wirePath
+        : (await tx.getMeta?.(pullHistoryKey(event.file_id))) != null) &&
+      (await replacesCapturedRemoval(fs, base?.path ?? event.path, base?.sha))
+    const recreated = await isRecreated(state)
     const allowed = async (tx: StateStore) => {
-      if (base && row.sourceIdentity !== undefined) {
+      if (base && !recreated && row.sourceIdentity !== undefined) {
         const identity = await fs.fileIdentity?.(base.path)
         if (identity != null && identity !== row.sourceIdentity) return false
       }
@@ -824,6 +831,7 @@ export class V2EngineClient implements EngineClient {
       const target = base?.path ?? event.path
       return (
         (!base ||
+          recreated ||
           (await peerOwnershipAllowed(peers, tx, [{ path: target }, { fileId: base.fileId }], {
             row: base,
           }))) &&
@@ -852,7 +860,7 @@ export class V2EngineClient implements EngineClient {
       if (!(await this.directories!.departed(event.file_id, retain, event.cursor)))
         return false as const
     }
-    if (base && !retain) {
+    if (base && !retain && !recreated) {
       // If the ledger predates a case-only move, the two spellings can
       // resolve to the same replacement. A matching hash cannot settle ownership.
       if (
@@ -901,14 +909,9 @@ export class V2EngineClient implements EngineClient {
       if (!(await allowed(tx))) return false
       if (this.authoredDepartures.has(event.path))
         await writeDepartureMark(tx, AUTHORED_MARK, event.path, false)
-      // A prior deletion may have already captured the old identity. A new
-      // object at that path is a local create and must remain eligible to scan.
-      const recreated =
-        base === null &&
-        this.connectionInfo?.scope.kind === 'folder' &&
-        !(await pathOccupant(fs, tx, event.path, event.file_id)) &&
-        (await tx.getMeta?.(pullHistoryKey(event.file_id))) != null &&
-        (await replacesCapturedRemoval(fs, event.path))
+      // A prior capture can retire this ledger entry without touching the
+      // new object, even if a peer has already published it under a new ID.
+      if (recreated && !(await isRecreated(tx))) return false
       await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !recreated)
       if (base) {
         await tx.delete(base.path)

@@ -1467,6 +1467,11 @@ it(
   () => recoveryMutationStory(14),
   120_000
 )
+it(
+  'retires a stopped peer baseline without taking the replacement (seed 3)',
+  () => recoveryMutationStory(3),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
