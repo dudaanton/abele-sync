@@ -1,4 +1,4 @@
-import type { ReconciliationLookup } from './pullReconciliation.js'
+import { lookupReconciliation, type ReconciliationLookup } from './pullReconciliation.js'
 import { caseKey, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -154,6 +154,7 @@ const version = (proof: Proof) =>
 export class PeerBaselines {
   changed = false
   readonly blocked = new Set<string>()
+  readonly restricted = new Set<string>()
   private readonly blockedIds = new Set<string>()
   private readonly visited = new Set<string>()
   private context?: Promise<[string | null, number]>
@@ -163,7 +164,8 @@ export class PeerBaselines {
     private readonly fs: FileSystem,
     private readonly state: StateStore,
     private readonly filter: ScanFilter,
-    private readonly signal?: AbortSignal
+    private readonly signal?: AbortSignal,
+    private readonly scanLocalRestrictions = false
   ) {}
 
   blocks(change: Pick<ChangeItem, 'file_id' | 'path' | 'prev_path'>): boolean {
@@ -207,6 +209,24 @@ export class PeerBaselines {
         rows.set(row.fileId, row)
         paths.add(row.wirePath)
         keys.push({ path: row.path }, { fileId: row.fileId })
+      }
+      const restrictions: ReconciliationLookup[] = []
+      if (this.port.lookupReconciliation)
+        restrictions.push(await this.port.lookupReconciliation(key))
+      if (this.scanLocalRestrictions && this.port.reconciliationOwner)
+        restrictions.push(await lookupReconciliation([this.state], key))
+      for (const restriction of restrictions) {
+        if (restriction.status === 'none') continue
+        blocked = true
+        if (restriction.status === 'unresolved')
+          for (const effect of restriction.records) {
+            ids.add(effect.fileId)
+            for (const path of effect.paths) {
+              paths.add(path.normalize('NFC'))
+              this.restricted.add(path.normalize('NFC'))
+            }
+            if (row?.fileId === effect.fileId) this.restricted.add(row.wirePath)
+          }
       }
       const result = await this.port.lookup(key)
       checked.push({
@@ -373,7 +393,9 @@ export async function peerScanFilter(
   filter: ScanFilter,
   scheduling: ScanScheduling
 ) {
-  const peers = port ? new PeerBaselines(port, fs, state, filter, scheduling.signal) : undefined
+  const peers = port
+    ? new PeerBaselines(port, fs, state, filter, scheduling.signal, true)
+    : undefined
   const unresolved: FileInfo[] = []
   if (peers) {
     const work = new ScanWork(scheduling)
@@ -385,7 +407,8 @@ export async function peerScanFilter(
       await work.step()
       if (filter.excluded(info.path.normalize('NFC'), info.size)) continue
       await peers.reconcile({ path: info.path })
-      if (peers.blocked.has(info.path.normalize('NFC'))) unresolved.push(info)
+      const wirePath = info.path.normalize('NFC')
+      if (peers.blocked.has(wirePath) && !peers.restricted.has(wirePath)) unresolved.push(info)
     }
   }
   return {
@@ -412,6 +435,8 @@ export async function peerOwnershipAllowed(
   if (!port) return true
   const generation = await generationOf(state)
   for (const key of keys) {
+    if (port.lookupReconciliation && (await port.lookupReconciliation(key)).status !== 'none')
+      return false
     const proof = await port.lookup(key)
     if (proof.status === 'unavailable') return false
     if (!('revision' in proof) || proof.generation !== generation) continue
@@ -446,6 +471,10 @@ export async function peerPushAllowed(
   if (row) keys.push({ path: row.path })
   if ('file_id' in op) keys.push({ fileId: op.file_id })
   if (destination !== undefined) keys.push({ path: destination })
+  if (port.reconciliationOwner) {
+    for (const key of keys)
+      if ((await lookupReconciliation([state], key)).status !== 'none') return false
+  }
   return peerOwnershipAllowed(port, state, keys, {
     row,
     version: 'base_version_id' in op ? op.base_version_id : undefined,

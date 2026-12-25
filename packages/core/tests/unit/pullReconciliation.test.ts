@@ -1,11 +1,23 @@
 import { expect, it } from 'vitest'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
+import {
+  peerPushAllowed,
+  peerScanFilter,
+  type PeerPublicationAccess,
+} from '../../src/peerPublications.js'
+import { MemoryFileSystem } from '../../src/fs.js'
+import { sha256 } from '../../src/hash.js'
+import { scan } from '../../src/scanner.js'
 import { MemoryStateStore } from '../../src/state.js'
 import {
   reconciliationByPath,
   writeReconciliation,
   type ReconciliationRecord,
 } from '../../src/pullReconciliation.js'
-import { classifyReconciliation, type ReconciliationEvidence } from '../../src/pullReconciliation.js'
+import {
+  classifyReconciliation,
+  type ReconciliationEvidence,
+} from '../../src/pullReconciliation.js'
 
 const active = { effect: 'public' } as const
 const original = { content: 'original' } as const
@@ -62,4 +74,62 @@ it('indexes overlapping physical paths and rolls back an interrupted update', as
   await store.transaction((tx) => writeReconciliation(tx, 'a', null))
   expect(await reconciliationByPath(store, 'old.bin')).toEqual([])
   expect(await reconciliationByPath(store, 'next.bin')).toEqual([b])
+})
+
+it('fences scanner and fresh pushes using a stopped ledger', async () => {
+  const stopped = new MemoryStateStore()
+  const running = new MemoryStateStore()
+  const fs = new MemoryFileSystem()
+  const record: ReconciliationRecord = {
+    schema: 1,
+    connection: 'stopped',
+    generation: null,
+    revision: 'move',
+    fileId: 'file',
+    paths: ['old.bin', 'new.bin'],
+    baseline: null,
+    incoming: null,
+    artifacts: [],
+  }
+  await stopped.transaction((tx) => writeReconciliation(tx, record.fileId, record))
+  const original = {
+    fileId: 'file',
+    versionId: 'old',
+    path: 'old.bin',
+    wirePath: 'old.bin',
+    size: 1,
+    mtime: 1,
+    sha: await sha256(new Uint8Array([1])),
+  }
+  await running.put(original)
+  await running.put({
+    ...original,
+    fileId: 'unrelated-missing',
+    path: 'missing.bin',
+    wirePath: 'missing.bin',
+  })
+  await fs.writeAtomic('new.bin', new Uint8Array([1]), 1)
+  await fs.writeAtomic('unrelated.bin', new Uint8Array([2]), 1)
+  const port: PeerPublicationAccess = {
+    lookup: async () => ({ status: 'none' }),
+    lookupReconciliation: (key) => lookupReconciliation([stopped], key),
+  }
+  const { filter } = await peerScanFilter(port, fs, running, { excluded: () => false }, {})
+  expect((await scan(fs, running, filter)).ops).toMatchObject([
+    { op: 'delete', file_id: 'unrelated-missing' },
+    { op: 'create', path: 'unrelated.bin' },
+  ])
+  expect(
+    await peerPushAllowed(
+      port,
+      running,
+      {
+        op: 'delete',
+        file_id: 'file',
+        base_version_id: 'old',
+      },
+      original
+    )
+  ).toBe(false)
+  expect(await lookupReconciliation([null], { path: 'new.bin' })).toEqual({ status: 'unavailable' })
 })

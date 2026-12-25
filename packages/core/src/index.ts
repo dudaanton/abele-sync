@@ -50,3 +50,9 @@ export type {
 } from './peerPublications.js'
 
 export { peerEffectQueue } from './peerEffectQueue.js'
+
+export {
+  lookupReconciliation,
+  type ReconciliationLookup,
+  type ReconciliationRecord,
+} from './pullReconciliation.js'
