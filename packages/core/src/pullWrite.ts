@@ -390,7 +390,8 @@ export class PendingPullWrites {
   private async retire(
     pending: PendingPullWrite,
     discard?: (id: string) => Promise<void>,
-    reloaded?: string
+    reloaded?: string,
+    authorize?: () => Promise<boolean>
   ): Promise<void> {
     if (await this.refused(pending.fileId)) return
     if (!this.fs && (pending.stageId || pending.receiptId))
@@ -406,7 +407,8 @@ export class PendingPullWrites {
         const current = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
         if (
           JSON.stringify(await current.read(pending.fileId)) !== original ||
-          (await current.refused(pending.fileId))
+          (await current.refused(pending.fileId)) ||
+          (authorize && !(await authorize()))
         )
           return
         await tx.setMeta?.(keyFor(pending.fileId), retiring)
@@ -449,13 +451,32 @@ export class PendingPullWrites {
       await this.retire(pending, undefined, image)
   }
 
+  /** Recovery may retire an empty buffered create without asking a peer. */
+  async retireUnwrittenCreate(fileId: string): Promise<boolean> {
+    const pending = await this.read(fileId)
+    if (
+      !pending?.receiptId ||
+      pending.stageId ||
+      pending.base ||
+      pending.from !== null ||
+      !pending.sha
+    )
+      return false
+    const { target, receiptId, sha } = pending
+    const unwritten = async () =>
+      (await this.fs?.stat(target)) === null &&
+      (await this.fs?.installedFile?.(receiptId, target, sha)) === false
+    if (!(await unwritten())) return false
+    await this.retire(pending, undefined, undefined, unwritten)
+    return (await this.read(fileId)) === null
+  }
+
   /** A verified peer owns the same target. Release only a superseded private download. */
   async retirePeerStage(entry: StateEntry, observed: FileInfo, seq: number): Promise<void> {
     const pending = await this.read(entry.fileId)
     if (
-      !this.fs?.reopenStage ||
-      !pending?.stageId ||
-      pending.receiptId !== undefined ||
+      !this.fs ||
+      !pending ||
       pending.target !== entry.path ||
       (await this.refused(entry.fileId, [entry.path]))
     )
@@ -465,22 +486,29 @@ export class PendingPullWrites {
       if (pending.sha !== entry.sha || pending.size !== entry.size) return
     } else {
       if (pending.seq === undefined || pending.seq >= seq) return
-      // A newer target does not resolve a possibly half-completed source move.
+    }
+    if (
+      pending.from !== null &&
+      (!sameVersion || pending.receiptId !== undefined) &&
+      (!pending.sourceIdentity ||
+        (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
+    )
+      return
+    if (pending.receiptId && !pending.stageId) {
       if (
-        pending.from !== null &&
-        (!pending.sourceIdentity ||
-          (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
+        !pending.sha ||
+        (await this.fs.installedFile?.(pending.receiptId, pending.target, pending.sha)) !== false
       )
         return
-    }
-    try {
-      const stage = await this.fs.reopenStage(pending.stageId)
-      // The exact current peer placement, together with the stage's own
-      // installation check, supersedes even a download interrupted before hold.
-      if ((await stage.installed?.()) !== false) return
-    } catch (error) {
-      if (stageMissing(error)) return
-      throw error
+    } else {
+      if (!pending.stageId || pending.receiptId || !this.fs.reopenStage) return
+      try {
+        const stage = await this.fs.reopenStage(pending.stageId)
+        if ((await stage.installed?.()) !== false) return
+      } catch (error) {
+        if (stageMissing(error)) return
+        throw error
+      }
     }
     const current = await this.fs.stat(entry.path)
     if (

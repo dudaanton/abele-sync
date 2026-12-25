@@ -102,6 +102,22 @@ unavailable results scoped to affected files.
 Lookups can run inside conditional filesystem effects. They must be read-only
 and complete without acquiring placement locks or waiting on another engine.
 
+During recovery, a buffered create with an empty target and a negative
+installation check can retire its private intent before consulting peers.
+A verified peer placement can supersede an unwritten buffered download
+at that target. The consumer rechecks the publication revision in the
+ledger transaction. A matching peer tombstone can acknowledge a scope
+departure that needs no host callback. The acknowledgement checks the
+tombstone again inside its transaction and leaves the physical path alone.
+
+A general ordering rule needs a host decision that distinguishes an
+unexecuted intent from an uncertain or active effect. Among conflicting
+unexecuted intents, an atomic grant to the lowest ledger ID makes every
+wait point from a higher ID to a lower one. Such edges cannot form a
+cycle, including across three ledgers. The lookup result `unavailable`
+currently carries neither that distinction nor a turn grant. It continues
+to block effects with uncertain ownership.
+
 If several changes permute occupied paths, a connection with the old ledger
 checks the peer publications for the whole group, including any member that
 was removed or whose path was reused. It reassigns the rows in a single

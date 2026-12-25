@@ -212,6 +212,11 @@ export async function recoverPendingPullWrites(
         await placer.pending.recoverRetirement(fileId, raw)
         continue
       }
+      if (opts.peerPublications && (await placer.pending.retireUnwrittenCreate(fileId))) {
+        await opts.retries?.succeeded(path, 'recovery')
+        await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
+        continue
+      }
       const peerAuthority = () =>
         !opts.peerPublications ||
         peerPullAllowed(opts.peerPublications, state, change, entry, intent.target)

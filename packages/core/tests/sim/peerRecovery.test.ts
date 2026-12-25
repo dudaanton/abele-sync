@@ -167,3 +167,89 @@ it.each([1, 2])('keeps a recreated source with byte %s after a completed move', 
   expect(await fs.read('y.bin')).toEqual(bytes)
   expect(await state.byFileId('f')).toMatchObject({ path: 'y.bin', versionId: 'v2' })
 })
+
+it('retires both unwritten buffered creates despite competing intents', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const states = [new MemoryStateStore(), new MemoryStateStore()]
+  const key = 'pull-write:f'
+  const sha = await sha256(bytes)
+  await Promise.all(
+    states.map((state, index) =>
+      state.setMeta(
+        key,
+        JSON.stringify({
+          fileId: 'f',
+          seq: 2,
+          versionId: 'v2',
+          wirePath: 'y.bin',
+          target: 'y.bin',
+          from: null,
+          base: null,
+          sha,
+          size: 1,
+          mtime: 1,
+          receiptId: `receipt-${index}`,
+        })
+      )
+    )
+  )
+  await Promise.all(
+    states.map(async (state, index) => {
+      const report = await recoverPendingPullWrites(fs, state, ['f'], undefined, {
+        peerPublications: {
+          lookup: async () => ({
+            status: (await states[1 - index]!.getMeta(key)) ? 'unavailable' : 'none',
+          }),
+        },
+      })
+      expect(report.held).toEqual([])
+      expect(await state.getMeta(key)).toBeNull()
+    })
+  )
+  expect(await fs.stat('y.bin')).toBeNull()
+})
+
+it('adopts a peer placement over an unpublished buffered download', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const state = new MemoryStateStore()
+  const base = await row()
+  const entry = { ...base, versionId: 'v2' }
+  await state.put(base)
+  await fs.writeAtomic(base.path, bytes, 1)
+  await state.setMeta(
+    'pull-write:f',
+    JSON.stringify({
+      fileId: 'f',
+      seq: 2,
+      versionId: 'v2',
+      wirePath: base.path,
+      target: base.path,
+      from: null,
+      base,
+      sha: base.sha,
+      size: 1,
+      mtime: 1,
+      receiptId: 'unwritten',
+    })
+  )
+  const observed = (await fs.stat(base.path))!
+  const { PeerBaselines } = await import('../../src/peerPublications.js')
+  const peers = new PeerBaselines(
+    {
+      lookup: async () => ({
+        status: 'published',
+        entry,
+        observed,
+        seq: 2,
+        generation: null,
+        revision: 'peer',
+      }),
+    },
+    fs,
+    state,
+    { excluded: () => false }
+  )
+  await peers.reconcile({ fileId: 'f' })
+  expect(await state.byFileId('f')).toEqual(entry)
+  expect(await state.getMeta('pull-write:f')).toBeNull()
+})

@@ -124,6 +124,7 @@ const pendingEffects = {
   finishRetirement: true,
   recoverRetirement: true,
   retirePeerStage: true,
+  retireUnwrittenCreate: true,
   publishCleanup: true,
   flushCleanup: true,
   recoverCleanup: true,
@@ -153,6 +154,7 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   finishRetirement: (f) => f.pending.finishRetirement(f.change),
   recoverRetirement: async (f) =>
     f.pending.recoverRetirement('f', (await f.state.getMeta('pull-write:f'))!),
+  retireUnwrittenCreate: (f) => f.pending.retireUnwrittenCreate(f.change.file_id),
   retirePeerStage: async (f) =>
     f.pending.retirePeerStage(
       { ...f.entry, versionId: f.change.version_id },
