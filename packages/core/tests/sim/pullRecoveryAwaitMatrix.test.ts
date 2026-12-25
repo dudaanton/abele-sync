@@ -96,6 +96,7 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) 
   const commits: CommitOp[] = []
   const verifiedNoOps = new Set<CommitOp>()
   const requests: unknown[] = []
+  const openedVersions: string[] = []
   let mutationEvidence: unknown
   let head = current.seq
   const client = {
@@ -126,6 +127,7 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) 
       return bytes
     },
     openVersion: async (_id: string, version: string, expected: { sha: string }) => {
+      openedVersions.push(version)
       await schedule.point('remote.version')
       const body = blobs.get(expected.sha)
       if (!body) throw new AbeleError('not_found', `version ${version} is unavailable`)
@@ -349,7 +351,7 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) 
     const disk = await fs.traceSnapshot()
     throw new Error(
       `${String(error)}
-${JSON.stringify({ mutationEvidence, requests, disk, head, heads: [...heads.values()] })}`,
+${JSON.stringify({ mutationEvidence, requests, openedVersions, disk, head, heads: [...heads.values()] })}`,
       { cause: error }
     )
   } finally {
