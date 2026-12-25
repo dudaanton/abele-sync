@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { expect, it } from 'vitest'
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import {
   applyStaged,
@@ -25,6 +26,9 @@ it('normal concurrent hydration of multi-GiB virtual files never assembles file 
     closed = 0
   const budget = new TransferBudget()
   const hydrate = async (id: string) => {
+    const peer = id === 'c'
+    const queue = peerEffectQueue()
+    let inTurn = false
     const state = new MemoryStateStore()
     const fs: FileSystem = new MemoryFileSystem()
     let published = false
@@ -49,6 +53,8 @@ it('normal concurrent hydration of multi-GiB virtual files never assembles file 
           return offset
         },
         async append(at: number, bytes: Uint8Array) {
+          expect(inTurn).toBe(false)
+          if (peer) expect(await state.getMeta('pull-write:' + id)).toBeNull()
           expect(at).toBe(offset)
           expect(bytes.length).toBeLessThanOrEqual(MAX_CHUNK_BYTES)
           expect(bytes.buffer.byteLength).toBeLessThanOrEqual(MAX_CHUNK_BYTES)
@@ -58,10 +64,13 @@ it('normal concurrent hydration of multi-GiB virtual files never assembles file 
           offset += bytes.length
         },
         async seal(expected: ContentIdentity) {
+          expect(inTurn).toBe(false)
           expect(offset).toBe(expected.size)
           expect(hash.digest('hex')).toBe(expected.sha)
         },
         async commit() {
+          expect(inTurn).toBe(peer)
+          if (peer) expect(await state.getMeta('pull-write:' + id)).not.toBeNull()
           published = true
         },
         async discard() {},
@@ -106,9 +115,32 @@ it('normal concurrent hydration of multi-GiB virtual files never assembles file 
       dirty: new Set(),
       expected: new ExpectedWrites(),
       transferBudget: budget,
+      peerPublications: peer
+        ? {
+            lookup: async () => ({ status: 'none' }),
+            async record(tx, publication) {
+              expect(inTurn).toBe(true)
+              expect(publication.status).toBe('published')
+              expect(await tx.byFileId(id)).not.toBeNull()
+            },
+            withEffectTurn: (work, signal) =>
+              queue(async () => {
+                inTurn = true
+                try {
+                  return await work()
+                } finally {
+                  inTurn = false
+                }
+              }, signal),
+          }
+        : undefined,
     })
     expect(result.applied).toBe(1)
     expect((await state.byFileId(id))?.sha).toBe(identity.sha)
+    if (peer) {
+      expect(await state.getMeta('pull-write:' + id)).toBeNull()
+      expect(await state.metadataKeys('pull-private:')).toEqual([])
+    }
   }
   await Promise.all(['a', 'b', 'c'].map(hydrate))
   expect(peak).toBeLessThanOrEqual(2 * MAX_CHUNK_BYTES)

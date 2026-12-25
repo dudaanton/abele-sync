@@ -12,6 +12,14 @@ export async function recoverOrphanStages(
   signal?: AbortSignal,
   shared = false
 ): Promise<void> {
+  // These IDs belong to this ledger. Once a stage acquires an intent, the
+  // installation transaction removes its private marker.
+  for (const key of (await state.metadataKeys?.('pull-private:')) ?? []) {
+    checkCancellation(signal)
+    if ((await state.getMeta?.(key)) !== '1') continue
+    await discardPullStage(fs, key.slice('pull-private:'.length))
+    await state.setMeta?.(key, null)
+  }
   if (!fs.listStages) return
   const work = new ScanWork({ signal })
   // Without a complete owner index, a stage might hold the only unpublished bytes.

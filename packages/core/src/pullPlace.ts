@@ -18,6 +18,7 @@ import {
   chunks,
   MAX_CHUNK_BYTES,
   downloadToStage,
+  receiveToStage,
   TransferBudget,
   type ChunkSource,
   type AtomicStage,
@@ -977,6 +978,8 @@ export class PullPlacer {
   ): Promise<boolean> {
     const identity = { sha, size: change.size! }
     const pending = await this.pending.matching(change, entry)
+    const peers = this.opts.peerPublications
+    const withTurn = peers?.withEffectTurn?.bind(peers)
     const sourceIdentity =
       pending?.sourceIdentity ??
       (pending === null && from !== null
@@ -988,13 +991,28 @@ export class PullPlacer {
       entry !== null && (beforeTarget !== null || beforeFrom !== null)
         ? { sha: entry.sha, size: entry.size, mtime: entry.mtime }
         : null
-    await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base }))
-    if (!pending?.stageId)
-      await this.pending.prepare(change, entry, target, from, undefined, undefined, sourceIdentity)
+    const privateStage = withTurn !== undefined && pending === null
+    if (!privateStage) {
+      await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base }))
+      if (!pending?.stageId)
+        await this.pending.prepare(
+          change,
+          entry,
+          target,
+          from,
+          undefined,
+          undefined,
+          sourceIdentity
+        )
+    }
+    const recordStage = (id: string) =>
+      privateStage
+        ? this.state.setMeta?.('pull-private:' + id, '1')
+        : this.pending.prepare(change, entry, target, from, id, undefined, sourceIdentity)
     const allocate = () =>
-      this.fs.beginAtomicWrite!(target, change.mtime ?? 0, base, (id) =>
-        this.pending.prepare(change, entry, target, from, id, undefined, sourceIdentity)
-      )
+      this.fs.beginAtomicWrite!(target, change.mtime ?? 0, base, async (id) => {
+        await recordStage(id)
+      })
     let stage: AtomicStage
     if (pending?.stageId !== undefined) {
       try {
@@ -1008,9 +1026,10 @@ export class PullPlacer {
         stage = await allocate()
       }
     } else stage = await allocate()
-    if (stage.id !== pending?.stageId)
-      await this.pending.prepare(change, entry, target, from, stage.id, undefined, sourceIdentity)
+    if (stage.id !== pending?.stageId) await recordStage(stage.id)
     let sealed = false
+    let claimed = false
+    let moved = false
     try {
       const source =
         // A complete stage is authenticated again by seal; it needs no remote
@@ -1031,20 +1050,43 @@ export class PullPlacer {
               identity,
               this.opts.signal
             )))
-      await downloadToStage(source, stage, identity, this.budget, this.opts.signal, async () => {
+      const beforeCommit = async () => {
         sealed = true
         await this.recheckTarget(change.path, target)
-        const peers = this.opts.peerPublications
         const peerAuthority = peers
           ? () => peerPullAllowed(peers, this.state, change, entry, target)
           : undefined
+        const same = privateStage ? sameIndexedStat : sameStat
         if (
           (peerAuthority && !(await peerAuthority())) ||
-          !sameStat(beforeTarget, await this.fs.stat(target)) ||
-          !sameStat(beforeFrom, from === null ? null : await this.fs.stat(from)) ||
-          (!pending?.stageId && entry !== null && (await this.edited(entry, target)))
+          !same(beforeTarget, await this.fs.stat(target)) ||
+          !same(beforeFrom, from === null ? null : await this.fs.stat(from)) ||
+          (!privateStage &&
+            !pending?.stageId &&
+            entry !== null &&
+            (await this.edited(entry, target)))
         )
           throw new EngineError('conflict', 'pull target changed during transfer')
+        if (privateStage) {
+          if (
+            !replayAuthority(
+              change.file_id,
+              entry,
+              await this.state.byFileId(change.file_id),
+              await pathOccupant(this.fs, this.state, target, change.file_id)
+            )
+          )
+            throw new EngineError('conflict', 'pull base changed during transfer')
+          await transact(this.state, async (tx) => {
+            const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
+            await writes.prepare(change, entry, target, from, stage.id, undefined, sourceIdentity)
+            if ((await writes.stageId(change)) !== stage.id)
+              throw new EngineError('conflict', 'pull installation was refused')
+            await tx.setMeta?.(`pull-base:${target}`, JSON.stringify({ base }))
+            await tx.setMeta?.('pull-private:' + stage.id, null)
+          })
+          claimed = true
+        }
         if (
           from !== null &&
           beforeFrom !== null &&
@@ -1063,19 +1105,48 @@ export class PullPlacer {
             )))
         )
           throw new EngineError('conflict', 'pull source changed before move')
+        moved = from !== null && beforeFrom !== null
         this.opts.expected.expect(target, sha)
-      })
-      const remembered = await this.remember(
-        change,
-        sha,
-        target,
-        { size: identity.size, mtime: change.mtime ?? 0 },
-        from,
-        entry,
-        null,
-        stage,
-        await this.fs.stat(target)
-      )
+      }
+      const remember = async () =>
+        this.remember(
+          change,
+          sha,
+          target,
+          { size: identity.size, mtime: change.mtime ?? 0 },
+          from,
+          entry,
+          null,
+          stage,
+          await this.fs.stat(target),
+          !privateStage
+        )
+      if (privateStage) {
+        await receiveToStage(source, stage, identity, this.budget, this.opts.signal)
+        if (entry !== null && (await this.edited(entry, target))) return false
+        await this.settlement()
+        const installed = await withTurn!(async () => {
+          try {
+            await beforeCommit()
+            await stage.commit()
+          } catch (error) {
+            if (!this.inTheWay(error)) throw error
+            if (claimed && !moved) {
+              await this.pending.clear(change.file_id)
+              await this.state.setMeta?.(`pull-base:${target}`, null)
+              claimed = false
+            }
+            this.opts.expected.clear(target)
+            this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
+            return false
+          }
+          return remember()
+        }, this.opts.signal)
+        if (installed) await this.notifyInstalled(change, from)
+        return installed
+      }
+      await downloadToStage(source, stage, identity, this.budget, this.opts.signal, beforeCommit)
+      const remembered = await remember()
       if (
         !remembered &&
         !(await this.pending.retain(change.file_id, this.opts.heldStageLimits, this.opts.log))
@@ -1084,6 +1155,7 @@ export class PullPlacer {
       return remembered
     } catch (error) {
       this.opts.expected.clear(target)
+      if (privateStage) throw error
       if (!this.inTheWay(error)) throw error
       await this.settlement()
       if (
@@ -1106,6 +1178,11 @@ export class PullPlacer {
       }
       this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
       return false
+    } finally {
+      if (privateStage && !claimed && (await this.pending.stageId(change)) !== stage.id) {
+        await stage.discard()
+        await this.state.setMeta?.('pull-private:' + stage.id, null)
+      }
     }
   }
 
