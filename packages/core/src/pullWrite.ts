@@ -340,7 +340,7 @@ export class PendingPullWrites {
     })
   }
 
-  /** Revoke an older in-place installation alongside authoritative scope loss. */
+  /** Revoke older placement authority alongside authoritative scope loss. */
   async revokeDeparted(
     tx: StateStore,
     fileId: string,
@@ -351,7 +351,6 @@ export class PendingPullWrites {
     const pending = await current.read(fileId)
     if (
       !pending ||
-      pending.from !== null ||
       pending.heldOrder !== undefined ||
       pending.seq === undefined ||
       pending.seq > sequence ||
@@ -360,6 +359,15 @@ export class PendingPullWrites {
       parse((await tx.getMeta?.(DEFERRED_KEY)) ?? null).staged.some(
         ({ change }) => change.file_id === fileId
       )
+    )
+      return false
+    // A move can leave bytes at either public name. Leave it to current-head
+    // recovery unless the departure has already cleared both names.
+    if (
+      pending.from !== null &&
+      (!this.fs ||
+        (await this.fs.stat(pending.from)) !== null ||
+        (await this.fs.stat(pending.target)) !== null)
     )
       return false
     if (pending.restriction) await releaseReconciliation(tx, fileId, pending.restriction)

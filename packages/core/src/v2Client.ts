@@ -704,9 +704,18 @@ export class V2EngineClient implements EngineClient {
           proof.status !== 'removed' ||
           proof.generation !== row.generation ||
           (proof.seq < event.cursor && (current !== null || (await fs.stat(base.path)) !== null)) ||
-          proof.fileId !== base.fileId ||
-          proof.path !== base.path ||
-          proof.wirePath !== base.wirePath
+          proof.fileId !== base.fileId
+        )
+          return null
+        // The peer may have adopted the move before this connection recorded
+        // the departure. The sequenced proof then names the event's path,
+        // while this ledger still describes the old, now absent source.
+        if (
+          (proof.path !== base.path || proof.wirePath !== base.wirePath) &&
+          (proof.seq < event.cursor ||
+            proof.wirePath !== event.path ||
+            (await fs.stat(base.path)) !== null ||
+            (await fs.stat(proof.path)) !== null)
         )
           return null
         if (current && (current.path !== base.path || current.versionId !== base.versionId))
