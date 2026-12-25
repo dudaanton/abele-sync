@@ -1,3 +1,10 @@
+import { readStaged } from './defer.js'
+import {
+  currentHeadOwners,
+  reconciliationById,
+  saveCurrentHeadOwners,
+  writeReconciliation,
+} from './pullReconciliation.js'
 import { AbeleError, normalisePath, validatePath, type ChangeItem } from '@abele/sync-protocol'
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
@@ -235,6 +242,7 @@ export async function recoverPendingPullWrites(
     expected?: ExpectedWrites
     retries?: FileRetries
     peerPublications?: PeerPublicationAccess
+    currentHeadConnection?: string
     replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
     log?: (message: string) => void
   } = {}
@@ -355,6 +363,83 @@ export async function recoverPendingPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
+      const connection = opts.currentHeadConnection
+      if (
+        connection &&
+        intent.from === null &&
+        (!intent.base || intent.base.path === intent.target)
+      ) {
+        if (
+          intent.heldOrder !== undefined ||
+          (await readStaged(state)).some((decision) => decision.file_id === fileId)
+        ) {
+          report.held.push(change)
+          continue
+        }
+        const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
+        if (!(await allowed())) {
+          report.held.push(change)
+          continue
+        }
+        if (await placer.adopt(change, entry, true)) {
+          await placer.pending.flushCleanup()
+          await transact(state, clearRetries)
+          continue
+        }
+        const converted = await transact(state, async (tx) => {
+          if (!tx.getMeta || !tx.setMeta)
+            throw new EngineError('io', 'reconciliation storage unavailable')
+          if (
+            (await tx.getMeta(owner)) !== raw ||
+            (await readStaged(tx)).some((decision) => decision.file_id === fileId)
+          )
+            return false
+          const existing = await reconciliationById(tx, fileId)
+          const owners = await currentHeadOwners(tx)
+          if (
+            existing &&
+            existing.revision !== intent.restriction &&
+            existing.revision !== owners.get(fileId)
+          )
+            return false
+          const generation = await generationOf(tx)
+          const revision = existing?.revision ?? crypto.randomUUID()
+          await writeReconciliation(tx, fileId, {
+            schema: 1,
+            connection,
+            generation,
+            revision,
+            fileId,
+            paths: [
+              ...new Set([
+                ...(existing?.paths ?? []),
+                intent.target,
+                ...(intent.base ? [intent.base.path] : []),
+              ]),
+            ],
+            baseline: intent.base,
+            incoming:
+              intent.sha === null || intent.size === null
+                ? null
+                : { versionId: intent.versionId, sha: intent.sha, size: intent.size },
+            artifacts: [
+              ...(intent.stageId ? [{ kind: 'stage' as const, id: intent.stageId }] : []),
+              ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
+            ],
+          })
+          owners.set(fileId, revision)
+          await saveCurrentHeadOwners(tx, owners)
+          await placer.pending.publishCleanup(tx, change, true, 'retain')
+          if ((await tx.getMeta(owner)) !== null)
+            throw new EngineError('conflict', 'pull intent changed during handoff')
+          await clearRetries(tx)
+          return true
+        })
+        if (!converted) report.held.push(change)
+        else opts.log?.(`pull: handed ${path} to current-head recovery`)
+        continue
+      }
+
       if (peers && entry === null) {
         const key = { fileId }
         const proof = await peers.lookup(key)

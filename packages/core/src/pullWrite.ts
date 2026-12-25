@@ -1,4 +1,9 @@
-import { releaseReconciliation, writeReconciliation } from './pullReconciliation.js'
+import {
+  currentHeadOwners,
+  reconciliationById,
+  releaseReconciliation,
+  writeReconciliation,
+} from './pullReconciliation.js'
 import { generationOf } from './pullHistory.js'
 import { ScanWork } from './scanWork.js'
 import { checkCancellation } from './cancellation.js'
@@ -165,6 +170,19 @@ export class PendingPullWrites {
     }
     if (connection && base !== null) {
       await transact(this.state, async (tx) => {
+        const handoff = (await currentHeadOwners(tx)).get(change.file_id)
+        if (handoff) {
+          const restriction = await reconciliationById(tx, change.file_id)
+          if (
+            restriction?.revision !== handoff ||
+            [target, base.path, from].some(
+              (path) => path !== null && !restriction.paths.includes(path)
+            )
+          )
+            throw new EngineError('conflict', 'current-head placement needs more protected paths')
+          await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
+          return
+        }
         const previous = await new PendingPullWrites(tx).read(change.file_id)
         pending.restriction =
           previous &&
@@ -290,7 +308,12 @@ export class PendingPullWrites {
   /** Transfer private-byte ownership in the ledger's existing durable commit.
    * Nested savepoints may clear the installation intent, but cannot authorize
    * byte cleanup until their outermost host commit acknowledges this record. */
-  async publishCleanup(tx: StateStore, change: ChangeItem, underTurn = false): Promise<void> {
+  async publishCleanup(
+    tx: StateStore,
+    change: ChangeItem,
+    underTurn = false,
+    restriction: 'release' | 'retain' = 'release'
+  ): Promise<void> {
     const current = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
     if (await current.refused(change.file_id, [change.path, change.prev_path])) return
     const pending = await current.read(change.file_id)
@@ -299,7 +322,8 @@ export class PendingPullWrites {
     // retired the decision and its stage together. Ordinary first pulls can
     // transfer ownership to the batched cleanup chain instead.
     if (pending.heldOrder !== undefined && !underTurn) return
-    if (pending.restriction) await releaseReconciliation(tx, pending.fileId, pending.restriction)
+    if (pending.restriction && restriction === 'release')
+      await releaseReconciliation(tx, pending.fileId, pending.restriction)
     if (pending.stageId) pending.retiring = true
     const key = `pull-cleanup:${crypto.randomUUID()}`
     const next = await tx.getMeta!('pull-cleanup-head')

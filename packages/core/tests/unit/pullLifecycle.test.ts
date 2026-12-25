@@ -495,3 +495,139 @@ it('settles a selected feed hold when the complete head confirms an untracked id
   expect(report.held).toEqual([])
   expect(await f.state.getCursor()).toBe(7)
 })
+
+it('hands a private in-place receipt to the current head without replaying it', async () => {
+  const f = await fixture()
+  const path = f.change.path
+  await new PendingPullWrites(f.state).prepare(
+    f.change,
+    null,
+    path,
+    null,
+    undefined,
+    'unused-receipt'
+  )
+  const requests: string[] = []
+  await recoverPendingPullWrites(
+    f.fs,
+    f.state,
+    [f.change.file_id],
+    {
+      getBlob: async (hash) => {
+        requests.push(hash)
+        throw new Error('historical download')
+      },
+    },
+    { currentHeadConnection: 'owner' }
+  )
+  expect(requests).toEqual([])
+  expect(await f.state.getMeta('pull-write:file')).toBeNull()
+  expect(await lookupReconciliation([f.state], { path })).toMatchObject({ status: 'unresolved' })
+  await f.state.setCursor(5)
+  const head = { ...f.change, version_id: 'current', seq: 5 }
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+    manifest: async () => ({ items: [head], next: null, head_seq: 5 }),
+    state: async () => ({ head_seq: 5 }),
+    getBlob: async () => f.bytes,
+  })
+  let cleanupAttempts = 0
+  const discard = f.fs.discardInstallation?.bind(f.fs)
+  f.fs.discardInstallation = async (id) => {
+    if (id !== 'unused-receipt') return discard?.(id)
+    if (++cleanupAttempts === 1) throw new Error('interrupted receipt cleanup')
+  }
+  const opts = {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+  }
+  await expect(pull(f.client, f.fs, f.state, opts)).rejects.toThrow('interrupted receipt cleanup')
+  expect(await lookupReconciliation([f.state], { path })).toMatchObject({ status: 'unresolved' })
+  await pull(f.client, f.fs, f.state, opts)
+  expect(cleanupAttempts).toBe(2)
+  expect(await f.fs.read(path)).toEqual(f.bytes)
+  expect(await f.state.byFileId(f.change.file_id)).toMatchObject({ versionId: 'current' })
+  expect(await lookupReconciliation([f.state], { path })).toEqual({ status: 'none' })
+})
+
+it('keeps the in-place handoff owner through protected current-head preparation', async () => {
+  const f = await fixture()
+  const path = f.change.path
+  const old = new Uint8Array([1])
+  const base = {
+    fileId: f.change.file_id,
+    path,
+    wirePath: path,
+    versionId: 'old',
+    sha: await sha256(old),
+    size: 1,
+    mtime: 1,
+  }
+  await f.state.put(base)
+  await f.fs.writeAtomic(path, old, 1)
+  await new PendingPullWrites(f.state).prepare(f.change, base, path, null, undefined, 'legacy')
+  await recoverPendingPullWrites(f.fs, f.state, [base.fileId], undefined, {
+    currentHeadConnection: 'owner',
+  })
+  const restriction = await lookupReconciliation([f.state], { path })
+  const conditional = f.fs.conditionalFile!.bind(f.fs)
+  f.fs.conditionalFile = async (op) => {
+    if (op.effect.kind === 'write')
+      expect(await lookupReconciliation([f.state], { path })).toEqual(restriction)
+    return conditional(op)
+  }
+  await f.state.setCursor(5)
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+    manifest: async () => ({
+      items: [{ ...f.change, version_id: 'current', seq: 5 }],
+      next: null,
+      head_seq: 5,
+    }),
+    state: async () => ({ head_seq: 5 }),
+    getBlob: async () => f.bytes,
+  })
+  await pull(f.client, f.fs, f.state, {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+    peerPublications: {
+      lookup: async () => ({ status: 'none' }),
+      withEffectTurn: peerEffectQueue(),
+      reconciliationOwner: 'owner',
+    },
+  })
+  expect(await f.fs.read(path)).toEqual(f.bytes)
+  expect(await f.state.getMeta('reconciliation-current-head')).toBeNull()
+  expect(await lookupReconciliation([f.state], { path })).toEqual({ status: 'none' })
+})
+
+it('keeps a partial in-place stage owned across restart until cleanup', async () => {
+  const f = await fixture()
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const stage = await fs.beginAtomicWrite(f.change.path, 2, null)
+  await stage.append(0, f.bytes)
+  await new PendingPullWrites(f.state, fs).prepare(
+    { ...f.change, size: 2 },
+    null,
+    f.change.path,
+    null,
+    stage.id
+  )
+  await recoverPendingPullWrites(fs, f.state, [f.change.file_id], undefined, {
+    currentHeadConnection: 'owner',
+  })
+  expect(fs.stages.has(stage.id)).toBe(true)
+  expect(await f.state.getMeta('pull-cleanup-head')).not.toBeNull()
+  expect(await f.state.getMeta('pull-write:file')).toBeNull()
+
+  // A new recovery instance reloads the durable cleanup owner.
+  await recoverPendingPullWrites(fs, f.state, [])
+  expect(fs.stages.has(stage.id)).toBe(false)
+  expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+  expect(await fs.stat(f.change.path)).toBeNull()
+  expect(await lookupReconciliation([f.state], { path: f.change.path })).toMatchObject({
+    status: 'unresolved',
+  })
+})
