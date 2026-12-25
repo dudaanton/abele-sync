@@ -169,7 +169,8 @@ const cells = [
     .filter(
       ({ intent, event, local }) =>
         ((intent === 'update' || intent === 'move') && event === 'move' && local === 'nothing') ||
-        (intent === 'update' && event === 'update' && local === 'edit')
+        (intent === 'update' && event === 'update' && local === 'edit') ||
+        ((intent === 'update' || intent === 'move') && event === 'delete' && local === 'edit')
     )
     .map((cell) => ({ ...cell, extra: 'coordinated recovery' as const })),
   ...sourceRecoveryCells,

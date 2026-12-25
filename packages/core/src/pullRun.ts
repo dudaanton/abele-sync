@@ -881,7 +881,7 @@ export class Puller {
     const peers = this.opts.peerPublications
     const preserve = async () => {
       const record = await reconciliationById(this.state, id)
-      if (!record || (!record.interruptedMove && (!row || !peers?.reconciliationOwner))) return true
+      if (!record || (!record.interruptedMove && !peers?.reconciliationOwner)) return true
       if (record.revision !== revision || (await generationOf(this.state)) !== generation)
         return false
       if (
@@ -998,7 +998,6 @@ export class Puller {
           this.opts.log?.(`pull: retained obsolete moved bytes from ${path}`)
           continue
         }
-        if (!row) continue
         const moveTarget = record.movedObject?.target ?? record.paths[0]
         // Two public names on a host without identity are ambiguous even
         // when they have equal content. Keep the source in a visible copy.
@@ -1010,17 +1009,20 @@ export class Puller {
           (identity !== undefined && record.movedObject
             ? identity !== record.movedObject.identity
             : (await this.fs.stat(moveTarget)) !== null)
-        if (!recreatedSource && row.sha === proof.sha && row.size === proof.size) continue
+        if (!recreatedSource && row?.sha === proof.sha && row.size === proof.size) continue
         // A recreated destination can match an old version byte for byte
         // without belonging to the ledger. Preserve it when placing the head
         // would otherwise overwrite that untracked object.
-        const occupiesHead = caseKey(path) === caseKey(row.path) && base?.path !== path
+        const occupiesHead = row && caseKey(path) === caseKey(row.path) && base?.path !== path
+        // A tombstone can retire the unchanged tracked source. Elsewhere,
+        // unproven bytes must stay visible before the restriction is released.
+        const knownBytes = row
+          ? [record.baseline, record.interruptedMove ? record.incoming : null]
+          : [path === base?.path ? record.baseline : null]
         if (
           !recreatedSource &&
           !occupiesHead &&
-          [record.baseline, record.interruptedMove ? record.incoming : null].some(
-            (item) => item?.sha === proof.sha && item.size === proof.size
-          )
+          knownBytes.some((item) => item?.sha === proof.sha && item.size === proof.size)
         )
           continue
         const copy = await moveToCopy(
@@ -1030,7 +1032,7 @@ export class Puller {
           { path, label: 'local ', content: { ...proof, identity, mtime: stat.mtime } },
           async (name) => {
             if (
-              caseKey(name) === caseKey(row.path) ||
+              (row && caseKey(name) === caseKey(row.path)) ||
               (await pathOccupant(this.fs, this.state, name, id)) ||
               !(await peerOwnershipAllowed(peers, this.state, [{ path: name }], { row: null }))
             )
