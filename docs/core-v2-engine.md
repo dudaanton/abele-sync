@@ -60,6 +60,36 @@ acknowledge another connection's unsent bytes. The acceptance fixture exercises
 separate ledgers on one filesystem per device; it does not replace the plugin's
 path coordinator or claim simultaneous live-host verification.
 
+### Peer publications
+
+Overlapping connections can supply `EngineOptions.peerPublications`. Lookups use
+either a physical path in the calling engine or a server file ID. Limit the
+results to the same server and vault and translate both the physical and wire
+paths into the caller’s scope. The publication carries the installed version,
+its feed sequence, server restore generation, and a revision that changes with
+publication ownership or evidence.
+
+A published result identifies the file actually installed at that path. Its
+entry is the original baseline and its observed stamp identifies the current
+file. Only return a different observed stamp if you can establish that the
+current file is a subsequent edit of the same placement. Equal bytes by
+themselves cannot establish ownership. Use checked fingerprints when the host’s
+file stamps cannot distinguish replacements. A removed result records a
+completed deletion of the identity.
+
+The publishing connection’s completed installations and deletions must remain
+readable after restart, even before that connection starts. Retain intermediate
+publications until overlapping consumers have reconciled them, or reconstruct
+them from durable ledger rows and completed write receipts. A pending intent
+does not establish publication. Return `unavailable` for relevant unreadable
+state, unresolved publication, or ambiguous ownership. Return `none` after a
+successful lookup with no applicable evidence. Keep unavailable results scoped
+to affected files.
+Lookups can run inside conditional filesystem effects. They must be read-only
+and complete without acquiring placement locks or waiting on another engine.
+The consuming state store needs durable metadata to record the adopted versions
+alongside the reassigned ledger entries before the feed cursor advances.
+
 ## Filesystem and state ports
 
 Startup inventory uses cooperative task checkpoints, including cached scope,

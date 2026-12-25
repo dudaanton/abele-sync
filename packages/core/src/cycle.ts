@@ -1,3 +1,4 @@
+import { peerScanFilter } from './peerPublications.js'
 import type { StateStore } from './state.js'
 import { recoverRemovals } from './removalRetention.js'
 import { transact } from './stateTransaction.js'
@@ -184,6 +185,7 @@ export class SyncCycle {
     this.asides = new AsideMarks(opts.state)
     this.holds = new DeleteHolds(opts.state)
     this.staging = new Staging({
+      peerPublications: opts.peerPublications,
       placementConcurrency: opts.placementConcurrency,
       signal: ctx.signal,
       client: opts.client,
@@ -354,6 +356,7 @@ export class SyncCycle {
     })
     await recoverOrphanStages(fs, state, log, this.ctx.signal?.())
     const common = {
+      peerPublications: this.ctx.opts.peerPublications,
       retries: this.retries,
       signal: this.ctx.signal?.(),
       ...(this.ctx.opts.transferBudget === undefined
@@ -461,11 +464,18 @@ export class SyncCycle {
       await this.scanWork(
         () => client.scanLocal?.(scanningFs, this.ctx.signal?.()) ?? Promise.resolve()
       )
-    const inspection = await this.scanWork(async () =>
-      reconciliationScan(
+    const inspection = await this.scanWork(async () => {
+      const { filter } = await peerScanFilter(
+        this.ctx.opts.peerPublications,
         scanningFs,
         state,
         this.scanFilter,
+        scheduling
+      )
+      return reconciliationScan(
+        scanningFs,
+        state,
+        filter,
         vault.head_seq,
         this.liveJournalKey,
         reconciling
@@ -478,7 +488,7 @@ export class SyncCycle {
         this.retries,
         this.ctx.opts.yieldTask
       )
-    )
+    })
     const reconciliation = inspection.reconciliation
     if (!reconciling && reconciliation && reconciliation.phase !== 'complete')
       await preserveRestoredEdits(
@@ -615,13 +625,16 @@ export class SyncCycle {
       ('file_id' in op && waiting.has(op.file_id) && !confirmed.has(op.file_id)) ||
       client.pathRefusal?.(path) !== undefined ||
       !this.retries.ready(path, 'push', retryAttempt(op))
+    const { filter: currentFilter, peers } = await this.scanWork(() =>
+      peerScanFilter(this.ctx.opts.peerPublications, scanningFs, state, this.scanFilter, scheduling)
+    )
     const found = await this.scanWork(() =>
-      scan(scanningFs, state, this.scanFilter, {
+      scan(scanningFs, state, currentFilter, {
         yieldTask: this.ctx.opts.yieldTask,
         retries: this.retries,
         signal: this.ctx.signal?.(),
         persistHints: true,
-        known: observed,
+        known: peers?.changed || peers?.blocked.size ? undefined : observed,
         log,
         previous,
         withheld,
@@ -632,10 +645,13 @@ export class SyncCycle {
     for (const path of seen) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
-      reported.delete(path)
+      if (!peers?.blocked.has(path)) reported.delete(path)
     }
     this.unscanned = false
-    this.unsettled = await work.set(found.dirty)
+    const unsettled = await work.set(found.dirty)
+    for (const path of peers?.blocked ?? [])
+      if (this.unsettled.has(path) || this.kept.has(path)) unsettled.add(path)
+    this.unsettled = unsettled
     const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), passing)
     this.ctx.set({ pending: judged.length })
     await this.noteCollisions(found.collisions, work)
@@ -1030,6 +1046,7 @@ export class SyncCycle {
   ): Promise<PullReport> {
     const { client, fs, state } = this.ctx.opts
     const report = await pull(client, fs, state, {
+      peerPublications: this.ctx.opts.peerPublications,
       stillHeld: this.ctx.opts.stillHeld,
       placementConcurrency: this.ctx.opts.placementConcurrency,
       retries: this.retries,

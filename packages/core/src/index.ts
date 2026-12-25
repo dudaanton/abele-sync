@@ -40,3 +40,5 @@ export {
   fenceRestoredJournal,
   type ReconciliationState,
 } from './reconciliation.js'
+
+export type { PeerPublications, PeerPublication, PeerPublicationKey } from './peerPublications.js'

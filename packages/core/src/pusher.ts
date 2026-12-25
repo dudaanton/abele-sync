@@ -1,3 +1,4 @@
+import { peerPushAllowed } from './peerPublications.js'
 import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
 import { resolveLocalFile } from './localPaths.js'
@@ -133,6 +134,7 @@ export interface PushReport {
 
 /** What a replay needs: everything but the keys, which the journal already holds. */
 export interface ResumeOptions {
+  peerPublications?: import('./peerPublications.js').PeerPublications
   retries?: import('./fileRetry.js').FileRetries
   signal?: AbortSignal
   onApplied?: import('./applied.js').AppliedOptions['onApplied']
@@ -809,11 +811,39 @@ class Pusher {
       startedAt: startedAt ?? new Date().toISOString(),
       ...(sourcesBeforeCommit === undefined ? {} : { conflictSources: sourcesBeforeCommit }),
     }
-    await this.state.setJournal(journal)
-    await this.upload(ops, sources)
+    const canFilter = startedAt === undefined || commitAttempted === false
+    const checkPeers = async (candidates: CommitOp[]): Promise<CommitOp[]> => {
+      const port = this.opts.peerPublications
+      if (!canFilter || !port) return candidates
+      const ready: CommitOp[] = []
+      for (const op of candidates) {
+        const row = 'file_id' in op ? await this.state.byFileId(op.file_id) : null
+        const destination = op.op === 'create' ? op.path : op.op === 'move' ? op.to_path : undefined
+        const saved =
+          op.op === 'create' && !this.scan
+            ? sourcesBeforeCommit?.find((one) => one.op === JSON.stringify(op))?.source.path
+            : undefined
+        const path =
+          destination === undefined
+            ? undefined
+            : (this.scan?.diskPaths.get(destination) ?? saved ?? destination)
+        const waitAt = destination ?? row?.wirePath
+        if (await peerPushAllowed(port, this.state, op, row, path)) ready.push(op)
+        else if (waitAt !== undefined) this.report.kept.push(waitAt)
+      }
+      return ready
+    }
+    const uploading = canFilter && this.opts.peerPublications ? await checkPeers(ops) : ops
+    if (!uploading.length) {
+      await this.state.setJournal(null)
+      return
+    }
+    await this.state.setJournal(uploading === ops ? journal : { ...journal, ops: uploading })
+    await this.upload(uploading, sources)
     // Path refusals filter fresh work before journaling. An uncertain old request
     // must replay unchanged, even if a later mkdir was refused for its parent.
-    const sending = await this.sendable(ops, false)
+    const sendable = await this.sendable(uploading, false)
+    const sending = canFilter && this.opts.peerPublications ? await checkPeers(sendable) : sendable
     if (sending.length === 0) {
       await this.state.setJournal(null)
       return

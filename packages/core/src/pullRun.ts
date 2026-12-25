@@ -1,3 +1,4 @@
+import { PeerBaselines, peerPullAllowed } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 import { prepareCaptureCohort } from './removalRetention.js'
 import {
@@ -827,11 +828,31 @@ export class Puller {
     completed?: (change: ChangeItem) => Promise<void>
   ): Promise<void> {
     this.lastCompleted = null
+    const peers = this.opts.peerPublications
+      ? new PeerBaselines(
+          this.opts.peerPublications,
+          this.fs,
+          this.state,
+          this.opts.filter,
+          this.opts.signal
+        )
+      : undefined
+    if (peers) {
+      for (const change of lastPerFile(changes)) {
+        checkCancellation(this.opts.signal)
+        if (changeProblem(change) !== null) continue
+        await peers.reconcile({ fileId: change.file_id })
+        await peers.reconcile({ path: change.path })
+        if (change.prev_path) await peers.reconcile({ path: change.prev_path })
+      }
+      if (peers.changed) this.localReuseIndex = undefined
+    }
     const bases: StateEntry[] = []
     const work = new ScanWork(scanScheduling(this.state))
     for (const change of changes) {
       const pause = work.step()
       if (pause) await pause
+      if (peers?.blocks(change)) continue
       if (change.op !== 'delete' && change.sha !== null) continue
       const base = await this.state.byFileId(change.file_id)
       if (base) bases.push(base)
@@ -841,7 +862,7 @@ export class Puller {
       : undefined
     bindRemovalCohort(this.placer, cohort)
     try {
-      await this.pageItems(changes, completed)
+      await this.pageItems(changes, peers, completed)
     } catch (error) {
       // Cancellation acknowledges the just-finished file, not the remaining page.
       // A crashed/revoked process has no signal permission to publish here.
@@ -856,6 +877,7 @@ export class Puller {
 
   private async pageItems(
     changes: ChangeItem[],
+    peers: PeerBaselines | undefined,
     completed?: (change: ChangeItem) => Promise<void>
   ): Promise<void> {
     checkCancellation(this.opts.signal)
@@ -897,6 +919,11 @@ export class Puller {
         this.opts.retries &&
         (!this.opts.retries.ready(change.path, 'pull') || this.opts.retries.copying(change.file_id))
       ) {
+        this.hold(change)
+        await finish(change)
+        continue
+      }
+      if (peers?.blocks(change)) {
         this.hold(change)
         await finish(change)
         continue
@@ -1187,6 +1214,13 @@ export class Puller {
     const entry = await this.state.byFileId(change.file_id)
     if (await olderPull(this.state, change, entry)) {
       attempt.report.skipped++
+      return
+    }
+    if (
+      this.opts.peerPublications &&
+      !(await peerPullAllowed(this.opts.peerPublications, this.state, change, entry))
+    ) {
+      attempt.held = true
       return
     }
     await attempt.placer.pending.superseded(change)

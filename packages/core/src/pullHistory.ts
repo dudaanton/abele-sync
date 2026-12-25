@@ -18,7 +18,7 @@ export const generationOf = async (state: StateStore): Promise<string | null> =>
  * old pages after a later version landed. Opaque version ids alone cannot order them. */
 export async function olderPull(
   state: StateStore,
-  change: ChangeItem,
+  change: Pick<ChangeItem, 'file_id' | 'seq'>,
   entry: StateEntry | null
 ): Promise<boolean> {
   const raw = await state.getMeta?.(pullHistoryKey(change.file_id))

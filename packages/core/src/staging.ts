@@ -95,6 +95,7 @@ function supersededLine(change: ChangeItem, entry: StateEntry | null, ours: bool
 
 /** The engine's adapters and settings, as staging needs them. */
 export interface StagingContext {
+  peerPublications?: import('./peerPublications.js').PeerPublications
   placementConcurrency?: number | undefined
   signal?: (() => AbortSignal) | undefined
   onApplied?: import('./applied.js').AppliedOptions['onApplied']
@@ -399,6 +400,7 @@ export class Staging {
       )
     )
     const report = await applyStaged(client, fs, state, await work.map(list, (one) => one.change), {
+      peerPublications: this.ctx.peerPublications,
       filter,
       dirty,
       expected,

@@ -1,0 +1,317 @@
+import { caseKey, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
+import type { FileInfo, FileSystem } from './fs.js'
+import { pathOccupant } from './pathOccupant.js'
+import { generationOf, olderPull, recordPull } from './pullHistory.js'
+import type { ScanFilter } from './scanner.js'
+import type { StateEntry, StateStore } from './state.js'
+import { checkCancellation } from './cancellation.js'
+import { ScanWork, type ScanScheduling } from './scanWork.js'
+import { sourceRecreationKey } from './sourceRecreation.js'
+import { transact } from './stateTransaction.js'
+
+export type PeerPublicationKey = { path: string } | { fileId: string }
+
+export type PeerPublication =
+  | { status: 'none' | 'unavailable' }
+  | {
+      status: 'published'
+      /** The actual installed version, with its publication stamp. */
+      entry: StateEntry
+      /** Current verified stamp. A different stamp asserts a subsequent edit of this placement. */
+      observed: FileInfo
+      /** Feed sequence of this exact version, independent of the publishing ledger's cursor. */
+      seq: number
+      /** Server restore generation of this publication. */
+      generation: string | null
+      /** Host token changes whenever the evidence or its publication ownership changes. */
+      revision: string
+    }
+  | {
+      status: 'removed'
+      fileId: string
+      path: string
+      wirePath: string
+      versionId: string
+      seq: number
+      generation: string | null
+      revision: string
+    }
+
+/** Evidence from other connections on this disk, in this server/vault and caller path space.
+ * Persist completed publications (including departures) or recover them from completed receipts
+ * before any overlapping engine starts. Keep intermediate placements until peers have caught up.
+ * A pending intent is insufficient. Return unavailable for relevant unreadable or unresolved
+ * evidence, including ambiguous ownership after a file replacement. Return none after a
+ * successful lookup that found no relevant publication. Lookups can run during conditional
+ * filesystem effects, so they must neither acquire placement locks nor wait on an engine. */
+export interface PeerPublications {
+  lookup(key: PeerPublicationKey): Promise<PeerPublication>
+}
+
+type Proof = Extract<PeerPublication, { revision: string }>
+const identity = (proof: Proof) =>
+  proof.status === 'published' ? proof.entry.fileId : proof.fileId
+const physical = (proof: Proof) => (proof.status === 'published' ? proof.entry.path : proof.path)
+const wire = (proof: Proof) =>
+  proof.status === 'published' ? proof.entry.wirePath : proof.wirePath
+const version = (proof: Proof) =>
+  proof.status === 'published' ? proof.entry.versionId : proof.versionId
+
+/** Reassign only complete components of the path/identity graph. A displaced ledger
+ * row must have its own proven destination or departure in the same transaction. */
+export class PeerBaselines {
+  changed = false
+  readonly blocked = new Set<string>()
+  private readonly blockedIds = new Set<string>()
+  private readonly visited = new Set<string>()
+  private context?: Promise<[string | null, number]>
+
+  constructor(
+    private readonly port: PeerPublications,
+    private readonly fs: FileSystem,
+    private readonly state: StateStore,
+    private readonly filter: ScanFilter,
+    private readonly signal?: AbortSignal
+  ) {}
+
+  blocks(change: Pick<ChangeItem, 'file_id' | 'path' | 'prev_path'>): boolean {
+    return (
+      this.blockedIds.has(change.file_id) ||
+      this.blocked.has(change.path) ||
+      (change.prev_path !== null && this.blocked.has(change.prev_path))
+    )
+  }
+
+  async reconcile(root: PeerPublicationKey): Promise<void> {
+    const keys = [root]
+    const rows = new Map<string, StateEntry>()
+    const proofs = new Map<string, Proof>()
+    const checked: {
+      key: PeerPublicationKey
+      status: PeerPublication['status']
+      revision?: string
+    }[] = []
+    const paths = new Set<string>()
+    const ids = new Set<string>()
+    const [generation, cursor] = await (this.context ??= Promise.all([
+      generationOf(this.state),
+      this.state.getCursor(),
+    ]))
+    let blocked = false
+    for (const key of keys) {
+      checkCancellation(this.signal)
+      const byPath = 'path' in key
+      if (byPath) paths.add(key.path.normalize('NFC'))
+      else ids.add(key.fileId)
+      const label = byPath ? 'path:' + key.path : 'id:' + key.fileId
+      if (this.visited.has(label)) {
+        if (byPath ? this.blocked.has(key.path.normalize('NFC')) : this.blockedIds.has(key.fileId))
+          blocked = true
+        continue
+      }
+      this.visited.add(label)
+      const row = byPath ? await this.state.get(key.path) : await this.state.byFileId(key.fileId)
+      if (row && !rows.has(row.fileId)) {
+        rows.set(row.fileId, row)
+        paths.add(row.wirePath)
+        keys.push({ path: row.path }, { fileId: row.fileId })
+      }
+      const result = await this.port.lookup(key)
+      checked.push({
+        key,
+        status: result.status,
+        revision: 'revision' in result ? result.revision : undefined,
+      })
+      if (result.status === 'unavailable') blocked = true
+      if (!('revision' in result) || result.generation !== generation || result.seq <= cursor)
+        continue
+      const id = identity(result)
+      const name = physical(result)
+      if (
+        ('path' in key ? key.path !== name : key.fileId !== id) ||
+        this.filter.excluded(wire(result), result.status === 'published' ? result.entry.size : 0)
+      )
+        continue
+      const previous = proofs.get(id)
+      if (previous && previous.revision !== result.revision) blocked = true
+      proofs.set(id, result)
+      paths.add(wire(result))
+      keys.push({ fileId: id }, { path: name })
+      const occupant = await pathOccupant(this.fs, this.state, name, id)
+      if (occupant) keys.push({ fileId: occupant.fileId })
+    }
+    const reject = () => {
+      for (const path of paths) this.blocked.add(path)
+      for (const id of ids) this.blockedIds.add(id)
+      for (const id of rows.keys()) this.blockedIds.add(id)
+    }
+    if (blocked) return reject()
+    if (!proofs.size) return
+    // The cursor stays where it is. Replay must remember that each adopted
+    // version may already be ahead of the page it is about to read.
+    if (!this.state.getMeta || !this.state.setMeta || (await this.state.getJournal()))
+      return reject()
+    const destinations = new Set<string>()
+    for (const [id, proof] of proofs) {
+      const row = rows.get(id)
+      if (
+        (await olderPull(this.state, { file_id: id, seq: proof.seq }, row ?? null)) ||
+        (await this.state.getMeta?.('pull-write:' + id)) != null ||
+        (await this.state.getMeta?.('pull-cleanup:' + id)) != null ||
+        (await this.state.getMeta?.('pull-evict:' + id)) != null ||
+        (await this.state.getMeta?.(sourceRecreationKey(id))) != null
+      )
+        return reject()
+      if (proof.status === 'removed') continue
+      const occupant = await pathOccupant(this.fs, this.state, proof.entry.path, id)
+      if (occupant && !proofs.has(occupant.fileId)) return reject()
+      const destination = this.fs.pathKey?.(proof.entry.path) ?? caseKey(proof.entry.path)
+      if (destinations.has(destination)) return reject()
+      destinations.add(destination)
+    }
+    const installed = await transact(this.state, async (tx) => {
+      if (await tx.getJournal()) return false
+      for (const { key, revision, status } of checked) {
+        const current = await this.port.lookup(key)
+        if (
+          current.status !== status ||
+          ('revision' in current ? current.revision : undefined) !== revision
+        )
+          return false
+      }
+      for (const proof of proofs.values()) {
+        const row = rows.get(identity(proof))
+        const current = await tx.byFileId(identity(proof))
+        if (current?.path !== row?.path || current?.versionId !== row?.versionId) return false
+        if (proof.status === 'published') {
+          const occupant = await tx.get(proof.entry.path)
+          if (occupant && !proofs.has(occupant.fileId)) return false
+        }
+        const stat = await this.fs.stat(physical(proof))
+        if (proof.status === 'removed') {
+          const name = this.fs.pathKey?.(proof.path) ?? caseKey(proof.path)
+          if (stat && !destinations.has(name)) return false
+        } else if (
+          !stat ||
+          proof.observed.path !== proof.entry.path ||
+          stat.size !== proof.observed.size ||
+          stat.mtime !== proof.observed.mtime ||
+          stat.ctime !== proof.observed.ctime
+        )
+          return false
+      }
+      checkCancellation(this.signal)
+      for (const id of proofs.keys()) {
+        const row = rows.get(id)
+        if (row) await tx.delete(row.path)
+      }
+      for (const proof of proofs.values()) {
+        if (proof.status === 'published') await tx.put(proof.entry)
+        await recordPull(
+          tx,
+          {
+            file_id: identity(proof),
+            version_id: version(proof),
+            seq: proof.seq,
+          },
+          proof.status === 'removed',
+          generation
+        )
+      }
+      return true
+    })
+    if (installed) this.changed = true
+    else reject()
+  }
+}
+
+/** Classify before the scanner pairs absent rows with new names. */
+export async function peerScanFilter(
+  port: PeerPublications | undefined,
+  fs: FileSystem,
+  state: StateStore,
+  filter: ScanFilter,
+  scheduling: ScanScheduling
+) {
+  const peers = port ? new PeerBaselines(port, fs, state, filter, scheduling.signal) : undefined
+  if (peers) {
+    const work = new ScanWork(scheduling)
+    for await (const row of state.all()) {
+      await work.step()
+      if (!filter.excluded(row.wirePath, row.size)) await peers.reconcile({ fileId: row.fileId })
+    }
+    for await (const info of fs.list()) {
+      await work.step()
+      if (!filter.excluded(info.path.normalize('NFC'), info.size))
+        await peers.reconcile({ path: info.path })
+    }
+  }
+  return {
+    filter: peers?.blocked.size
+      ? {
+          excluded: (path: string, size: number) =>
+            peers.blocked.has(path) || filter.excluded(path, size),
+        }
+      : filter,
+    peers,
+  }
+}
+
+/** Queued work has the authority of the ledger row it was scanned against. */
+export async function peerPushAllowed(
+  port: PeerPublications,
+  state: StateStore,
+  op: CommitOp,
+  row: StateEntry | null,
+  destination?: string
+): Promise<boolean> {
+  const keys: PeerPublicationKey[] = []
+  if (row) keys.push({ path: row.path })
+  if ('file_id' in op) keys.push({ fileId: op.file_id })
+  if (destination !== undefined) keys.push({ path: destination })
+  const generation = await generationOf(state)
+  const cursor = await state.getCursor()
+  for (const key of keys) {
+    const proof = await port.lookup(key)
+    if (proof.status === 'unavailable') return false
+    if (!('revision' in proof) || proof.generation !== generation) continue
+    const baseAligned =
+      proof.status === 'published' &&
+      row?.versionId === proof.entry.versionId &&
+      row.path === proof.entry.path &&
+      row.fileId === proof.entry.fileId
+    if (baseAligned && 'base_version_id' in op && row.versionId !== op.base_version_id) return false
+    if (proof.seq <= cursor) continue
+    if (!baseAligned) return false
+  }
+  return true
+}
+
+/** A placement prepared earlier in a page may have become stale during prefetch. */
+export async function peerPullAllowed(
+  port: PeerPublications,
+  state: StateStore,
+  change: ChangeItem,
+  entry: StateEntry | null,
+  target = change.path
+): Promise<boolean> {
+  const keys: PeerPublicationKey[] = [{ fileId: change.file_id }, { path: target }]
+  if (entry && entry.path !== target) keys.push({ path: entry.path })
+  if (change.prev_path && change.prev_path !== entry?.path) keys.push({ path: change.prev_path })
+  const generation = await generationOf(state)
+  const cursor = await state.getCursor()
+  for (const key of keys) {
+    const proof = await port.lookup(key)
+    if (proof.status === 'unavailable') return false
+    if (!('revision' in proof) || proof.generation !== generation || proof.seq <= cursor) continue
+    const row = await state.byFileId(identity(proof))
+    if (await olderPull(state, { file_id: identity(proof), seq: proof.seq }, row)) continue
+    if (
+      proof.status === 'removed'
+        ? row !== null
+        : row?.versionId !== proof.entry.versionId || row.path !== proof.entry.path
+    )
+      return false
+  }
+  return true
+}

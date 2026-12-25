@@ -63,6 +63,8 @@ export interface EngineStatus {
 }
 
 export interface EngineOptions {
+  /** Completed local placements from overlapping connections on this filesystem. */
+  peerPublications?: import('./peerPublications.js').PeerPublications
   /** Local removal retention; 24 h minimum and 7 day maximum are fixed safety bounds. */
   removalRetention?: import('./removalRetention.js').RemovalRetentionPolicy
   /** Cooperative scan/push scheduler: yield a host task, not a resolved promise.

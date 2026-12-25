@@ -1,3 +1,4 @@
+import { peerPullAllowed } from './peerPublications.js'
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -85,6 +86,7 @@ export class PullPlacer {
       | 'onApplied'
       | 'prefetchBytes'
       | 'heldStageLimits'
+      | 'peerPublications'
     >,
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly sequenceKnown = true,
@@ -304,6 +306,8 @@ export class PullPlacer {
     // offline edit the clean base for a later page. Reuse this probe, rather
     // than resolving and reading the target a second time in the caller.
     if (!newest && entry === null) return 'held'
+    const peers = this.opts.peerPublications
+    if (peers && !(await peerPullAllowed(peers, this.state, change, entry, target))) return 'held'
     return this.remember(
       change,
       change.sha,
@@ -368,8 +372,10 @@ export class PullPlacer {
       return false
     const authorized = async (tx: StateStore) => {
       const current = await tx.byFileId(entry.fileId)
+      const peers = this.opts.peerPublications
       return (
         current?.path === entry.path &&
+        (!peers || !change || (await peerPullAllowed(peers, tx, change, current, entry.path))) &&
         replayAuthority(
           entry.fileId,
           entry,
@@ -422,7 +428,11 @@ export class PullPlacer {
   }
 
   /** `remove`, with something in the way reported rather than thrown. */
-  private async effect(op: ConditionalFileOperation, prepared = false): Promise<boolean> {
+  private async effect(
+    op: ConditionalFileOperation,
+    prepared = false,
+    peerAuthority?: () => Promise<boolean>
+  ): Promise<boolean> {
     // A new save at a formerly absent name must not become a clean pull base
     // on retry before scanning classifies it.
     if (!prepared)
@@ -430,6 +440,7 @@ export class PullPlacer {
     checkCancellation(this.opts.signal)
     if (op.effect.kind !== 'remove')
       assertHostPath(this.fs, op.effect.kind === 'move' ? op.effect.to : op.path)
+    if (peerAuthority && !(await peerAuthority())) return false
     return (await this.fs.conditionalFile?.(op)) ?? false
   }
 
@@ -524,6 +535,10 @@ export class PullPlacer {
     const from = entry === null || entry.path === target ? null : entry.path
 
     if (!(await this.pending.authorizes(change, entry, target))) return false
+    const peers = this.opts.peerPublications
+    const peerAuthority = peers
+      ? () => peerPullAllowed(peers, this.state, change, entry, target)
+      : undefined
 
     // The first snapshot precedes the decision. A file created or edited during clear()
     // must not become the new baseline merely because the download has not begun yet.
@@ -741,11 +756,11 @@ export class PullPlacer {
         }
         if (
           entry === null ||
-          !(await this.effect({
-            path: from,
-            expected: entry,
-            effect: { kind: 'move', to: target },
-          }))
+          !(await this.effect(
+            { path: from, expected: entry, effect: { kind: 'move', to: target } },
+            false,
+            peerAuthority
+          ))
         )
           return false
       }
@@ -792,7 +807,8 @@ export class PullPlacer {
                   : { size: have.size, mtime: have.mtime, sha: entry?.sha ?? sha },
               effect: { kind: 'write', bytes, mtime: change.mtime ?? 0, receipt },
             },
-            from === null
+            from === null,
+            peerAuthority
           ))
         ) {
           this.opts.expected.clear(target)
@@ -882,7 +898,12 @@ export class PullPlacer {
       await downloadToStage(source, stage, identity, this.budget, this.opts.signal, async () => {
         sealed = true
         await this.recheckTarget(change.path, target)
+        const peers = this.opts.peerPublications
+        const peerAuthority = peers
+          ? () => peerPullAllowed(peers, this.state, change, entry, target)
+          : undefined
         if (
+          (peerAuthority && !(await peerAuthority())) ||
           !sameStat(beforeTarget, await this.fs.stat(target)) ||
           !sameStat(beforeFrom, from === null ? null : await this.fs.stat(from)) ||
           (!pending?.stageId && entry !== null && (await this.edited(entry, target)))
@@ -892,14 +913,18 @@ export class PullPlacer {
           from !== null &&
           beforeFrom !== null &&
           (entry === null ||
-            !(await this.effect({
-              path: from,
-              expected: {
-                ...entry,
-                ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+            !(await this.effect(
+              {
+                path: from,
+                expected: {
+                  ...entry,
+                  ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+                },
+                effect: { kind: 'move', to: target },
               },
-              effect: { kind: 'move', to: target },
-            })))
+              false,
+              peerAuthority
+            )))
         )
           throw new EngineError('conflict', 'pull source changed before move')
         this.opts.expected.expect(target, sha)
