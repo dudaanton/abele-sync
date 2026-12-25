@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { AbeleError, type CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
-import { SyncEngine, V2EngineClient, selectiveDefaults } from '../../src/index.js'
+import { SyncEngine, V2EngineClient, decodePullIntent, selectiveDefaults } from '../../src/index.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
 import { simServer } from './server.js'
@@ -9,8 +9,10 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const cells = (['buffered', 'streamed'] as const).flatMap((mode) =>
-  remoteEvents.flatMap((remote) => localEvents.map((local) => ({ mode, remote, local })))
+const cells = (['update', 'move'] as const).flatMap((intent) =>
+  (['buffered', 'streamed'] as const).flatMap((mode) =>
+    remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
+  )
 )
 
 // Same-path update intents do not record the base object's identity.
@@ -18,10 +20,25 @@ const losesEqualRecreation = {
   buffered: ['update', 'move', 'withdrawal'],
   streamed: ['update', 'move', 'delete', 'replacement', 'withdrawal'],
 }
-for (const { mode, remote: event, local } of cells) {
-  const known = local === 'recreate equal' && losesEqualRecreation[mode].includes(event)
+const moveFailures = {
+  buffered: {
+    'recreate equal': ['update', 'replacement', 'withdrawal'],
+    edit: ['update', 'restore', 'withdrawal'],
+    'recreate different': ['update', 'restore', 'withdrawal'],
+  },
+  streamed: {
+    'recreate equal': ['update', 'move', 'replacement', 'withdrawal'],
+    edit: ['update', 'move', 'restore', 'withdrawal'],
+    'recreate different': ['update', 'move', 'restore', 'withdrawal'],
+  },
+}
+for (const { intent, mode, remote: event, local } of cells) {
+  const known =
+    intent === 'update'
+      ? local === 'recreate equal' && losesEqualRecreation[mode].includes(event)
+      : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
   const test = known ? it.fails : it
-  const name = `settles an interrupted ${mode} update after remote ${event} and local ${local}`
+  const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   test(
     known ? `BUG: ${name}` : name,
     async () => {
@@ -29,6 +46,7 @@ for (const { mode, remote: event, local } of cells) {
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       const remote = new V2SyncClient(server.token, server.fetch)
       const path = 'file.bin'
+      const target = intent === 'move' ? 'target.bin' : path
       const moved = 'moved.bin'
       const bytes = (text: string) => new TextEncoder().encode(text)
       const base = 'original'
@@ -90,20 +108,29 @@ for (const { mode, remote: event, local } of cells) {
             mtime: scheduler.now(),
           })
         await engine.sync()
-        const interrupted = await update(original.version_id, pending)
+        const beforeUpdate =
+          intent === 'move'
+            ? await commit({
+                op: 'move',
+                file_id: id,
+                base_version_id: original.version_id,
+                to_path: target,
+              })
+            : original
+        const interrupted = await update(beforeUpdate.version_id, pending)
         const crash = () => {
           scheduler.crash()
           throw new Error('interrupted before install')
         }
         const conditional = fs.conditionalFile.bind(fs)
         fs.conditionalFile = (op) =>
-          mode === 'buffered' && op.path === path && op.effect.kind === 'write'
+          mode === 'buffered' && op.path === target && op.effect.kind === 'write'
             ? crash()
             : conditional(op)
         const begin = fs.beginAtomicWrite.bind(fs)
         fs.beginAtomicWrite = async (...args) => {
           const stage = await begin(...args)
-          if (mode === 'streamed' && event === 'withdrawal') {
+          if (mode === 'streamed' && event === 'withdrawal' && intent === 'update') {
             const append = stage.append
             stage.append = async (offset, chunk, signal) => {
               await append(offset, chunk.subarray(0, 1), signal)
@@ -117,9 +144,16 @@ for (const { mode, remote: event, local } of cells) {
         await engine.stop()
         fs = fs.reopen()
         state = state.reopen()
-        expect(await state.metadataKeys('pull-write:')).toEqual([`pull-write:${id}`])
-      expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
-        expect(await fs.read(path)).toEqual(bytes(base))
+        const key = `pull-write:${id}`
+        expect(await state.metadataKeys('pull-write:')).toEqual([key])
+        expect(decodePullIntent((await state.getMeta(key))!, id)).toMatchObject({
+          from: intent === 'move' ? path : null,
+          target,
+          versionId: interrupted.version_id,
+        })
+        expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
+        expect(await fs.read(target)).toEqual(bytes(base))
+        if (intent === 'move') expect(await fs.stat(path)).toBeNull()
         const version = interrupted.version_id
         if (event === 'update' || event === 'withdrawal') await update(version, 'latest')
         if (event === 'withdrawal') withdrawn = version
@@ -130,16 +164,16 @@ for (const { mode, remote: event, local } of cells) {
         if (event === 'replacement')
           await commit({
             op: 'create',
-            path,
+            path: target,
             ...(await remote.upload(Buffer.from('replacement'))),
             mtime: 2,
           })
         if (event === 'restore')
           await commit({ op: 'restore', file_id: id, version_id: original.version_id })
-        if (local === 'delete' || local.startsWith('recreate')) await fs.remove(path)
+        if (local === 'delete' || local.startsWith('recreate')) await fs.remove(target)
         if (local === 'edit' || local === 'recreate different')
-          await fs.writeAtomic(path, bytes(edited), scheduler.now())
-        if (local === 'recreate equal') await fs.writeAtomic(path, bytes(base), 1)
+          await fs.writeAtomic(target, bytes(edited), scheduler.now())
+        if (local === 'recreate equal') await fs.writeAtomic(target, bytes(base), 1)
 
         engine = open()
         let held = 0
