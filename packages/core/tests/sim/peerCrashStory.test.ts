@@ -394,7 +394,7 @@ it('covers crashable saved steps across two overlapping engines', async () => {
     console.info(`peer crash story: ${points.length} saved steps`)
     // Keep the experiment fixed within a shard so its available cuts can be
     // measured once. Use the reference scenario for cuts the variant lacks.
-    const variant = Math.floor((start - 1) / 20) % 12 + 1
+    const variant = (Math.floor((start - 1) / 20) % 12) + 1
     const available = new Set(variant === 1 ? points : await story(server, variant))
     for (let seed = start; seed < start + count; seed++) {
       const cut = points[(seed - 1) % points.length]!
