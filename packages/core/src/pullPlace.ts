@@ -1239,14 +1239,10 @@ export class PullPlacer {
         await recordStage(id)
       })
     let stage: AtomicStage
-    if (
-      pending?.stageId !== undefined &&
-      from !== null &&
-      beforeFrom === null &&
-      beforeTarget === null
-    ) {
-      // The old stage was prepared against the moved base. Publish through a
-      // fresh stage whose host-side expectation is destination absence.
+    if (pending?.stageId !== undefined && entry !== null && base === null) {
+      // Recovery can preserve an edit at either end of a move or at an
+      // in-place destination. A stage prepared against that object cannot
+      // install into the now-empty path.
       await discardPullStage(this.fs, pending.stageId)
       stage = await allocate()
     } else if (pending?.stageId !== undefined) {

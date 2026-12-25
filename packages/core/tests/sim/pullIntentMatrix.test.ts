@@ -156,6 +156,15 @@ const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
 )
 
 const cells = [
+  {
+    intent: 'update',
+    mode: 'streamed',
+    event: 'unchanged',
+    local: 'edit',
+    checkpoint: 'install',
+    large: false,
+    extra: 'coordinated recovery',
+  } as const,
   ...installationCells
     .filter(
       ({ intent, event, local }) =>
