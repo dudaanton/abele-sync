@@ -64,6 +64,7 @@ async function story(
   let duringDownload: (() => Promise<void>) | undefined
   const allowed: CommitOp[] = []
   const attempts: CommitOp[] = []
+  let downloads = 0
   const makeEngine = (index: number) => {
     const epoch = scheduler.epoch
     const transport = new V2EngineClient(server.token, { fetch: server.fetch })
@@ -74,6 +75,7 @@ async function story(
         if (key === 'openVersion') return undefined
         if (key === 'versionBytes')
           return async (...args: Parameters<EngineClient['versionBytes']>) => {
+            downloads++
             const bytes = await target.versionBytes(...args)
             const replace = index === 1 ? duringDownload : undefined
             if (replace) {
@@ -99,6 +101,7 @@ async function story(
       state: traceSaves(states[index]!, scheduler, stateSaves, 'state'),
       selective: selectiveDefaults(),
       deleteGuard: false,
+      log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
       peerPublications: {
         lookup: (key) => lookupPublication(fs, states[1 - index]!, key),
         record: (tx, record) => savePublication(fs, tx, record),
@@ -140,6 +143,13 @@ async function story(
     const row = (await remote.manifest()).items.find((item) => item.file_id === id)
     if (!row || row.kind === 'directory') throw new Error('test head missing')
     return row
+  }
+  const move = async (id: string, to_path: string) => {
+    const { version_id } = await head(id)
+    const { results } = await remote.commit([
+      { op: 'move', file_id: id, base_version_id: version_id, to_path },
+    ])
+    expect(results[0]?.status).toBe('applied')
   }
 
   try {
@@ -223,6 +233,37 @@ async function story(
     expect(await fs.stat('x.bin')).toBeNull()
     expect(await fs.read(destination)).toEqual(new Uint8Array(Buffer.from('old')))
 
+    // Let one engine receive the whole permutation in a single page. The
+    // other starts from the old placement and can learn the finished group.
+    const ids = [left.file_id, right.file_id, newer.file_id]
+    if (seed % 2 === 0) ids.reverse()
+    for (const length of [2, 3]) {
+      const members = ids.slice(0, length)
+      const rows = await Promise.all(members.map(head))
+      await move(members[0]!, 'temporary.bin')
+      for (let index = 1; index < length; index++)
+        await move(members[index]!, rows[index - 1]!.path)
+      await move(members[0]!, rows[length - 1]!.path)
+      const expected = await remote.manifest()
+      const sent = attempts.length
+      const fetched = downloads
+      for (const engine of [(seed + length) % 2, (seed + length + 1) % 2]) {
+        await sync(engine)
+        for (const row of expected.items) {
+          expect(await states[engine]!.byFileId(row.file_id)).toMatchObject({
+            path: row.path,
+            versionId: row.version_id,
+          })
+          expect(await fs.read(row.path)).toEqual(new Uint8Array(await remote.content(row.file_id)))
+        }
+        expect(await fs.stat('temporary.bin')).toBeNull()
+      }
+      expect(attempts.slice(sent)).toEqual([])
+      expect(downloads).toBe(fetched)
+      expect(await remote.manifest()).toEqual(expected)
+    }
+    const finalPath = (await head(newer.file_id)).path
+
     const deletions: [number, typeof left][] =
       seed % 2
         ? [
@@ -240,12 +281,13 @@ async function story(
       allowed.push({ op: 'delete', file_id: current.file_id, base_version_id: current.version_id })
       await sync(index)
       await sync(1 - index)
+      for (const state of states) expect(await state.byFileId(original.file_id)).toBeNull()
     }
     for (const op of attempts) expect(allowed).toContainEqual(op)
     expect((await remote.manifest()).items.map((item) => item.file_id)).toEqual([newer.file_id])
-    expect(await fs.read(destination)).toEqual(new Uint8Array(Buffer.from('old')))
+    expect(await fs.read(finalPath)).toEqual(new Uint8Array(Buffer.from('old')))
     expect([...fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/'))).toEqual([
-      destination,
+      finalPath,
     ])
     if (cut) expect(scheduler.epoch, cut).toBe(1)
     return savedSteps
