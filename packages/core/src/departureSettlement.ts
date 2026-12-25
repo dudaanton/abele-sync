@@ -29,6 +29,10 @@ export interface DepartureObligation extends DepartureEvent {
   /** null is observed absence; undefined means the host has no identity port. */
   sourceIdentity?: string | null
 }
+export interface DepartureHeadEvidence {
+  fileId: string
+  revision: string
+}
 export type MembershipEvent = Omit<DepartureEvent, 'event' | 'supersededBy'> & {
   event: Extract<V2Change, { type: 'content' }>
 }
@@ -193,7 +197,7 @@ export async function captureDepartures(
  * Host effects run outside the short resolution transaction. */
 export async function dispatchDepartures(
   state: StateStore,
-  client: Pick<EngineClient, 'settleDeparture' | 'prepareDepartureCohort'>,
+  client: Pick<EngineClient, 'settleDeparture' | 'prepareDepartureCohort' | 'prepareDepartureHead'>,
   signal?: AbortSignal,
   limit = 1000,
   retries?: FileRetries,
@@ -241,10 +245,12 @@ export async function dispatchDepartures(
         )
           row.supersededBy = proof.event
       }
+      const evidence = await client.prepareDepartureHead?.(row, signal)
       const settle = async (): Promise<boolean> => {
+        if ((await state.getMeta?.(key(sequence))) !== raw) return false
         const one = withTurn ? await client.prepareDepartureCohort?.([row], signal) : undefined
         try {
-          const publish = await client.settleDeparture?.(row, signal)
+          const publish = await client.settleDeparture?.(row, signal, evidence)
           checkCancellation(signal)
           const wait = () =>
             commitAppliedSettlement(

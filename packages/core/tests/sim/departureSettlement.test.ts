@@ -306,3 +306,118 @@ it.each(['none', 'single', 'cohort', 'cohort veto'] as const)(
     expect(await fs.read(path)).toEqual(recreation)
   }
 )
+
+it('reads the scoped head outside the effect turn before settling an adopted move departure', async () => {
+  const scheduler = new SimScheduler(1)
+  const state = new DurableStateStore(scheduler)
+  const fs = new MemoryStreamingFS(scheduler)
+  const queue = peerEffectQueue()
+  let active = false
+  const withEffectTurn: typeof queue = Object.assign(
+    <T>(work: () => Promise<T>, signal?: AbortSignal) =>
+      queue(async () => {
+        active = true
+        try {
+          return await work()
+        } finally {
+          active = false
+        }
+      }, signal),
+    { recover: queue.recover }
+  )
+  const scope = { kind: 'folder' as const, id: 'root', path: 'Root' }
+  const client = new V2EngineClient(
+    encodeAccessToken({ v: 1, address: 'https://example.test', key: 'k'.repeat(43), scope }),
+    {
+      fetch: async (input) => {
+        expect(active, 'network inside departure effect turn').toBe(false)
+        const path = new URL(String(input)).pathname
+        if (path.endsWith('/changes')) return Response.json({ items: [], cursor: 4, next: null })
+        if (path.endsWith('/manifest'))
+          return Response.json({
+            items: [
+              {
+                file_id: 'directory',
+                path: 'Root/Arrived',
+                kind: 'directory',
+                version_id: 'dir-v1',
+                mtime: 1,
+              },
+            ],
+            cursor: 4,
+            next: null,
+          })
+        return Response.json({
+          protocol: 2,
+          token_id: 'token',
+          space_id: 'space',
+          scope,
+          status: 'active',
+          limits: { max_file_bytes: 10000, quota_bytes: null },
+        })
+      },
+    }
+  )
+  const path = 'Root/new.md'
+  const body = new Uint8Array([1])
+  const base = {
+    path,
+    wirePath: path,
+    fileId: 'file',
+    versionId: 'v2',
+    sha: await sha256(body),
+    size: 1,
+    mtime: 1,
+  }
+  const old = 'Root/old.md'
+  await client.prepare(fs, state, () => false, undefined, true, {
+    withEffectTurn,
+    lookup: async () => ({ status: 'none' }),
+    lookupReconciliation: async () => ({
+      status: 'unresolved',
+      records: [
+        {
+          schema: 1,
+          connection: 'stopped',
+          generation: null,
+          revision: 'move',
+          fileId: 'file',
+          paths: [path, old],
+          baseline: { ...base, path: old, wirePath: old, versionId: 'v1' },
+          incoming: { versionId: 'v2', sha: base.sha, size: 1 },
+          artifacts: [{ kind: 'receipt', id: 'receipt' }],
+        },
+      ],
+    }),
+  })
+  await fs.writeAtomic(path, body, 1)
+  await state.put(base)
+  await captureDepartures(
+    state,
+    [
+      {
+        connection: 'token',
+        generation: null,
+        event: {
+          type: 'removal',
+          file_id: 'file',
+          path,
+          cursor: 3,
+          at: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    ],
+    fs
+  )
+  client.onRemoval = async () => true
+  await dispatchDepartures(state, client, undefined, 1000, undefined, withEffectTurn)
+  expect(await state.byFileId('file')).toBeNull()
+  expect(await fs.read(path)).toEqual(body)
+  expect(await fs.listChildren('Root')).not.toContainEqual(
+    expect.objectContaining({ path: 'Root/Arrived' })
+  )
+  await client.manifest(null)
+  expect(await fs.listChildren('Root')).toContainEqual(
+    expect.objectContaining({ path: 'Root/Arrived' })
+  )
+})

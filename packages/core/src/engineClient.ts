@@ -10,7 +10,12 @@ import type {
 import type { FileSystem } from './fs.js'
 import type { StateStore } from './state.js'
 import type { ChunkSource, ContentIdentity } from './streaming.js'
-import type { DepartureEvent, DepartureObligation, MembershipEvent } from './departureSettlement.js'
+import type {
+  DepartureEvent,
+  DepartureHeadEvidence,
+  DepartureObligation,
+  MembershipEvent,
+} from './departureSettlement.js'
 
 export interface CommitOutcome {
   body: CommitResponse
@@ -65,8 +70,13 @@ export interface EngineClient {
   >
   settleDeparture?(
     obligation: DepartureObligation,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    evidence?: DepartureHeadEvidence
   ): Promise<false | ((tx: StateStore) => Promise<boolean>)>
+  prepareDepartureHead?(
+    obligation: DepartureObligation,
+    signal?: AbortSignal
+  ): Promise<DepartureHeadEvidence | undefined>
   /** Optional bounded retention preparation; close after independent settlements. */
   prepareDepartureCohort?(
     obligations: readonly DepartureObligation[],

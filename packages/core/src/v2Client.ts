@@ -64,7 +64,12 @@ import { MAX_CHUNK_BYTES, type ChunkSource, type ContentIdentity } from './strea
 import { negotiateExternalFiles, checkedExternalVerification } from './externalVerification.js'
 import { isFinalForBatch } from './commitErrors.js'
 import { scanHintEpoch } from './scanHints.js'
-import type { DepartureEvent, DepartureObligation, MembershipEvent } from './departureSettlement.js'
+import type {
+  DepartureEvent,
+  DepartureHeadEvidence,
+  DepartureObligation,
+  MembershipEvent,
+} from './departureSettlement.js'
 import { predatesDeparture } from './departureSettlement.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -608,7 +613,59 @@ export class V2EngineClient implements EngineClient {
     }
   }
 
-  async settleDeparture(row: DepartureObligation, signal?: AbortSignal) {
+  private async departureClaim(row: DepartureObligation) {
+    if (
+      !this.ports ||
+      !row.base ||
+      row.supersededBy ||
+      row.connection !== this.connectionInfo?.token_id ||
+      row.generation !== (this.http.observedGeneration ?? null)
+    )
+      return null
+    const { state, fs, peers: port } = this.ports
+    const base = row.base
+    if (!port?.lookupReconciliation) return null
+    const lookup = await port.lookupReconciliation({ path: base.path })
+    const capture =
+      lookup.status === 'unresolved' && lookup.records.length === 1 ? lookup.records[0] : undefined
+    const replacement =
+      capture &&
+      capture.fileId !== base.fileId &&
+      capture.generation === row.generation &&
+      capture.paths.length === 1 &&
+      capture.paths[0] === base.path &&
+      capture.artifacts.some((artifact) => artifact.kind === 'capture') &&
+      !(await state.byFileId(capture.fileId))
+    const adopted =
+      capture?.fileId === base.fileId &&
+      capture.generation === row.generation &&
+      (await isAdoptedPeerMove(fs, state, capture))
+    return capture && (replacement || adopted) ? { capture, adopted } : null
+  }
+
+  async prepareDepartureHead(row: DepartureObligation, signal?: AbortSignal) {
+    const claim = await this.departureClaim(row)
+    if (!claim) return undefined
+    const { capture } = claim
+    const head = (await this.state()).head_seq
+    if (head < row.event.cursor) return undefined
+    const heads = await readCurrentHeads(
+      this,
+      new Set([capture.fileId, row.event.file_id]),
+      head,
+      signal,
+      undefined,
+      { skipDirectoryEffects: true }
+    )
+    if (heads?.size === 0) return { fileId: capture.fileId, revision: capture.revision }
+    return undefined
+  }
+
+  async settleDeparture(
+    row: DepartureObligation,
+    signal?: AbortSignal,
+    evidence?: DepartureHeadEvidence
+  ) {
     signal?.throwIfAborted()
     if (
       !this.ports ||
@@ -624,52 +681,31 @@ export class V2EngineClient implements EngineClient {
       return async (_tx: StateStore) => true
     }
     let peers = port
-    if (base && port?.lookupReconciliation) {
-      const lookup = await port.lookupReconciliation({ path: base.path })
-      const capture =
-        lookup.status === 'unresolved' && lookup.records.length === 1
-          ? lookup.records[0]
-          : undefined
-      const replacement =
-        capture &&
-        capture.fileId !== base.fileId &&
-        capture.generation === row.generation &&
-        capture.paths.length === 1 &&
-        capture.paths[0] === base.path &&
-        capture.artifacts.some((artifact) => artifact.kind === 'capture') &&
-        !(await state.byFileId(capture.fileId))
-      const adopted =
-        capture?.fileId === base.fileId &&
-        capture.generation === row.generation &&
-        (await isAdoptedPeerMove(fs, state, capture))
-      if (capture && (replacement || adopted)) {
-        const head = (await this.state()).head_seq
-        const heads = await readCurrentHeads(
-          this,
-          new Set([capture.fileId, base.fileId]),
-          head,
-          signal
-        )
-        if (head >= event.cursor && heads && !heads.size) {
-          peers = {
-            ...port,
-            lookup: port.lookup.bind(port),
-            withEffectTurn: port.withEffectTurn.bind(port),
-            record: port.record?.bind(port),
-            lookupReconciliation: async (key) => {
-              const found = await port.lookupReconciliation!(key)
-              return found.status === 'unresolved' &&
-                found.records.length === 1 &&
-                found.records[0]?.fileId === capture.fileId &&
-                found.records[0].revision === capture.revision &&
-                found.records[0].generation === (this.http.observedGeneration ?? null) &&
-                (adopted
-                  ? await isAdoptedPeerMove(fs, state, found.records[0])
-                  : !(await state.byFileId(capture.fileId)))
-                ? { status: 'none' }
-                : found
-            },
-          }
+    if (port?.lookupReconciliation && evidence) {
+      const claim = await this.departureClaim(row)
+      if (
+        claim?.capture.revision === evidence.revision &&
+        claim.capture.fileId === evidence.fileId
+      ) {
+        const { capture, adopted } = claim
+        peers = {
+          ...port,
+          lookup: port.lookup.bind(port),
+          withEffectTurn: port.withEffectTurn.bind(port),
+          record: port.record?.bind(port),
+          lookupReconciliation: async (key) => {
+            const found = await port.lookupReconciliation!(key)
+            return found.status === 'unresolved' &&
+              found.records.length === 1 &&
+              found.records[0]?.fileId === capture.fileId &&
+              found.records[0].revision === capture.revision &&
+              found.records[0].generation === (this.http.observedGeneration ?? null) &&
+              (adopted
+                ? await isAdoptedPeerMove(fs, state, found.records[0])
+                : !(await state.byFileId(capture.fileId)))
+              ? { status: 'none' }
+              : found
+          },
         }
       }
     }
