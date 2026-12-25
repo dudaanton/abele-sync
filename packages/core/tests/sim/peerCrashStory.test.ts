@@ -1128,8 +1128,10 @@ async function recoveryMutationStory(seed: number) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
   const effect = pick(['create', 'update', 'move', 'case rename', 'remove', 'depart'])
-  const local = pick(['edit', 'delete', 'recreate', 'rename', 'exclude'])
-  const remoteAction = pick(['update', 'rename', 'delete', 'restore', 'depart', 'folder'])
+  const localChoice = pick(['edit', 'delete', 'recreate', 'rename', 'exclude'])
+  const remoteChoice = pick(['update', 'rename', 'delete', 'restore', 'depart', 'folder'])
+  const local = seed % 11 === 10 ? 'none' : localChoice
+  const remoteAction = seed % 13 === 0 ? 'none' : remoteChoice
   const topology = pick(['standalone', 'running peer', 'stopped peer'])
   const transfer = pick(['eager', 'sealed', 'partial'])
   const identity = pick([true, false])
@@ -1150,7 +1152,13 @@ async function recoveryMutationStory(seed: number) {
   const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []
   const cuts: string[] = []
-  const stageSaves = new Set([...diskSaves, 'beginAtomicWrite'])
+  const networkInsideTurn: string[] = []
+  const stageSaves = new Set([
+    ...diskSaves,
+    'beginAtomicWrite',
+    'discardInstallation',
+    'discardStage',
+  ])
   const settings = selectiveDefaults()
   const bytes = (value: string) => new TextEncoder().encode(value)
   const commit = async (op: CommitOp) => {
@@ -1168,11 +1176,33 @@ async function recoveryMutationStory(seed: number) {
     const prefix = scope ? 'Shared/' : ''
     const source = prefix + 'Files/Name.bin'
     const target = prefix + 'Files/' + (effect === 'case rename' ? 'name.bin' : 'moved.bin')
+    let lateFolder = seed % 3 === 0 && (effect === 'depart' || remoteAction === 'depart')
+    const network = new SimScheduler(seed ^ 0x51bd79)
+    const spreadRequests = seed % 2 === 0
     const sync = async (index: number) => {
+      const epoch = clock.epoch
       const client = new V2EngineClient(token, {
-        fetch: (input, init) => {
-          expect(active.getStore(), 'network ran inside an effect turn').toBeUndefined()
-          return server.fetch(input, init)
+        fetch: async (input, init) => {
+          const url = new URL(String(input))
+          if (active.getStore()) {
+            networkInsideTurn.push(url.pathname)
+            throw new Error('network ran inside an effect turn: ' + url.pathname)
+          }
+          if (spreadRequests && network.random() < 0.5)
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          if (spreadRequests) await clock.point(`mutation.client.${index}.request`, epoch)
+          const response = await server.fetch(input, init)
+          if (
+            lateFolder &&
+            epoch === 1 &&
+            url.pathname.endsWith('/changes') &&
+            Number(url.searchParams.get('since')) !== Number.MAX_SAFE_INTEGER
+          ) {
+            lateFolder = false
+            await commit({ op: 'mkdir', path: prefix + 'Late folder' })
+          }
+          if (spreadRequests) await clock.point(`mutation.client.${index}.response`, epoch)
+          return response
         },
       })
       const commitRaw = client.commitRaw.bind(client)
@@ -1310,7 +1340,7 @@ async function recoveryMutationStory(seed: number) {
     else if (remoteAction === 'restore') {
       if (effect !== 'remove') await remove()
       current = await restore()
-    } else {
+    } else if (remoteAction !== 'none') {
       if (effect === 'remove') current = await restore()
       if (remoteAction === 'update') current = await update()
       if (remoteAction === 'rename') current = await move(prefix + 'Final.bin')
@@ -1332,6 +1362,7 @@ async function recoveryMutationStory(seed: number) {
     expect(
       sent.filter((op) => op.op === 'delete' && !(userDeleted && op.file_id === first.file_id))
     ).toEqual([])
+    expect(networkInsideTurn).toEqual([])
     const head = await scopedRemote.manifest()
     const excluded = (path: string) =>
       settings.excludedFolders.some((dir) => path.startsWith(dir + '/'))
@@ -1379,7 +1410,14 @@ async function recoveryMutationStory(seed: number) {
     }
   } catch (cause) {
     throw new Error(
-      JSON.stringify({ seed, scenario, cuts, sent, disk: await fs.traceSnapshot() }),
+      JSON.stringify({
+        seed,
+        scenario,
+        cuts,
+        sent,
+        networkInsideTurn,
+        disk: await fs.traceSnapshot(),
+      }),
       { cause }
     )
   } finally {
@@ -1396,6 +1434,12 @@ const recoveryMutationSeeds =
 it.fails(
   'preserves the offline edit in the mixed recovery story (seed 2061)',
   () => recoveryMutationStory(2061),
+  120_000
+)
+// BUG: An identity-less host loses a recreated equal-content rename source.
+it.fails(
+  'preserves an equal-content recreation in the mixed recovery story (seed 983)',
+  () => recoveryMutationStory(983),
   120_000
 )
 if (recoveryMutationSeeds.length)
