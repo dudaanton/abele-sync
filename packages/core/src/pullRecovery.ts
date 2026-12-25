@@ -251,7 +251,7 @@ async function recoverPullWrites(
   await cleanup.recoverCleanup()
   checkCancellation(opts.signal)
   await cleanup.flushCleanup()
-  const placerFor = (sequenceKnown: boolean) =>
+  const placerFor = (sequenceKnown: boolean, publicationAccess = peers) =>
     new PullPlacer(
       client ?? {
         getBlob: async () => {
@@ -265,7 +265,7 @@ async function recoverPullWrites(
         expected: opts.expected ?? new ExpectedWrites(),
         dirty: new Set(),
         filter: opts.filter ?? { excluded: () => false },
-        peerPublications: opts.peerPublications,
+        peerPublications: publicationAccess,
         log: opts.log,
       },
       sha256,
@@ -354,6 +354,47 @@ async function recoverPullWrites(
         }
         const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
         if (!(await allowed())) {
+          // A stopped peer's move can already have been completed by this
+          // connection. A crash before publication leaves our receipt and
+          // both restrictions. Admit only ledger settlement from that receipt.
+          const lookup = peers?.lookupReconciliation?.bind(peers)
+          const blocked = await lookup?.({ fileId })
+          const previous =
+            blocked?.status === 'unresolved' && blocked.records.length === 1
+              ? blocked.records[0]
+              : null
+          if (
+            peers &&
+            lookup &&
+            entry &&
+            previous?.movedObject?.target === intent.target &&
+            previous.generation === (await generationOf(state)) &&
+            previous.baseline?.path === entry.path &&
+            previous.baseline.versionId === entry.versionId &&
+            previous.baseline.sha === entry.sha &&
+            previous.incoming?.versionId === intent.versionId &&
+            previous.incoming.sha === intent.sha &&
+            previous.incoming.size === intent.size &&
+            (await fs.stat(entry.path)) === null
+          ) {
+            const completed = placerFor(intent.seq !== undefined, {
+              ...peers,
+              lookupReconciliation: async (key) => {
+                const found = await lookup(key)
+                return found.status === 'unresolved' &&
+                  found.records.length === 1 &&
+                  found.records[0]?.fileId === fileId &&
+                  found.records[0].revision === previous.revision
+                  ? { status: 'none' }
+                  : found
+              },
+            })
+            if (await completed.adopt(change, entry, true)) {
+              await completed.pending.flushCleanup()
+              await transact(state, clearRetries)
+              continue
+            }
+          }
           report.held.push(change)
           continue
         }

@@ -279,10 +279,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       intent === 'installed update' ||
       intent === 'move' ||
       intent === 'rename')
-  // BUG: B's installed bytes can outlive its rolled-back publication. Both
-  // ledgers then remain behind the live head even after A returns.
-  const test = peer?.secondCut === 'before publication' ? it.fails : it
-  test(
+  it(
     cell,
     async () => {
       const scheduler = new SimScheduler(1)
