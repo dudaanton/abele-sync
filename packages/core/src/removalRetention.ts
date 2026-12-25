@@ -1131,6 +1131,14 @@ export async function recoverRemovals(
           if ((await tx.getMeta?.(row.decision!)) !== raw) return false
           checkCancellation(policy.signal)
           await tx.setMeta!(row.decision!, null)
+          if (row.phase === 'restored' && decision) {
+            const eviction = `pull-evict:${decision.base.fileId}`
+            // A rolled-back capture leaves no eviction to acknowledge.
+            if ((await tx.getMeta?.(eviction)) === JSON.stringify(decision.base)) {
+              checkCancellation(policy.signal)
+              await tx.setMeta!(eviction, null)
+            }
+          }
           if ((await tx.getMeta?.(pointerKey(decision!.base))) === row.id) {
             checkCancellation(policy.signal)
             await tx.setMeta!(pointerKey(decision!.base), null)

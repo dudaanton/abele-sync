@@ -2,6 +2,9 @@ import { expect, it } from 'vitest'
 import { AbeleError, type CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import { SyncEngine, V2EngineClient, decodePullIntent, selectiveDefaults } from '../../src/index.js'
+import { ExpectedWrites } from '../../src/echo.js'
+import { PullPlacer } from '../../src/pullPlace.js'
+import { sha256 } from '../../src/hash.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
 import { simServer } from './server.js'
@@ -10,7 +13,7 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
 const cells = (
-  ['update', 'move', 'create', 'removal', 'rename', 'installed update'] as const
+  ['update', 'move', 'create', 'removal', 'rename', 'installed update', 'eviction'] as const
 ).flatMap((intent) =>
   (['buffered', 'streamed'] as const).flatMap((mode) =>
     remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
@@ -50,7 +53,8 @@ for (const { intent, mode, remote: event, local } of cells) {
             ? event === 'withdrawal' && renameWithdrawalFailures.includes(local)
             : intent === 'installed update'
               ? local === 'recreate equal' && installedUpdateLosesEqualRecreation.includes(event)
-              : local !== 'nothing' &&
+              : intent === 'move' &&
+                local !== 'nothing' &&
                 local !== 'delete' &&
                 moveFailures[mode][local].includes(event)
   const test = known ? it.fails : it
@@ -119,7 +123,7 @@ for (const { intent, mode, remote: event, local } of cells) {
           ...(await remote.upload(Buffer.from(base))),
           mtime: 1,
         })
-        const id = original.file_id
+        let id = original.file_id
         const update = async (version: string, text: string) =>
           commit({
             op: 'modify',
@@ -130,7 +134,9 @@ for (const { intent, mode, remote: event, local } of cells) {
           })
         if (intent !== 'create') await engine.sync()
         const capturedIdentity =
-          intent === 'removal' || intent === 'rename' ? await fs.fileIdentity(path) : undefined
+          intent === 'removal' || intent === 'rename' || intent === 'eviction'
+            ? await fs.fileIdentity(path)
+            : undefined
         const beforeUpdate = movesSource
           ? await commit({
               op: 'move',
@@ -139,12 +145,24 @@ for (const { intent, mode, remote: event, local } of cells) {
               to_path: target,
             })
           : original
+        let replacement
+        if (intent === 'eviction') {
+          await commit({ op: 'delete', file_id: id, base_version_id: original.version_id })
+          replacement = await commit({
+            op: 'create',
+            path,
+            ...(await remote.upload(Buffer.from(pending))),
+            mtime: 2,
+          })
+          id = replacement.file_id
+        }
         const interrupted =
-          intent === 'create' || intent === 'rename'
+          replacement ??
+          (intent === 'create' || intent === 'rename'
             ? beforeUpdate
             : intent === 'removal'
               ? await commit({ op: 'delete', file_id: id, base_version_id: original.version_id })
-              : await update(beforeUpdate.version_id, pending)
+              : await update(beforeUpdate.version_id, pending))
         const crash = () => {
           scheduler.crash()
           throw new Error('interrupted before install')
@@ -165,7 +183,7 @@ for (const { intent, mode, remote: event, local } of cells) {
           )
             crash()
           if (
-            intent === 'removal' &&
+            (intent === 'removal' || intent === 'eviction') &&
             applied &&
             op.path === target &&
             op.effect.kind === 'move' &&
@@ -192,15 +210,51 @@ for (const { intent, mode, remote: event, local } of cells) {
           } else if (mode === 'streamed') stage.commit = async () => crash()
           return stage
         }
-        await expect(engine.sync()).rejects.toThrow()
+        if (intent === 'eviction') {
+          // Place the replacement directly while its predecessor is still tracked.
+          const placer = new PullPlacer(
+            { getBlob: async () => bytes(pending) },
+            fs,
+            state,
+            {
+              expected: new ExpectedWrites(),
+              dirty: new Set(),
+              filter: { excluded: () => false },
+            },
+            sha256
+          )
+          const sha = await sha256(bytes(pending))
+          await expect(
+            placer.place(
+              {
+                ...interrupted,
+                op: 'create',
+                prev_path: null,
+                kind: 'attachment',
+                actor: { kind: 'system', id: 'test', name: 'test' },
+                at: '',
+              },
+              sha,
+              null,
+              new Map(),
+              new Map()
+            )
+          ).rejects.toThrow()
+        } else await expect(engine.sync()).rejects.toThrow()
         expect(scheduler.epoch).toBe(1)
         await engine.stop()
         fs = fs.reopen()
         state = state.reopen()
         const key = `pull-write:${id}`
-        if (intent === 'removal') {
+        if (intent === 'removal' || intent === 'eviction') {
           expect(await state.metadataKeys('removal-decision:')).toHaveLength(1)
-          expect(await state.byFileId(id)).toMatchObject({ versionId: original.version_id })
+          expect(await state.byFileId(original.file_id)).toMatchObject({
+            versionId: original.version_id,
+          })
+          if (intent === 'eviction')
+            expect(await state.metadataKeys('pull-evict:')).toEqual([
+              `pull-evict:${original.file_id}`,
+            ])
           expect(await fs.stat(target)).toBeNull()
           expect(
             [...fs.snapshot()].filter(([name]) => name.endsWith('/victim')).map(([, body]) => body)
@@ -256,11 +310,15 @@ for (const { intent, mode, remote: event, local } of cells) {
             mtime: 2,
           })
         if (event === 'restore')
-          await commit({ op: 'restore', file_id: id, version_id: original.version_id })
-        // A pre-install create or captured removal leaves no public file.
+          await commit({
+            op: 'restore',
+            file_id: id,
+            version_id: intent === 'eviction' ? interrupted.version_id : original.version_id,
+          })
+        // A pre-install create or a captured removal or eviction leaves no public file.
         // Start a local deletion or recreation by putting independent bytes there.
         if (
-          (intent === 'create' || intent === 'removal') &&
+          (intent === 'create' || intent === 'removal' || intent === 'eviction') &&
           (local === 'delete' || local.startsWith('recreate'))
         )
           await fs.writeAtomic(target, bytes(base), 1)
@@ -300,7 +358,9 @@ for (const { intent, mode, remote: event, local } of cells) {
         }
         expect(held).toBe(0)
         expect(await state.metadataKeys('pull-write:')).toEqual([])
-        if (intent === 'removal') expect(await state.metadataKeys('removal-decision:')).toEqual([])
+        if (intent === 'removal' || intent === 'eviction')
+          expect(await state.metadataKeys('removal-decision:')).toEqual([])
+        if (intent === 'eviction') expect(await state.metadataKeys('pull-evict:')).toEqual([])
         expect(fs.stages.size).toBe(0)
         const live = [...fs.snapshot().keys()].filter((name) => !name.startsWith('.abele-sync/'))
         const expectedPaths = manifest.items.map((row) => row.path).sort()
