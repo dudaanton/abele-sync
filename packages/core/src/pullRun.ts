@@ -392,9 +392,59 @@ export class Puller {
       ...this.recoveryOwners.keys(),
       ...(this.opts.testCurrentHeadPlacement ?? []),
     ])
+    for (const change of this.heldFiles.values()) {
+      if (change.op === 'delete' && (await this.peerCaptureRevision(change)))
+        selected.add(change.file_id)
+    }
     if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
+  }
+
+  private async peerCaptureRevision(change: ChangeItem, generation?: string | null) {
+    const peers = this.opts.peerPublications
+    if (!peers?.withEffectTurn || !peers.lookupReconciliation || !peers.record) return null
+    const lookup = await peers.lookupReconciliation({ fileId: change.file_id })
+    if (lookup.status !== 'unresolved' || lookup.records.length !== 1) return null
+    const [record] = lookup.records
+    return record &&
+      record.generation ===
+        (generation === undefined ? await generationOf(this.state) : generation) &&
+      record.paths.length === 1 &&
+      record.paths[0] === change.path &&
+      record.artifacts.some((artifact) => artifact.kind === 'capture')
+      ? record.revision
+      : null
+  }
+
+  private async settlePeerCapture(change: ChangeItem, generation: string | null): Promise<boolean> {
+    const peers = this.opts.peerPublications
+    const revision = await this.peerCaptureRevision(change, generation)
+    if (!revision || !peers?.withEffectTurn) return false
+    return peers.withEffectTurn(
+      () =>
+        transact(this.state, async (tx) => {
+          checkCancellation(this.opts.signal)
+          const entry = await tx.byFileId(change.file_id)
+          if (
+            !entry ||
+            entry.path !== change.path ||
+            (await tx.getJournal()) ||
+            (await tx.getMeta?.('pull-write:' + entry.fileId)) != null ||
+            (await generationOf(tx)) !== generation ||
+            (await olderPull(tx, change, entry)) ||
+            (await reconciliationById(tx, change.file_id)) ||
+            (await this.peerCaptureRevision(change, generation)) !== revision ||
+            (await this.fs.stat(entry.path)) !== null
+          )
+            return false
+          await tx.delete(entry.path)
+          await recordPull(tx, change, true)
+          await publishPeerSettlement(peers, tx, entry, change, { status: 'removed' })
+          return true
+        }),
+      this.opts.signal
+    )
   }
 
   private async placeCurrentHead(ids: ReadonlySet<string>): Promise<void> {
@@ -436,6 +486,12 @@ export class Puller {
     }
     let clearedAbsentHold = false
     for (const id of this.report.currentHeadAbsent) {
+      const held = this.holds.records.get(id)
+      if (held?.change.op === 'delete' && (await this.settlePeerCapture(held.change, generation))) {
+        this.resolve(held.change)
+        clearedAbsentHold = true
+        continue
+      }
       const entry = await this.state.byFileId(id)
       // A completed scoped inventory can retire a missing baseline. A public
       // occupant still needs the ordinary departure or preservation decision.
