@@ -449,15 +449,6 @@ const shardCount = 32
 // locations and three mutations (1,542 cells). This trace includes the handoff,
 // manifest verification, retention, current body fetch, placement and cleanup.
 // The historical replay matrix still runs below.
-// BUG: A destination replaced after preservation can leave placement held.
-const heldAfterReplacement = new Set([
-  'state.getMeta#77',
-  'state.getMeta#78',
-  'state.getMeta#79',
-  'state.setMeta#17',
-  'state.setMeta#18',
-  'fs.conditionalFile#2',
-])
 for (let shard = 0; shard < shardCount; shard++) {
   it(`current-head withdrawn move mutations shard ${shard + 1}`, async ({ skip }) => {
     const points = await (withdrawnMovePoints ??= withdrawnMoveCurrentHead())
@@ -468,16 +459,11 @@ for (let shard = 0; shard < shardCount; shard++) {
     for (const point of batch) {
       for (const location of locations) {
         for (const action of actions) {
-          const known =
-            location === 'destination' && action === 'replace' && heldAfterReplacement.has(point)
           try {
             await trial('withdrawn move', 'buffered', 'moved', { point, location, action }, true)
           } catch (error) {
-            if (!known || !String(error).split('\n', 1)[0]?.includes('not settled / held report'))
-              failures.push(`${point} ${location} ${action}: ${String(error)}`)
-            continue
+            failures.push(`${point} ${location} ${action}: ${String(error)}`)
           }
-          if (known) failures.push(`${point} ${location} ${action}: unexpectedly passed`)
         }
       }
     }

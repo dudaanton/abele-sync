@@ -364,11 +364,18 @@ export async function recoverPendingPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
-      const connection = opts.currentHeadConnection
+      // Placement after a handoff can itself leave an interrupted intent.
+      // Continue with the durable owner even when this caller uses legacy recovery.
+      const ownerRevision = opts.currentHeadConnection
+        ? undefined
+        : (await currentHeadOwners(state)).get(fileId)
+      const handoff = ownerRevision === undefined ? null : await reconciliationById(state, fileId)
+      const ownerConnection = handoff?.revision === ownerRevision ? handoff?.connection : undefined
+      const connection = opts.currentHeadConnection ?? ownerConnection
       if (
         connection &&
         (intent.from !== null
-          ? opts.currentHeadMoves
+          ? opts.currentHeadMoves || ownerConnection
           : !intent.base || intent.base.path === intent.target)
       ) {
         if (
@@ -398,6 +405,11 @@ export async function recoverPendingPullWrites(
             return false
           const existing = await reconciliationById(tx, fileId)
           const owners = await currentHeadOwners(tx)
+          if (
+            ownerConnection &&
+            (existing?.revision !== ownerRevision || owners.get(fileId) !== ownerRevision)
+          )
+            return false
           if (
             existing &&
             existing.revision !== intent.restriction &&
