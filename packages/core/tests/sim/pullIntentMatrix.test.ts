@@ -1,5 +1,4 @@
 import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
-import { v2Failures } from './recoveryKnownFailures.js'
 import { EAGER_READ_CAP } from '../../src/fs.js'
 import { expect, it } from 'vitest'
 import { AbeleError, type CommitOp } from '@abele/sync-protocol'
@@ -244,7 +243,6 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
     : recoveryCut
       ? `current-head recovery ${mode} ${recoveryCut.boundary} / ${recoveryCut.location} ${recoveryCut.action}`
       : name
-  const known = v2Failures.get(cell)
   // Ordinary installs and move boundaries use the current-head handoff.
   const recoverFromHead =
     !peer &&
@@ -254,9 +252,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       intent === 'installed update' ||
       intent === 'move' ||
       intent === 'rename')
-  const run = known ? it.fails : it
-  run(
-    known ? `${cell} [BUG: ${known}]` : cell,
+  it(
+    cell,
     async () => {
       const scheduler = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
@@ -1344,7 +1341,6 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             : await new V2SyncClient(peerToken, server.fetch).manifest().catch(String)
         const detail = `${String(error)}
 ${JSON.stringify({ effects, requests, disk, serverHead, scopedHead })}`
-        if (known) console.info(`${cell} [BUG: ${known}] ${detail}`)
         throw new Error(detail, { cause: error })
       } finally {
         await engine.stop()
