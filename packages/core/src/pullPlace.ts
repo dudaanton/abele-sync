@@ -976,7 +976,7 @@ export class PullPlacer {
           entry !== null &&
           from !== null &&
           sourceIdentity !== undefined &&
-          (await this.restoreOrFindRecreatedSource(change, entry, from, target, sourceIdentity))
+          (await this.findRecreatedSource(change, entry, from, target, sourceIdentity))
         )
           await this.state.setMeta?.(
             sourceRecreationKey(change.file_id),
@@ -1145,9 +1145,8 @@ export class PullPlacer {
     return install()
   }
 
-  /** Restore the old name after an installation refusal. A recreated source
-   * blocks rollback, so hand the unchanged move and the new save to the scanner. */
-  private async restoreOrFindRecreatedSource(
+  /** Hand an unchanged moved object and a recreated source to the scanner. */
+  private async findRecreatedSource(
     change: ChangeItem,
     entry: StateEntry,
     from: string,
@@ -1156,14 +1155,6 @@ export class PullPlacer {
   ): Promise<boolean> {
     const peers = this.opts.peerPublications
     if (!peers || !(await peerPullAllowed(peers, this.state, change, entry, target))) return false
-    if (
-      await this.fs.conditionalFile?.({
-        path: target,
-        expected: { ...entry, identity },
-        effect: { kind: 'move', to: from },
-      })
-    )
-      return false
     return (
       (await this.fs.stat(from)) !== null &&
       (await this.fs.fileIdentity?.(from)) !== identity &&
@@ -1397,7 +1388,7 @@ export class PullPlacer {
               from !== null &&
               entry !== null &&
               sourceIdentity !== undefined &&
-              (await this.restoreOrFindRecreatedSource(change, entry, from, target, sourceIdentity))
+              (await this.findRecreatedSource(change, entry, from, target, sourceIdentity))
             if (moved && from !== null && (await this.fs.stat(from)) === null) {
               this.opts.expected.clear(target)
               this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)

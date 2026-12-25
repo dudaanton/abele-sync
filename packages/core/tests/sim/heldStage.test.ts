@@ -5,6 +5,7 @@ import {
   ExpectedWrites,
   peerEffectQueue,
   recoverPendingPullWrites,
+  recoverPullIntents,
   scan,
   sha256,
   SyncEngine,
@@ -175,8 +176,13 @@ it.each([
     expect(await fs.read('from.bin')).toEqual(base)
     expect(await fs.read('to.bin')).toEqual(saved)
   } else {
-    expect(await fs.read('from.bin')).toEqual(base)
-    expect(await fs.stat('to.bin')).toBeNull()
+    expect(await fs.stat('from.bin')).toBeNull()
+    expect(await fs.read('to.bin')).toEqual(base)
+    expect(await state.getMeta('pull-write:f')).not.toBeNull()
+    await recoverPullIntents(fs, state, ['f'])
+    expect((await scan(fs, state, { excluded: () => false })).ops).toEqual([])
+    expect(await fs.read('to.bin')).toEqual(base)
+    await recoverPullIntents(fs, state, [])
   }
   expect(await state.getMeta('pull-write:f')).toBeNull()
   expect(fs.stages.size).toBe(0)
