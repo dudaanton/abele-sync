@@ -1,3 +1,4 @@
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import { v2Failures } from './recoveryKnownFailures.js'
 import { EAGER_READ_CAP } from '../../src/fs.js'
 import { expect, it } from 'vitest'
@@ -305,7 +306,15 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       }
       let peerState = new DurableStateStore(scheduler)
       const withEffectTurn = peerEffectQueue()
-      const port = (other: () => DurableStateStore): PeerPublications => ({
+      const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
+        // At this cut the stopped ledger owns a public absence. B can read its
+        // restriction without reopening A or treating the absence as a delete.
+        ...(peer && intent === 'removal' && peer.cut === 'after capture'
+          ? {
+              reconciliationOwner: connection,
+              lookupReconciliation: (key) => lookupReconciliation([other()], key),
+            }
+          : {}),
         withEffectTurn,
         lookup: (key) => lookupPublication(fs, other(), key, peer !== null),
         record: (tx, publication) => savePublication(fs, tx, publication),
@@ -328,7 +337,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           state: peerState,
           selective: selectiveDefaults(),
           deleteGuard: false,
-          peerPublications: port(() => state),
+          peerPublications: port(() => state, 'B'),
         })
         const before = await fs.traceSnapshot()
         try {

@@ -60,7 +60,7 @@ peer recovery streamed removal after capture / delete
 peer recovery streamed removal after capture / depart
 peer recovery streamed removal after capture / move on
 peer recovery streamed removal after capture / update`.split('\n'))
-  v2Failures.set(cell, 'unasked delete / removal capture')
+  v2Failures.set(cell, 'not settled / peer capture')
 for (const cell of `rollback recovery streamed rollback effect / destination edit
 rollback recovery streamed rollback effect / destination remove
 rollback recovery streamed rollback effect / destination replace`.split('\n'))
