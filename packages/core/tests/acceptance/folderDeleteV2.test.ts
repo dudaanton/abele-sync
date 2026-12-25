@@ -148,7 +148,7 @@ it('never sends a recursive delete an earlier version recorded', async () => {
   expect(await b.text('F/new.md')).toBe('new\n')
 })
 
-it('deletes a large folder in few requests, and asks nothing more than it did', async () => {
+it('deletes a confirmed large folder in few requests', async () => {
   await f.close()
   await open({ deleteGuard: undefined })
   const COUNT = 120
@@ -157,12 +157,18 @@ it('deletes a large folder in few requests, and asks nothing more than it did', 
   await drop('F')
   const before = a.network.requests.length
   await a.sync(S)
+  const held = await engineOf(a).heldDeletes()
+  expect(held).toHaveLength(COUNT + 2)
+  await engineOf(a).decideDeletes(
+    'confirm',
+    held.map(({ fileId }) => fileId)
+  )
   const commits = a.network.requests.slice(before).filter(({ url }) => url.endsWith('/commit'))
   // A hundred files at a time, the folders inside it, and the folder.
   expect(commits.length).toBeLessThanOrEqual(4)
   expect(engineOf(a).status.heldDeletes).toBe(0)
   expect(await onServer()).toEqual(['keep.md'])
-  // What went with the folder is no reason to hold the next file deleted.
+  // What was confirmed is no reason to hold the next file deleted.
   await a.delete('keep.md')
   await a.sync(S)
   expect(engineOf(a).status.heldDeletes).toBe(0)
@@ -191,9 +197,9 @@ it('finishes the delete of a large folder after a restart in the middle of it', 
   expect(await onServer()).toEqual(['keep.md'])
 })
 
-it('counts no file of a deleted folder toward the guard when the answer was lost', async () => {
+it('counts unconfirmed folder deletes toward the guard when the answer was lost', async () => {
   await f.close()
-  await open({ deleteGuard: undefined })
+  await open({ deleteGuard: { count: 123, floor: 123, share: 1 } })
   for (let n = 0; n < 120; n++) await a.write(`F/n${n}.md`, `text ${n}\n`)
   await a.sync(S)
   await drop('F')
@@ -205,6 +211,6 @@ it('counts no file of a deleted folder toward the guard when the answer was lost
   expect(await onServer()).toEqual(['keep.md'])
   await a.delete('keep.md')
   await a.sync(S)
-  expect(engineOf(a).status.heldDeletes).toBe(0)
-  expect(await onServer()).toEqual([])
+  expect(engineOf(a).status.heldDeletes).toBe(1)
+  expect(await onServer()).toEqual(['keep.md'])
 })

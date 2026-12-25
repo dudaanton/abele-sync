@@ -41,7 +41,6 @@ import { runPeerRecovery } from './peerEffectQueue.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
 import { giveUpCopyMoves, recoverCopyMoves } from './conflictCopy.js'
-import { sentWithFolder } from './v2Directories.js'
 import { FINAL_REFUSALS } from './pushRecord.js'
 import { GENERATION_KEY, MEMBERS_KEY, RECONCILING_KEY } from './restoreGeneration.js'
 import {
@@ -543,12 +542,10 @@ export class SyncCycle {
     // What went out before a decision counts no more toward the guard.
     if (filed !== null) await this.holds.resetTally()
     const confirmed = new Set(filed?.decision.kind === 'confirm' ? filed.decision.fileIds : [])
-    /** The deletes the guard does not judge: the confirmed ones, and those of a deleted folder. */
-    const passing = new Set(confirmed)
     // Counted as each commit lands, so a push cut off half way still counts what it sent — and
     // so does a replay, whose batch may have landed before its answer was lost.
     const tally = (ops: readonly CommitOp[], tx: StateStore): Promise<void> =>
-      this.gate.tallySent(ops, passing, tx)
+      this.gate.tallySent(ops, confirmed, tx)
     if (filed?.decision.kind === 'restore') await this.gate.putBack(filed.decision)
 
     if (this.rewind) {
@@ -559,12 +556,7 @@ export class SyncCycle {
 
     // A batch the last run never finished recording goes first: a scan taken over it would
     // describe a disk the state does not know about yet.
-    // The files of a deleted folder in it are as exempt as when it was first sent.
-    const exempt = await work.set(chain(passing, await sentWithFolder(state, comparisonCursor)))
-    const replayed = await resumeJournal(client, fs, state, {
-      ...common,
-      onCommitted: (ops, tx) => this.gate.tallySent(ops, exempt, tx),
-    })
+    const replayed = await resumeJournal(client, fs, state, { ...common, onCommitted: tally })
     if (replayed?.reconciliationRequired) return this.cycle(true)
     // Receipt settlement may replace bytes before the resumed pull. Inventory
     // and persisted-hint validation must use those installed source stamps.
@@ -579,14 +571,6 @@ export class SyncCycle {
       !reconciliation || reconciliation.phase === 'complete'
         ? await client.syncDirectories?.()
         : undefined
-    if (leaving) {
-      // One the person has been asked about already stays held until they answer.
-      const held = await work.set(await work.map(await this.holds.list(), (one) => one.fileId))
-      for (const id of leaving) {
-        await work.step()
-        if (!held.has(id)) passing.add(id)
-      }
-    }
 
     // The watcher's latest batch, without waiting for the debounce: what it holds is exactly
     // what the pull must not write over.
@@ -688,7 +672,7 @@ export class SyncCycle {
     for (const path of peers?.blocked ?? [])
       if (this.unsettled.has(path) || this.kept.has(path)) unsettled.add(path)
     this.unsettled = unsettled
-    const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), passing)
+    const judged = await this.gate.judge(await this.staging.settleDeletes(found.ops), confirmed)
     this.ctx.set({ pending: judged.length })
     await this.noteCollisions(found.collisions, work)
     this.noteUnsyncable(found.unsyncable ?? [])

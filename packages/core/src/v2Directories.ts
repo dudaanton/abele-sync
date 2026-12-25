@@ -34,8 +34,6 @@ const LeavingSchema = z.object({
   cursor: z.number(),
   generation: z.string().nullable(),
   folders: z.array(z.string()),
-  /** The files in them, by id: their entries go one by one while their deletes are recorded. */
-  files: z.array(z.string()).optional(),
 })
 /** What was filed of the deleted folders, unless the ledger has been put back since. */
 async function readLeaving(state: StateStore, cursor: number) {
@@ -46,11 +44,6 @@ async function readLeaving(state: StateStore, cursor: number) {
     saved.generation !== ((await state.getMeta?.(GENERATION_KEY)) ?? null)
     ? null
     : saved
-}
-
-/** The files whose deletes went out with their folder, for a batch of them sent again. */
-export async function sentWithFolder(state: StateStore, cursor: number): Promise<string[]> {
-  return (await readLeaving(state, cursor))?.files ?? []
 }
 
 /**
@@ -1132,7 +1125,7 @@ export class V2Directories {
         leaving.add(child.fileId)
       }
     }
-    await this.noteLeaving(folders, leaving)
+    await this.noteLeaving(folders)
     for (const { old: planned, moved, empty } of plans) {
       // record() reloads the document after each commit. Plans retain evidence,
       // never ownership of a mutable entry in that earlier document snapshot.
@@ -1200,16 +1193,15 @@ export class V2Directories {
     }
   }
 
-  /** File which folders the files that are leaving went with, and which files those are. */
-  private async noteLeaving(folders: string[], leaving: ReadonlySet<string>): Promise<void> {
+  /** Record which folders the missing files went with for restart reconciliation. */
+  private async noteLeaving(folders: string[]): Promise<void> {
     if (folders.length === 0) {
       if ((await this.state.getMeta!(LEAVING_KEY)) !== null)
         await this.state.setMeta!(LEAVING_KEY, null)
       return
     }
     const generation = (await this.state.getMeta!(GENERATION_KEY)) ?? null
-    const files = [...leaving]
-    const saved = { cursor: await this.state.getCursor(), generation, folders, files }
+    const saved = { cursor: await this.state.getCursor(), generation, folders }
     await this.state.setMeta!(LEAVING_KEY, JSON.stringify(saved))
   }
 
