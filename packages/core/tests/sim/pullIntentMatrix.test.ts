@@ -312,6 +312,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           // restart, when later remote events may require new bytes.
           prefetchBytes:
             mode === 'buffered' || (intent === 'rename' && scheduler.epoch === 0) ? 64 : 0,
+          ...(peer || rollback ? { now: () => scheduler.time } : {}),
           selective: selectiveDefaults(),
           deleteGuard: false,
           peerPublications,
@@ -611,6 +612,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           for (let round = 0; round < 4; round++) {
             const report = await engine.sync()
             held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+            // Let scheduled retries run without reopening either connection.
+            scheduler.time += 300_001
           }
           expect(fired).toBe(true)
           const localSha = await sha256(bytes(edited))
@@ -660,6 +663,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           for (let round = 0; round < 4; round++) {
             const report = await engine.sync()
             held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+            scheduler.time += 300_001
           }
           expect(sent).toEqual([])
           expect(await state.getMeta(key)).toBeNull()
