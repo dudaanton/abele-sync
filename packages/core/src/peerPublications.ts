@@ -262,6 +262,17 @@ export class PeerBaselines {
       return reject()
     const destinations = new Set<string>()
     const pending = new PendingPullWrites(this.state, this.fs, true, undefined, this.signal)
+    const reverify = async () => {
+      for (const { key, revision, status } of checked) {
+        const current = await this.port.lookup(key)
+        if (
+          current.status !== status ||
+          ('revision' in current ? current.revision : undefined) !== revision
+        )
+          return false
+      }
+      return true
+    }
     for (const [id, proof] of proofs) {
       const row = rows.get(id)
       if (
@@ -271,8 +282,14 @@ export class PeerBaselines {
       )
         return reject()
       if ((await this.state.getMeta?.('pull-write:' + id)) != null) {
-        if (proof.status === 'published' && proof.observed?.path === proof.entry.path)
-          await pending.retirePeerStage(proof.entry, proof.observed, proof.seq)
+        const retire = async () => {
+          if (proof.status === 'removed' || proof.observed?.path === proof.entry.path)
+            await pending.retireUnwrittenUpdate(id, version(proof), proof.seq, reverify)
+          if (proof.status === 'published' && proof.observed?.path === proof.entry.path)
+            await pending.retirePeerStage(proof.entry, proof.observed, proof.seq)
+        }
+        if (this.port.withEffectTurn) await this.port.withEffectTurn(retire, this.signal)
+        else await retire()
         if ((await this.state.getMeta?.('pull-write:' + id)) != null) return reject()
       }
       if (proof.status === 'removed') continue
@@ -283,15 +300,7 @@ export class PeerBaselines {
       destinations.add(destination)
     }
     const installed = await transact(this.state, async (tx) => {
-      if (await tx.getJournal()) return false
-      for (const { key, revision, status } of checked) {
-        const current = await this.port.lookup(key)
-        if (
-          current.status !== status ||
-          ('revision' in current ? current.revision : undefined) !== revision
-        )
-          return false
-      }
+      if ((await tx.getJournal()) || !(await reverify())) return false
       for (const proof of proofs.values()) {
         const row = rows.get(identity(proof))
         const current = await tx.byFileId(identity(proof))
@@ -356,6 +365,7 @@ export async function peerScanFilter(
   scheduling: ScanScheduling
 ) {
   const peers = port ? new PeerBaselines(port, fs, state, filter, scheduling.signal) : undefined
+  const unresolved: FileInfo[] = []
   if (peers) {
     const work = new ScanWork(scheduling)
     for await (const row of state.all()) {
@@ -364,13 +374,15 @@ export async function peerScanFilter(
     }
     for await (const info of fs.list()) {
       await work.step()
-      if (!filter.excluded(info.path.normalize('NFC'), info.size))
-        await peers.reconcile({ path: info.path })
+      if (filter.excluded(info.path.normalize('NFC'), info.size)) continue
+      await peers.reconcile({ path: info.path })
+      if (peers.blocked.has(info.path.normalize('NFC'))) unresolved.push(info)
     }
   }
   return {
     filter: peers?.blocked.size
       ? {
+          unresolved,
           excluded: (path: string, size: number) =>
             peers.blocked.has(path) || filter.excluded(path, size),
         }

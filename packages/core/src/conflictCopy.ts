@@ -7,7 +7,7 @@ import {
 } from '@abele/sync-protocol'
 import type { EngineClient } from './engineClient.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
-import type { FileSystem } from './fs.js'
+import type { FileSystem, FileVersion } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
 import type { ScanFilter } from './scanner.js'
@@ -24,7 +24,7 @@ export interface CopySource {
   path: string
   /** What stands before the digest in the copy's name, with a space after it; may be empty. */
   label: string
-  content: { sha: string; size: number; mtime: number }
+  content: FileVersion
   /** The version to fetch the bytes from; the file at `path` holds them when this is absent. */
   remote?: { fileId: string; versionId: string }
 }
@@ -34,7 +34,7 @@ export interface CopySource {
  * same copy again after a crash finds the one already made.
  */
 function* copyNames(
-  client: EngineClient,
+  client: Pick<EngineClient, 'includes'>,
   filter: ScanFilter | undefined,
   { path, label, content }: CopySource
 ): Generator<string> {
@@ -156,7 +156,7 @@ export async function keepCopy(
  * file is not what was asked about any more; it then stays where it is.
  */
 export async function moveToCopy(
-  client: EngineClient,
+  client: Pick<EngineClient, 'includes'>,
   fs: FileSystem,
   filter: ScanFilter | undefined,
   source: CopySource,

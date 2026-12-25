@@ -3,6 +3,7 @@ import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
 import { resolveLocalFile } from './localPaths.js'
 import { transact, savepoint } from './stateTransaction.js'
+import { prepareCaptureOwner } from './removalRetention.js'
 import { isFileFailure, retryAttempt } from './fileRetry.js'
 import {
   AbeleError,
@@ -1117,7 +1118,10 @@ class Pusher {
             if (interrupted) break
             // The server accepted this journal already. A stop may preclude a
             // disk change, but its first result still needs ledger settlement.
-            await peers.withEffectTurn(() => transact(this.state, (tx) => recordRun(tx, [at])))
+            await peers.withEffectTurn(async () => {
+              await prepareCaptureOwner(this.state)
+              await transact(this.state, (tx) => recordRun(tx, [at]))
+            })
           }
           if (interrupted) break
         }

@@ -8,6 +8,7 @@ import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
+import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
 import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
@@ -76,7 +77,10 @@ export class PullPlacer {
   private readonly paths: (path: string) => Promise<LocalPaths>
 
   constructor(
-    private readonly client: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal'>,
+    private readonly client: Pick<
+      EngineClient,
+      'getBlob' | 'openVersion' | 'pathRefusal' | 'includes'
+    >,
     private readonly fs: FileSystem,
     private readonly state: StateStore,
     private readonly opts: Pick<
@@ -199,6 +203,14 @@ export class PullPlacer {
           (await this.fs.stat(pending.target)) !== null)
       )
         return false
+      if (
+        pending.sourceIdentity !== undefined &&
+        pending.from !== null &&
+        (await this.fs.stat(pending.from)) === null &&
+        (await this.fs.stat(pending.target)) !== null &&
+        (await this.fs.fileIdentity?.(pending.target)) !== pending.sourceIdentity
+      )
+        return false
       // Once the planned result is absent or edited, the intent cannot authorize a later save.
       await this.pending.clear(change.file_id)
       return false
@@ -284,6 +296,12 @@ export class PullPlacer {
     const pending = await this.pending.matching(change, entry)
     if (pending !== null && pending.target !== target) return false
     if (pending?.stageId) return false
+    if (
+      pending?.from &&
+      pending.sourceIdentity !== undefined &&
+      (await this.fs.fileIdentity?.(target)) !== pending.sourceIdentity
+    )
+      return false
     if (!newest && entry !== null && (await this.edited(entry, target))) return false
     const from = entry === null || entry.path === target ? null : entry.path
     if (from !== null && (await this.fs.stat(from)) !== null) return false
@@ -669,6 +687,71 @@ export class PullPlacer {
       if (!this.client.openVersion) return hold()
       return this.streamPlace(change, sha, entry, target, from, firstTarget, beforeFrom, local)
     }
+    if (
+      pending?.sourceIdentity !== undefined &&
+      entry !== null &&
+      from !== null &&
+      beforeFrom === null &&
+      firstTarget !== null
+    ) {
+      const object = await this.fs.fileIdentity?.(target)
+      if (object && object !== pending.sourceIdentity) {
+        // A withdrawn or unreadable version gives no reason to move the obstruction.
+        const incoming = await this.bytesOf(sha, fetched, local, change.size ?? undefined)
+        if (incoming === null) return false
+        const proof = await this.proof(target, entry)
+        if (!proof || proof.size !== firstTarget.size) return false
+        const preserve = async () => {
+          const current = await this.state.byFileId(change.file_id)
+          if (
+            (peerAuthority && !(await peerAuthority())) ||
+            !(await this.pending.matching(change, current)) ||
+            !replayAuthority(
+              change.file_id,
+              entry,
+              current,
+              await pathOccupant(this.fs, this.state, target, change.file_id)
+            ) ||
+            (await this.fs.stat(from)) !== null
+          )
+            return null
+          return moveToCopy(
+            this.client,
+            this.fs,
+            this.opts.filter,
+            {
+              path: target,
+              label: 'local ',
+              content: { ...proof, mtime: firstTarget.mtime, identity: object },
+            },
+            async (copy) => assertHostPath(this.fs, copy),
+            async (copy) =>
+              !(await pathOccupant(this.fs, this.state, copy, change.file_id)) &&
+              (await peerOwnershipAllowed(peers, this.state, [{ path: copy }], { row: null }))
+          )
+        }
+        try {
+          await this.settlement()
+          const copy = peers?.withEffectTurn
+            ? await peers.withEffectTurn(preserve, this.opts.signal)
+            : await preserve()
+          if (!copy) return false
+          this.opts.log?.(`pull: preserved recreated move destination as ${copy}`)
+          return this.place(
+            change,
+            sha,
+            entry,
+            new Map(fetched).set(sha, incoming),
+            local,
+            moveOnly
+          )
+        } catch (error) {
+          if (!(error instanceof ConflictCopyError) && !this.inTheWay(error)) throw error
+          this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
+          return false
+        }
+      }
+    }
     if (entry !== null && (await this.edited(entry, target))) {
       // A recreated source still needs its original ledger so scan can classify
       // the offline move and the independent create. Do not split that evidence.
@@ -694,7 +777,10 @@ export class PullPlacer {
       from !== null &&
       pending.from === from &&
       beforeFrom === null &&
-      firstTarget !== null
+      firstTarget !== null &&
+      (!this.fs.fileIdentity ||
+        (pending.sourceIdentity !== undefined &&
+          (await this.fs.fileIdentity(target)) === pending.sourceIdentity))
     const movedBaseFingerprint = movedBasePossible ? await this.proof(target, entry!) : null
     const movedBaseCandidate =
       movedBasePossible &&
@@ -848,9 +934,16 @@ export class PullPlacer {
       // What the file will be once this is done: as it was, or exactly what gets written.
       let wrote: { size: number; mtime: number }
       let placed: FileInfo | null = null
-      let moved = false
-      let sourceIdentity: string | undefined
+      let moved = movedBase
+      let sourceIdentity = movedBase ? pending?.sourceIdentity : undefined
       const refuse = async (): Promise<false> => {
+        if (
+          moved &&
+          sourceIdentity !== undefined &&
+          (await this.fs.stat(target)) !== null &&
+          (await this.fs.fileIdentity?.(target)) !== sourceIdentity
+        )
+          return false
         if (
           useTurn &&
           moved &&
@@ -869,10 +962,8 @@ export class PullPlacer {
       checkCancellation(this.opts.signal)
       try {
         if (from !== null && (await this.fs.stat(from)) !== null) {
-          sourceIdentity =
-            this.opts.peerPublications && (useTurn || entry?.sha === sha)
-              ? ((await this.fs.fileIdentity?.(from)) ?? undefined)
-              : undefined
+          sourceIdentity = (await this.fs.fileIdentity?.(from)) ?? undefined
+          if (this.fs.fileIdentity && sourceIdentity === undefined) return refuse()
           await this.pending.prepare(
             change,
             entry,
@@ -913,6 +1004,11 @@ export class PullPlacer {
         // A host move can yield while an editor saves at the destination, including
         // when the remote version carries the old bytes and no replacement is planned.
         if (entry !== null && (await this.edited(entry, target))) return refuse()
+        if (
+          sourceIdentity !== undefined &&
+          (await this.fs.fileIdentity?.(target)) !== sourceIdentity
+        )
+          return refuse()
         const have = await this.fs.stat(target)
         const current =
           entry !== null &&
@@ -945,7 +1041,7 @@ export class PullPlacer {
               from,
               undefined,
               receipt,
-              useTurn ? sourceIdentity : undefined
+              sourceIdentity
             )
           this.opts.expected.expect(target, sha)
           if (
@@ -955,7 +1051,12 @@ export class PullPlacer {
                 expected:
                   have === null
                     ? null
-                    : { size: have.size, mtime: have.mtime, sha: entry?.sha ?? sha },
+                    : {
+                        size: have.size,
+                        mtime: have.mtime,
+                        sha: entry?.sha ?? sha,
+                        ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+                      },
                 effect: { kind: 'write', bytes, mtime: change.mtime ?? 0, receipt },
               },
               from === null,

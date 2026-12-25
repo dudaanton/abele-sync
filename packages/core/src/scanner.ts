@@ -43,6 +43,8 @@ import {
 /** Which files this device syncs at all. In production, `isExcluded` over the settings. */
 export interface ScanFilter {
   excluded(wirePath: string, size: number): boolean
+  /** Present paths whose peer ownership could not be established. */
+  unresolved?: readonly FileInfo[]
 }
 
 /** A path the scan passed over, and why. Exclusions are not here: they are not problems. */
@@ -471,6 +473,7 @@ export async function scan(
   if (heldDirectories.size) {
     const previousFilter = filter
     filter = {
+      unresolved: previousFilter.unresolved,
       excluded: (path, size) => {
         let parent = path.normalize('NFC')
         for (;;) {
@@ -754,6 +757,18 @@ export async function scan(
   }
   fresh = await work.collect(fresh, (path) => !blockedFresh.has(path))
   const missing: StateEntry[] = []
+  const unresolvedSizes = new Set<number>()
+  const unresolvedExtensions = new Set<string>()
+  for (const info of filter.unresolved ?? []) {
+    const checkpoint = work.step()
+    if (checkpoint) await checkpoint
+    unresolvedSizes.add(info.size)
+    if (opts.previous && comparable(info.path) && info.size <= MAX_TEXT_BYTES)
+      unresolvedExtensions.add(extensionOf(info.path))
+  }
+  const unresolvedRename = (entry: StateEntry) =>
+    unresolvedSizes.has(entry.size) ||
+    (entry.size <= MAX_TEXT_BYTES && unresolvedExtensions.has(extensionOf(entry.wirePath)))
   for (const entry of entries.values()) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
@@ -849,7 +864,11 @@ export async function scan(
     let edited = false
     const ready = await work.collect(unclassified, (entry) => {
       const to = moves.get(entry.wirePath)
-      if (held.has(entry) || doubted.has(entry.size) || (to === undefined && unreadCandidate))
+      if (
+        held.has(entry) ||
+        doubted.has(entry.size) ||
+        (to === undefined && (unreadCandidate || unresolvedRename(entry)))
+      )
         return false
       if (withheld(entry, to)) return false
       // Paired as the only two left: every other pair has a part in that.
@@ -894,7 +913,12 @@ export async function scan(
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
     if (moves.has(entry.wirePath)) continue
-    if (!unreadCandidate && !held.has(entry) && !doubted.has(entry.size)) {
+    if (
+      !unreadCandidate &&
+      !unresolvedRename(entry) &&
+      !held.has(entry) &&
+      !doubted.has(entry.size)
+    ) {
       const op = opOf(entry, undefined)
       ops.push(op)
       if (withheld(entry, undefined)) unproven.add(op)

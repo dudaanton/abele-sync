@@ -111,24 +111,35 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
  */
 async function undoMove(
   fs: FileSystem,
-  { from, target, base }: Intent,
+  { from, target, base, sourceIdentity }: Intent,
   authorize: () => boolean | Promise<boolean>
 ): Promise<boolean> {
   if (from === null || (await fs.stat(from)) !== null || (await fs.stat(target)) === null)
     return true
   if (base === null) return false
+  if (fs.fileIdentity) {
+    if (sourceIdentity === undefined) return false
+    if ((await fs.fileIdentity(target)) !== sourceIdentity) return true
+  }
   const { sha, size, mtime } = base
   if (!(await authorize())) return false
   if (
     await fs.conditionalFile?.({
       path: target,
-      expected: { sha, size, mtime },
+      expected: {
+        sha,
+        size,
+        mtime,
+        ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
+      },
       effect: { kind: 'move', to: from },
     })
   )
     return true
   const there = await fs.stat(target)
   if (there === null || there.size !== size || there.mtime !== mtime) return true
+  if (sourceIdentity !== undefined && (await fs.fileIdentity?.(target)) !== sourceIdentity)
+    return true
   return (await freshFingerprintFile(fs, target, sha256)).sha !== sha
 }
 /** Legacy intents use metadata-only recovery. Stage intents resume their authorized
@@ -284,7 +295,15 @@ export async function recoverPendingPullWrites(
       const finish = async () => {
         await placer.pending.flushCleanup()
         const remaining = await state.getMeta?.(`pull-write:${fileId}`)
-        if (remaining != null && !(await peerAuthority())) {
+        if (
+          remaining != null &&
+          (!(await peerAuthority()) ||
+            (intent.from !== null &&
+              intent.sourceIdentity !== undefined &&
+              (await fs.stat(intent.from)) === null &&
+              (await fs.stat(intent.target)) !== null &&
+              (await fs.fileIdentity?.(intent.target)) !== intent.sourceIdentity))
+        ) {
           report.held.push(change)
           return
         }

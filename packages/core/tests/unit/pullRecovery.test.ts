@@ -66,7 +66,10 @@ describe('normal-pull recovery before engine activation', () => {
       const edited = where === 'moved and then edited here'
       const at = where === 'not moved yet' ? 'old.bin' : 'new.bin'
       const here = edited ? new Uint8Array([7]) : bytes
-      await fs.writeAtomic(at, here, edited ? 5 : 1)
+      await fs.writeAtomic(base.path, bytes, 1)
+      const sourceIdentity = await fs.fileIdentity(base.path)
+      if (at !== base.path) await fs.move(base.path, at)
+      if (edited) await fs.writeAtomic(at, here, 5)
       await state.put(base)
       const intent = {
         fileId: 'file',
@@ -78,6 +81,7 @@ describe('normal-pull recovery before engine activation', () => {
         target: 'new.bin',
         from: 'old.bin',
         base,
+        sourceIdentity,
       }
       await state.setMeta('pull-write:file', JSON.stringify(intent))
       const client = {
@@ -110,7 +114,10 @@ describe('normal-pull recovery before engine activation', () => {
         mtime: 1,
       }
       const here = what === 'edited' ? new Uint8Array([7]) : bytes
-      await fs.writeAtomic('new.bin', here, what === 'its own move' ? 1 : 5)
+      await fs.writeAtomic(base.path, bytes, 1)
+      const sourceIdentity = await fs.fileIdentity(base.path)
+      await fs.move(base.path, 'new.bin')
+      if (what !== 'its own move') await fs.writeAtomic('new.bin', here, 5)
       await state.put(base)
       const stage = await fs.beginAtomicWrite('new.bin', 2, null)
       await stage.append(0, new Uint8Array([4]))
@@ -126,6 +133,7 @@ describe('normal-pull recovery before engine activation', () => {
           target: 'new.bin',
           from: 'old.bin',
           base,
+          sourceIdentity,
           stageId: stage.id,
         })
       )

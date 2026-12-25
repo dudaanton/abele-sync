@@ -38,6 +38,8 @@ interface RetainedRemoval {
   expected: FileVersion
   phase: 'prepared' | 'held' | 'committed' | 'restored'
   decision?: string
+  /** Durable ledger attribution if the transaction containing decision rolls back. */
+  rollback?: { owner: string; base: StateEntry }
   publication?: RemovalPublication
   /** The displaced object was captured after a replacement was published.
    * Receiptless replacements already have authority to retain their old bytes. */
@@ -50,6 +52,13 @@ interface Decision {
 }
 const decisionKey = (id: string) => `removal-decision:${id}`
 const pointerKey = (base: StateEntry) => `removal-source:${base.fileId}`
+const captureOwnerKey = 'removal-capture-owner'
+
+/** Call on the root before opening a peer verdict transaction. */
+export async function prepareCaptureOwner(state: StateStore): Promise<void> {
+  if (state.getMeta && state.setMeta && !(await state.getMeta(captureOwnerKey)))
+    await state.setMeta(captureOwnerKey, crypto.randomUUID())
+}
 const same = (a: StateEntry, b: StateEntry) =>
   (['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
     (key) => a[key] === b[key]
@@ -487,6 +496,18 @@ function* decodeSnapshotSteps(raw: unknown): Generator<void, RetainedRemoval[]> 
       (row.decision !== undefined &&
         row.decision !== decisionKey(row.id) &&
         row.decision !== `volatile-removal:${row.id}`) ||
+      (row.rollback !== undefined &&
+        (!row.rollback ||
+          row.decision !== decisionKey(row.id) ||
+          typeof row.rollback.owner !== 'string' ||
+          !/^[a-zA-Z0-9-]{1,128}$/.test(row.rollback.owner) ||
+          row.rollback.base?.path !== row.path ||
+          typeof row.rollback.base.fileId !== 'string' ||
+          typeof row.rollback.base.versionId !== 'string' ||
+          typeof row.rollback.base.wirePath !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(row.rollback.base.sha) ||
+          !Number.isSafeInteger(row.rollback.base.size) ||
+          !Number.isSafeInteger(row.rollback.base.mtime))) ||
       (row.replacement !== undefined && row.replacement !== true) ||
       (row.publication !== undefined &&
         (!row.publication ||
@@ -583,6 +604,7 @@ export async function retainRemoval(
     now?: number
     clock?: () => number
     peerAware?: boolean
+    rollback?: RetainedRemoval['rollback']
   } = {}
 ): Promise<boolean> {
   op = {
@@ -610,6 +632,7 @@ export async function retainRemoval(
       expected: op.expected,
       phase: 'prepared',
       ...(options.decision ? { decision: options.decision } : {}),
+      ...(options.rollback ? { rollback: options.rollback } : {}),
     }
     rows.push(row)
     await save(fs, rows)
@@ -785,6 +808,7 @@ export async function captureRemoval(
     })
   )
   if (!claimed) return false
+  const owner = peers ? await state.getMeta(captureOwnerKey) : null
   let captured = false
   try {
     captured = await retainRemoval(
@@ -795,7 +819,7 @@ export async function captureRemoval(
         effect: { kind: 'remove' },
         authorize,
       },
-      { id, decision: key, now, peerAware: !!peers }
+      { id, decision: key, now, peerAware: !!peers, rollback: owner ? { owner, base } : undefined }
     )
     return captured
   } finally {
@@ -1033,6 +1057,7 @@ export async function recoverRemovals(
       string,
       { raw: string | null; decision: Decision | null; ephemeral: boolean }
     >()
+    const owner = policy.peerPublications ? await state?.getMeta?.(captureOwnerKey) : null
     for (const row of rows) {
       const pause = work.step()
       if (pause) await pause
@@ -1049,6 +1074,7 @@ export async function recoverRemovals(
       const raw =
         row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
       const decision = raw ? (JSON.parse(raw) as Decision) : null
+      const rolledBack = row.rollback && row.rollback.owner === owner ? row.rollback.base : null
       // Separate connections can share the retention namespace. Only the
       // ledger that owns an unresolved capture may put its bytes back.
       if (
@@ -1056,6 +1082,7 @@ export async function recoverRemovals(
         row.decision &&
         !decision &&
         !live &&
+        !rolledBack &&
         row.phase !== 'committed' &&
         row.phase !== 'restored'
       )
@@ -1080,7 +1107,7 @@ export async function recoverRemovals(
             state && policy.peerPublications
               ? (path) =>
                   peerOwnershipAllowed(policy.peerPublications, state, [{ path }], {
-                    row: path === row.path ? (decision?.base ?? null) : null,
+                    row: path === row.path ? (decision?.base ?? rolledBack ?? null) : null,
                   })
               : undefined
           )
@@ -1115,6 +1142,7 @@ export async function recoverRemovals(
       if (row.decision) {
         if (ephemeral) volatile.delete(row.id)
         delete row.decision
+        delete row.rollback
         cleaned = true
       }
       if (row.phase === 'restored') {

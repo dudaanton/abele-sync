@@ -472,6 +472,36 @@ export class PendingPullWrites {
     return (await this.read(fileId)) === null
   }
 
+  /** A newer peer state can supersede an update whose write never installed. */
+  async retireUnwrittenUpdate(
+    fileId: string,
+    versionId: string,
+    seq: number,
+    reverify: () => Promise<boolean>
+  ): Promise<void> {
+    const pending = await this.read(fileId)
+    if (
+      !pending?.base ||
+      pending.from !== null ||
+      pending.target !== pending.base.path ||
+      pending.stageId ||
+      !pending.receiptId ||
+      !pending.sha ||
+      pending.versionId === versionId ||
+      pending.seq === undefined ||
+      pending.seq >= seq
+    )
+      return
+    const { receiptId, target, sha } = pending
+    await this.retire(
+      pending,
+      undefined,
+      undefined,
+      async () =>
+        (await this.fs?.installedFile?.(receiptId, target, sha)) === false && (await reverify())
+    )
+  }
+
   /** A verified peer owns the same target. Release only a superseded private download. */
   async retirePeerStage(entry: StateEntry, observed: FileInfo, seq: number): Promise<void> {
     const pending = await this.read(entry.fileId)
