@@ -206,3 +206,50 @@ it('follows a live move even when the first peer excludes its destination', asyn
     await server.close()
   }
 })
+
+it.each(['feed', 'manifest'] as const)(
+  'keeps an excluded source when a remote move reaches an included path via %s',
+  async (route) => {
+    const clock = new SimScheduler(1)
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    const remote = new V2SyncClient(server.token, server.fetch)
+    const fs = new MemoryStreamingFS(clock)
+    const state = new MemoryStateStore()
+    const selective = selectiveDefaults()
+    const client = new V2EngineClient(server.token, { fetch: server.fetch })
+    const engine = new SyncEngine({ client, fs, state, selective, deleteGuard: false })
+    try {
+      const original = await remote.create('Private/a.bin', 'original')
+      if (original.status !== 'applied') throw new Error('test create failed')
+      await engine.sync()
+      selective.excludedFolders.push('Private')
+      const [moved] = (
+        await remote.commit([
+          {
+            op: 'move',
+            file_id: original.file_id,
+            base_version_id: original.version_id,
+            to_path: 'Public/a.bin',
+          },
+        ])
+      ).results
+      if (moved?.status !== 'applied') throw new Error('test move failed')
+      if (route === 'manifest') await engine.rescan()
+      else await engine.sync()
+      const originalBytes = new TextEncoder().encode('original')
+      expect(await fs.read('Private/a.bin')).toEqual(originalBytes)
+      expect(await fs.read('Public/a.bin')).toEqual(originalBytes)
+      expect(await state.byFileId(original.file_id)).toMatchObject({
+        path: 'Public/a.bin',
+        versionId: moved.version_id,
+      })
+      expect(await state.get('Private/a.bin')).toBeNull()
+      expect(
+        (await remote.manifest()).items.filter((row) => row.kind !== 'directory')
+      ).toHaveLength(1)
+    } finally {
+      await engine.stop()
+      await server.close()
+    }
+  }
+)

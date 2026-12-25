@@ -15,6 +15,7 @@ import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
 import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
 import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
+import { currentHeadOwners } from './pullReconciliation.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
@@ -641,6 +642,32 @@ export class PullPlacer {
     const peerAuthority = peers
       ? () => peerPullAllowed(peers, this.state, change, entry, target)
       : undefined
+    if (entry && from !== null && this.opts.filter.excluded(entry.wirePath, entry.size)) {
+      if (moveOnly) return false
+      await this.settlement()
+      // Scope is local. Detach the ledger source without touching its bytes,
+      // then install the remote identity as an ordinary arrival.
+      const detach = async () => {
+        if (peerAuthority && !(await peerAuthority())) return false
+        return transact(this.state, async (tx) => {
+          const current = await tx.byFileId(entry.fileId)
+          if (
+            current?.path !== entry.path ||
+            current.versionId !== entry.versionId ||
+            (await tx.getMeta?.(`pull-write:${entry.fileId}`)) != null ||
+            (await currentHeadOwners(tx)).has(entry.fileId)
+          )
+            return false
+          checkCancellation(this.opts.signal)
+          await tx.delete(entry.path)
+          return true
+        })
+      }
+      const detached = peers?.withEffectTurn
+        ? await peers.withEffectTurn(detach, this.opts.signal)
+        : await detach()
+      return detached && this.place(change, sha, null, fetched, local)
+    }
 
     // The first snapshot precedes the decision. A file created or edited during clear()
     // must not become the new baseline merely because the download has not begun yet.
