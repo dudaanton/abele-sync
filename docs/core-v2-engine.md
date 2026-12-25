@@ -117,7 +117,9 @@ holds the turn until it settles, including on failure or cancellation.
 Pass the same function to all overlapping engines, including its
 `recover` method. The method queues each starting engine's recovery, then
 holds its caller at the barrier until the other pending recoveries have
-finished. An engine admitted after startup recovers under the same queue.
+finished. A custom turn without a `recover` method shares the core barrier
+when each engine receives the same function. An engine admitted after
+startup recovers under the same queue.
 
 An effect turn covers the authority check, durable intent, physical effect
 and ledger publication. A fresh streaming pull downloads and seals a
@@ -507,11 +509,11 @@ recovery, metadata-only enumeration and connection handover.
 
 Successful pull placement transfers stage/receipt cleanup into `pull-cleanup:*`
 records in the same transaction as its ledger update. `pull-cleanup-head` links
-these owners, including on stores without metadata enumeration. Buffered pull-write
-intents disappear in that transaction. Staged pulls keep a retirement-only intent
-through stage disposal and remove it in the cleanup batch; held installations keep
-their decision-order intent until decision retirement. Neither retirement record
-authorizes another installation.
+these owners, including on stores without metadata enumeration. Buffered pulls
+and streaming pulls under a turn clear their installation intents in that
+transaction. Streaming pulls without a turn keep a retirement alias until the
+cleanup batch. A legacy held installation keeps its decision order until
+retirement. Cleanup owners carry no authority to install again.
 Byte cleanup waits for the outer commit acknowledgement, or for root recovery to
 reload the committed owner. Direct pull replay acknowledges the saved cleanup
 chain in a transaction before disposal, and defers disposal if an outer transaction

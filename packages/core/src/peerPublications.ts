@@ -77,8 +77,7 @@ export type PeerEffectTurn = {
  * An intent, equal bytes or the publishing ledger's cursor cannot prove an installation.
  * Without turns, a host that cannot verify a recorded object's ownership must report
  * unavailable until it can distinguish a subsequent edit from another placement.
- * On hosts without
- * stable file identity, a ready host index supplies this evidence: matching size
+ * On hosts without stable file identity, a ready host index supplies this evidence: matching size
  * and mtime preserve the verified baseline, a changed stamp denotes a subsequent
  * edit, and an absent path has no live placement. An unready index is unavailable.
  * Compare stable file identity in addition where available. Return none after a
