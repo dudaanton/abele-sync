@@ -1436,8 +1436,7 @@ it.fails(
   () => recoveryMutationStory(2061),
   120_000
 )
-// BUG: An identity-less host loses a recreated equal-content rename source.
-it.fails(
+it(
   'preserves an equal-content recreation in the mixed recovery story (seed 983)',
   () => recoveryMutationStory(983),
   120_000

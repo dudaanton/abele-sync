@@ -999,12 +999,17 @@ export class Puller {
           continue
         }
         if (!row) continue
+        const moveTarget = record.movedObject?.target ?? record.paths[0]
+        // Two public names on a host without identity are ambiguous even
+        // when they have equal content. Keep the source in a visible copy.
         const recreatedSource =
+          record.interruptedMove &&
           path === record.baseline?.path &&
-          record.movedObject &&
-          caseKey(path) !== caseKey(record.movedObject.target) &&
-          identity !== undefined &&
-          identity !== record.movedObject.identity
+          moveTarget !== undefined &&
+          caseKey(path) !== caseKey(moveTarget) &&
+          (identity !== undefined && record.movedObject
+            ? identity !== record.movedObject.identity
+            : (await this.fs.stat(moveTarget)) !== null)
         if (!recreatedSource && row.sha === proof.sha && row.size === proof.size) continue
         // A recreated destination can match an old version byte for byte
         // without belonging to the ledger. Preserve it when placing the head
