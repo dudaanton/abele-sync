@@ -1027,31 +1027,23 @@ const concurrentShards = Array.from({ length: Math.ceil(concurrentCount / 20) },
   return [start, start + Math.min(concurrentCount - offset, 20) - 1] as const
 })
 
-it(
-  'a peer delete and replacement settle on a host without file identities (seed 1)',
-  async () => {
-    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
-    try {
-      await concurrentStory(server, 1, true)
-    } finally {
-      await server.close()
-    }
-  },
-  120_000
-)
+it('a peer delete and replacement settle on a host without file identities (seed 1)', async () => {
+  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+  try {
+    await concurrentStory(server, 1, true)
+  } finally {
+    await server.close()
+  }
+}, 120_000)
 
-it(
-  'returning peers settle an interrupted rename chain after an outage (seed 2)',
-  async () => {
-    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
-    try {
-      await concurrentStory(server, 2, false, true)
-    } finally {
-      await server.close()
-    }
-  },
-  120_000
-)
+it('returning peers settle an interrupted rename chain after an outage (seed 2)', async () => {
+  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+  try {
+    await concurrentStory(server, 2, false, true)
+  } finally {
+    await server.close()
+  }
+}, 120_000)
 
 it.each(concurrentShards)(
   'converges concurrent two- and three-engine crash stories (%i–%i)',

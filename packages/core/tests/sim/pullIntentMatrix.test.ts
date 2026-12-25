@@ -21,8 +21,9 @@ const cells = (
 )
 
 for (const { intent, mode, remote: event, local } of cells) {
+  const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   it(
-    `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`,
+    name,
     async () => {
       const scheduler = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
