@@ -10,6 +10,7 @@ import {
 } from '../../src/index.js'
 import { SimScheduler } from '../sim/scheduler.js'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
+import { EAGER_READ_CAP } from '../../src/fs.js'
 import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
 
 // Captured from the released PullPlacer at the first successful buffered move,
@@ -168,54 +169,118 @@ describe('normal-pull recovery before engine activation', () => {
     expect(await fs.fileIdentity(target)).toBe(replacement)
     expect(await state.byFileId('file')).toEqual(base)
   })
-  it.each(['already moved', 'moved and then edited here', 'not moved yet'] as const)(
-    'gives up a move whose version the server no longer has (%s)',
-    async (where) => {
-      const fs = new MemoryFileSystem(),
-        state = new MemoryStateStore(),
-        bytes = new Uint8Array([1, 2, 3])
-      const base = {
-        path: 'old.bin',
-        wirePath: 'old.bin',
-        fileId: 'file',
-        versionId: 'old',
-        sha: await sha256(bytes),
-        size: 3,
-        mtime: 1,
+  it.each([true, false])(
+    'adopts a large installation without bounded reads once its receipt is available (%s)',
+    async (available) => {
+      const { fs, state, base, intent } = await fixture()
+      const source = { ...base, path: 'old.bin', wirePath: 'old.bin' }
+      await state.delete(base.path)
+      await state.put(source)
+      const size = EAGER_READ_CAP + 1
+      const stat = fs.stat.bind(fs)
+      vi.spyOn(fs, 'stat').mockImplementation(async (path) => {
+        const info = await stat(path)
+        return info && { ...info, size }
+      })
+      const read = vi.spyOn(fs, 'read')
+      await state.setMeta(
+        'pull-write:file',
+        JSON.stringify({ ...intent, size, from: source.path, base: source })
+      )
+      if (!available) {
+        vi.spyOn(fs, 'installedFile').mockResolvedValueOnce(false)
+        const report = await recoverPendingPullWrites(fs, state, ['file'])
+        expect(report.held).toMatchObject([{ file_id: 'file' }])
+        expect(await state.byFileId('file')).toEqual(source)
+        expect(await state.getMeta('pull-write:file')).not.toBeNull()
       }
-      const edited = where === 'moved and then edited here'
-      const at = where === 'not moved yet' ? 'old.bin' : 'new.bin'
-      const here = edited ? new Uint8Array([7]) : bytes
-      await fs.writeAtomic(base.path, bytes, 1)
-      if (at !== base.path) await fs.move(base.path, at)
-      if (edited) await fs.writeAtomic(at, here, 5)
-      await state.put(base)
-      const intent = {
-        fileId: 'file',
-        versionId: 'new',
-        wirePath: 'new.bin',
-        sha: 'a'.repeat(64),
-        size: 9,
-        mtime: 2,
-        target: 'new.bin',
-        from: 'old.bin',
-        base,
-      }
-      await state.setMeta('pull-write:file', JSON.stringify(intent))
-      const client = {
-        getBlob: async () => {
-          throw new AbeleError('not_found', 'no file in this scope')
-        },
-      }
-      await recoverPendingPullWrites(fs, state, ['file'], client)
+      await recoverPendingPullWrites(fs, state, ['file'])
+      expect(await state.byFileId('file')).toMatchObject({ versionId: intent.versionId, size })
       expect(await state.getMeta('pull-write:file')).toBeNull()
-      expect(await state.byFileId('file')).toEqual(base)
-      // Its own unfinished move is undone; what somebody typed since stays where it is.
-      const kept = edited ? 'new.bin' : 'old.bin'
-      expect(await fs.read(kept)).toEqual(here)
-      expect(await fs.stat(kept === 'old.bin' ? 'new.bin' : 'old.bin')).toBeNull()
+      expect(read).not.toHaveBeenCalled()
     }
   )
+  it.each([
+    'already moved',
+    'moved and then edited here',
+    'not moved yet',
+    'edited without conditional moves',
+    'edited on a host without file identity',
+    'legacy already moved',
+    'legacy edited at target',
+    'legacy not moved yet',
+  ] as const)('gives up a move whose version the server no longer has (%s)', async (where) => {
+    const fs = new MemoryFileSystem(),
+      state = new MemoryStateStore(),
+      bytes = new Uint8Array([1, 2, 3])
+    const base = {
+      path: 'old.bin',
+      wirePath: 'old.bin',
+      fileId: 'file',
+      versionId: 'old',
+      sha: await sha256(bytes),
+      size: 3,
+      mtime: 1,
+    }
+    const noConditionalMove = where === 'edited without conditional moves'
+    const noIdentity = where === 'edited on a host without file identity'
+    const edited =
+      where === 'moved and then edited here' ||
+      where === 'legacy edited at target' ||
+      noConditionalMove ||
+      noIdentity
+    const at = where.endsWith('not moved yet') ? 'old.bin' : 'new.bin'
+    const here = noIdentity ? new Uint8Array([7, 8, 9]) : edited ? new Uint8Array([7]) : bytes
+    await fs.writeAtomic(at, here, edited && !noIdentity ? 5 : 1)
+    if (noIdentity) Object.defineProperty(fs, 'fileIdentity', { value: undefined })
+    await state.put(base)
+    const intent = {
+      fileId: 'file',
+      versionId: 'new',
+      wirePath: 'new.bin',
+      sha: 'a'.repeat(64),
+      size: 9,
+      mtime: 2,
+      target: 'new.bin',
+      from: 'old.bin',
+      base,
+      ...(noIdentity
+        ? { moveCompleted: true }
+        : where.startsWith('legacy')
+          ? {}
+          : { sourceIdentity: (await fs.fileIdentity(at))! }),
+    }
+    await state.setMeta('pull-write:file', JSON.stringify(intent))
+    const client = {
+      getBlob: async () => {
+        throw new AbeleError('not_found', 'no file in this scope')
+      },
+    }
+    if (where === 'legacy edited at target') {
+      const report = await recoverPendingPullWrites(fs, state, ['file'], client)
+      expect(report.held).toHaveLength(1)
+      expect(await state.getMeta('pull-write:file')).toBe(JSON.stringify(intent))
+      expect(await state.byFileId('file')).toEqual(base)
+      expect(await fs.stat('old.bin')).toBeNull()
+      expect(await fs.read('new.bin')).toEqual(here)
+      return
+    }
+    if (noConditionalMove) {
+      Object.defineProperty(fs, 'conditionalFile', { value: undefined })
+      await expect(recoverPendingPullWrites(fs, state, ['file'], client)).rejects.toThrow()
+      expect(await state.getMeta('pull-write:file')).toBe(JSON.stringify(intent))
+      expect(await fs.stat('old.bin')).toBeNull()
+      expect(await fs.read('new.bin')).toEqual(here)
+      return
+    }
+    await recoverPendingPullWrites(fs, state, ['file'], client)
+    expect(await state.getMeta('pull-write:file')).toBeNull()
+    expect(await state.byFileId('file')).toEqual(base)
+    // Return the moved bytes to the tracked path, including any local edit.
+    const kept = 'old.bin'
+    expect(await fs.read(kept)).toEqual(here)
+    expect(await fs.stat('new.bin')).toBeNull()
+  })
   it.each(['edited', 'touched', 'its own move'] as const)(
     'gives up a withdrawn move with an unfinished download beside what is at its target (%s)',
     async (what) => {
@@ -251,6 +316,7 @@ describe('normal-pull recovery before engine activation', () => {
           from: 'old.bin',
           base,
           stageId: stage.id,
+          sourceIdentity: await fs.fileIdentity('new.bin'),
         })
       )
       const gone = async () => {
@@ -260,7 +326,7 @@ describe('normal-pull recovery before engine activation', () => {
       expect(await state.getMeta('pull-write:file')).toBeNull()
       expect(fs.stages.size).toBe(0)
       expect(await state.byFileId('file')).toEqual(base)
-      const kept = what === 'its own move' ? 'old.bin' : 'new.bin'
+      const kept = what === 'touched' ? 'new.bin' : 'old.bin'
       expect([...fs.snapshot()]).toEqual([[kept, here]])
     }
   )

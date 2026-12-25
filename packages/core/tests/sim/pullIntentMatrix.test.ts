@@ -1,8 +1,17 @@
+import { EAGER_READ_CAP } from '../../src/fs.js'
 import { expect, it } from 'vitest'
 import { AbeleError, type CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
-import { SyncEngine, V2EngineClient, decodePullIntent, selectiveDefaults } from '../../src/index.js'
-import { ExpectedWrites } from '../../src/echo.js'
+import {
+  EngineError,
+  ExpectedWrites,
+  SyncEngine,
+  V2EngineClient,
+  decodePullIntent,
+  pull,
+  recoverPendingPullWrites,
+  selectiveDefaults,
+} from '../../src/index.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import { sha256 } from '../../src/hash.js'
 import { DurableStateStore } from './durableState.js'
@@ -12,16 +21,83 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const cells = (
+const installationCells = (
   ['update', 'move', 'create', 'removal', 'rename', 'installed update', 'eviction'] as const
 ).flatMap((intent) =>
   (['buffered', 'streamed'] as const).flatMap((mode) =>
-    remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
+    remoteEvents.flatMap((remote) =>
+      localEvents.map(
+        (local) =>
+          ({
+            intent,
+            mode,
+            event: remote,
+            local,
+            checkpoint: 'install',
+            large: false,
+            extra: null,
+          }) as const
+      )
+    )
   )
 )
 
-for (const { intent, mode, remote: event, local } of cells) {
-  const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
+const moveCells = (['move', 'rename'] as const).flatMap((intent) =>
+  (['buffered', 'streamed'] as const).flatMap((mode) =>
+    (['update', 'move', 'restore', 'withdrawal'] as const).flatMap((event) =>
+      (['edit', 'recreate different', 'recreate before move'] as const).map((local) => ({
+        intent,
+        mode,
+        event,
+        local,
+      }))
+    )
+  )
+)
+const moveCheckpoints = [
+  ...moveCells
+    .filter(
+      ({ intent, mode, local }) =>
+        !(intent === 'rename' && mode === 'buffered' && local === 'recreate different')
+    )
+    .map((cell) => ({ ...cell, large: false, extra: null })),
+  {
+    intent: 'move',
+    mode: 'streamed',
+    event: 'update',
+    local: 'edit',
+    large: true,
+    extra: null,
+  } as const,
+  ...(
+    [
+      'delete',
+      'changing',
+      'base proof',
+      'incoming proof',
+      'retry snapshot',
+      'recovery crash',
+    ] as const
+  ).map(
+    (extra) =>
+      ({
+        intent: 'move',
+        mode: 'streamed',
+        event: 'update',
+        local: 'edit',
+        large: false,
+        extra,
+      }) as const
+  ),
+]
+
+const cells = [
+  ...installationCells,
+  ...moveCheckpoints.map((cell) => ({ ...cell, checkpoint: 'move' as const })),
+]
+
+for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
+  const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}${checkpoint === 'move' ? ' at the move boundary' : ''}${large ? ' above the eager read limit' : ''}${extra ? ` (${extra})` : ''}`
   it(
     name,
     async () => {
@@ -29,6 +105,7 @@ for (const { intent, mode, remote: event, local } of cells) {
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       const remote = new V2SyncClient(server.token, server.fetch)
       const path = 'file.bin'
+      const beforeMove = local === 'recreate before move'
       const movesSource = intent === 'move' || intent === 'rename'
       const target = movesSource ? 'target.bin' : path
       const moved = 'moved.bin'
@@ -40,7 +117,7 @@ for (const { intent, mode, remote: event, local } of cells) {
       let state = new DurableStateStore(scheduler)
       let withdrawn: string | undefined
       const sent: CommitOp[] = []
-      const open = () => {
+      const makeClient = () => {
         const client = new V2EngineClient(server.token, { fetch: server.fetch })
         const send = client.commitRaw.bind(client)
         const download = client.openVersion.bind(client)
@@ -60,7 +137,10 @@ for (const { intent, mode, remote: event, local } of cells) {
           sent.push(...args[0])
           return send(...args)
         }
-        return new SyncEngine({
+        return client
+      }
+      const open = (client = makeClient()) =>
+        new SyncEngine({
           client,
           fs,
           state,
@@ -71,8 +151,8 @@ for (const { intent, mode, remote: event, local } of cells) {
           selective: selectiveDefaults(),
           deleteGuard: false,
         })
-      }
-      let engine = open()
+      const initialClient = makeClient()
+      let engine = open(initialClient)
       try {
         const commit = async (op: CommitOp) => {
           const result = (await remote.commit([op])).results[0]
@@ -134,10 +214,14 @@ for (const { intent, mode, remote: event, local } of cells) {
         fs.conditionalFile = async (op) => {
           const bufferedInstall =
             mode === 'buffered' && op.path === target && op.effect.kind === 'write'
+          const moving = op.path === path && op.effect.kind === 'move' && op.effect.to === target
+          if (moving && beforeMove) crash()
           if (bufferedInstall && intent !== 'installed update' && intent !== 'removal') crash()
           const applied = await conditional(op)
+          if (applied && moving && checkpoint === 'move' && extra !== 'delete') crash()
           if (bufferedInstall && applied && intent === 'installed update') crash()
           if (
+            checkpoint === 'install' &&
             intent === 'rename' &&
             applied &&
             op.path === path &&
@@ -164,7 +248,12 @@ for (const { intent, mode, remote: event, local } of cells) {
               await install(signal)
               crash()
             }
-          } else if (mode === 'streamed' && event === 'withdrawal' && intent !== 'move') {
+          } else if (
+            mode === 'streamed' &&
+            checkpoint === 'install' &&
+            event === 'withdrawal' &&
+            intent !== 'move'
+          ) {
             const append = stage.append
             stage.append = async (offset, chunk, signal) => {
               await append(offset, chunk.subarray(0, 1), signal)
@@ -173,7 +262,16 @@ for (const { intent, mode, remote: event, local } of cells) {
           } else if (mode === 'streamed') stage.commit = async () => crash()
           return stage
         }
-        if (intent === 'eviction') {
+        if (checkpoint === 'move') {
+          await expect(
+            pull(initialClient, fs, state, {
+              expected: new ExpectedWrites(),
+              dirty: new Set(),
+              filter: { excluded: () => false },
+              prefetchBytes: mode === 'streamed' ? 0 : 64,
+            })
+          ).rejects.toThrow(/interrupted before install|abandoned epoch/)
+        } else if (intent === 'eviction') {
           // Place the replacement directly while its predecessor is still tracked.
           const placer = new PullPlacer(
             { getBlob: async () => bytes(pending) },
@@ -230,8 +328,11 @@ for (const { intent, mode, remote: event, local } of cells) {
             target,
             versionId: interrupted.version_id,
           })
-          expect(fs.stages.size).toBe(mode === 'streamed' && intent !== 'rename' ? 1 : 0)
-          if (intent === 'rename') {
+          const staged = mode === 'streamed' && (checkpoint === 'move' || intent !== 'rename')
+          expect(fs.stages.size).toBe(staged ? 1 : 0)
+          if (staged) expect(recorded.stageId).toBeDefined()
+          else expect(recorded.stageId).toBeUndefined()
+          if (intent === 'rename' && checkpoint === 'install') {
             expect(recorded.stageId).toBeUndefined()
             expect(recorded.receiptId).toBeUndefined()
             expect(recorded.sourceIdentity).toBe(await fs.fileIdentity(target))
@@ -247,8 +348,54 @@ for (const { intent, mode, remote: event, local } of cells) {
             } else {
               expect(await fs.installedFile(recorded.receiptId!, target, recorded.sha!)).toBe(true)
             }
-          } else expect(await fs.read(target)).toEqual(bytes(base))
-          if (movesSource) expect(await fs.stat(path)).toBeNull()
+          } else expect(await fs.read(beforeMove ? path : target)).toEqual(bytes(base))
+          if (movesSource) expect(await fs.stat(beforeMove ? target : path)).toBeNull()
+          if (extra === 'delete') {
+            expect(recorded.moveCompleted).toBe(true)
+            await fs.remove(target)
+            engine = open()
+            await engine.sync()
+            expect(sent).toContainEqual({
+              op: 'delete',
+              file_id: id,
+              base_version_id: original.version_id,
+            })
+            expect(await state.getMeta(key)).toBeNull()
+            expect(fs.stages.size).toBe(0)
+            return
+          }
+          if (extra === 'base proof' || extra === 'incoming proof') {
+            if (extra === 'incoming proof')
+              await fs.writeAtomic(target, bytes(pending), interrupted.mtime)
+            const proven = extra === 'base proof' ? original : interrupted
+            const openRead = fs.openRead.bind(fs)
+            let reads = 0
+            Object.assign(fs, {
+              verifiedInstallation: async (name: string, expected: { sha: string; size: number }) =>
+                name === target && expected.sha === proven.sha && expected.size === proven.size,
+            })
+            fs.openRead = async (name) => {
+              if (name === target) reads++
+              return openRead(name)
+            }
+            await recoverPendingPullWrites(fs, state, [id], initialClient)
+            if (extra === 'incoming proof') {
+              expect(await state.getMeta(key)).not.toBeNull()
+              expect(reads).toBe(0)
+              // A content match does not establish that this stage installed the bytes.
+              const reopen = fs.reopenStage.bind(fs)
+              fs.reopenStage = async (stageId) => {
+                const stage = await reopen(stageId)
+                stage.installed = async () => stageId === recorded.stageId
+                return stage
+              }
+              await recoverPendingPullWrites(fs, state, [id], initialClient)
+            }
+            expect(await state.getMeta(key)).toBeNull()
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            expect(reads).toBe(0)
+            return
+          }
         }
         // A tombstone must be restored before it can be updated, moved or deleted again.
         const needsLiveHead = intent === 'removal' && event !== 'replacement' && event !== 'restore'
@@ -285,9 +432,33 @@ for (const { intent, mode, remote: event, local } of cells) {
           (local === 'delete' || local.startsWith('recreate'))
         )
           await fs.writeAtomic(target, bytes(base), 1)
-        if (local === 'delete' || local.startsWith('recreate')) await fs.remove(target)
-        if (local === 'edit' || local === 'recreate different')
+        if (local === 'delete' || local.startsWith('recreate'))
+          await fs.remove(beforeMove ? path : target)
+        if (local === 'edit' && checkpoint === 'move')
+          await fs.editInPlace(
+            target,
+            bytes(extra === 'retry snapshot' ? 'first edit' : edited),
+            scheduler.now()
+          )
+        else if (local === 'edit' || local === 'recreate different' || beforeMove)
           await fs.writeAtomic(target, bytes(edited), scheduler.now())
+        if (
+          movesSource &&
+          (local === 'recreate different' ||
+            beforeMove ||
+            (local === 'edit' && checkpoint === 'install'))
+        ) {
+          engine = open()
+          await engine.sync()
+          expect(await fs.stat(path)).toBeNull()
+          expect(await fs.read(target)).toEqual(bytes(edited))
+          expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+          expect(await state.getMeta(key)).not.toBeNull()
+          // With the original path visible again, recovery can release the move.
+          await fs.writeAtomic(path, bytes(base), scheduler.now())
+          await engine.retryNow()
+          await engine.stop()
+        }
         const equal = intent === 'installed update' ? pending : base
         if (local === 'recreate equal')
           await fs.writeAtomic(
@@ -296,45 +467,148 @@ for (const { intent, mode, remote: event, local } of cells) {
             intent === 'installed update' ? interrupted.mtime : 1
           )
 
-        engine = open()
-        let held = 0
-        for (let round = 0; round < 4; round++) {
-          const report = await engine.sync()
-          held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
-        }
-        const manifest = await remote.manifest()
-        expect(
-          sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
-        ).toEqual([])
-        if (local === 'nothing') expect(sent).toEqual([])
-        // A recreation with the known name and bytes is the same file.
-        if (local === 'edit' || local === 'recreate different') {
-          const expected = bytes(edited)
-          const bodies = []
-          for (const [name, body] of fs.snapshot()) {
+        if (extra === 'recovery crash') {
+          const recoverMove = fs.conditionalFile.bind(fs)
+          fs.conditionalFile = async (op) => {
+            const applied = await recoverMove(op)
             if (
-              capturedIdentity === undefined ||
-              (await fs.fileIdentity(name)) !== capturedIdentity
-            )
-              bodies.push(body)
+              applied &&
+              op.path === target &&
+              op.effect.kind === 'move' &&
+              op.effect.to === path
+            ) {
+              scheduler.crash()
+              throw new Error('interrupted during recovery')
+            }
+            return applied
           }
-          expect(bodies).toContainEqual(expected)
+          await expect(recoverPendingPullWrites(fs, state, [id], initialClient)).rejects.toThrow(
+            'interrupted during recovery'
+          )
+          fs = fs.reopen()
+          state = state.reopen()
+          expect(await fs.read(path)).toEqual(bytes(edited))
+          expect(await state.getMeta(key)).not.toBeNull()
         }
-        expect(held).toBe(0)
-        expect(await state.metadataKeys('pull-write:')).toEqual([])
-        if (intent === 'removal' || intent === 'eviction')
-          expect(await state.metadataKeys('removal-decision:')).toEqual([])
-        if (intent === 'eviction') expect(await state.metadataKeys('pull-evict:')).toEqual([])
-        expect(fs.stages.size).toBe(0)
-        const live = [...fs.snapshot().keys()].filter((name) => !name.startsWith('.abele-sync/'))
-        const expectedPaths = manifest.items.map((row) => row.path).sort()
-        expect(live.sort()).toEqual(expectedPaths)
-        const ledgerPaths = []
-        for await (const row of state.all()) ledgerPaths.push(row.path)
-        expect(ledgerPaths.sort()).toEqual(expectedPaths)
-        for (const row of manifest.items) {
-          expect(await state.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
-          expect(await fs.read(row.path)).toEqual(new Uint8Array(await remote.content(row.file_id)))
+        if (extra === 'retry snapshot') {
+          const openRead = fs.openRead.bind(fs)
+          let changed = false
+          fs.openRead = async (name) => {
+            if (name === target && !changed) {
+              changed = true
+              await fs.editInPlace(target, bytes(edited), scheduler.now())
+              throw new EngineError('conflict', 'edited during read')
+            }
+            return openRead(name)
+          }
+          engine = open()
+          await engine.sync()
+          expect(changed).toBe(true)
+          expect(await state.getMeta(key)).toBeNull()
+          expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+          await engine.stop()
+        }
+        if (extra === 'changing') {
+          const openRead = fs.openRead.bind(fs)
+          let attempts = 0
+          fs.openRead = async (name) => {
+            if (name === target && attempts++ < 2)
+              throw new EngineError('conflict', 'edited during read')
+            return openRead(name)
+          }
+          await fs.writeAtomic('other.bin', bytes('independent edit'), scheduler.now())
+          engine = open()
+          await engine.sync()
+          expect(attempts).toBe(2)
+          expect(await state.getMeta(key)).not.toBeNull()
+          expect((await remote.manifest()).items.map((row) => row.path)).toContain('other.bin')
+          await engine.retryNow()
+          await engine.stop()
+        }
+        if (large) {
+          const stat = fs.stat.bind(fs)
+          fs.stat = async (name) => {
+            const info = await stat(name)
+            return name === target && info ? { ...info, size: EAGER_READ_CAP + 1 } : info
+          }
+          Object.assign(fs, { boundedReadAvailable: async (name: string) => name !== target })
+          await fs.writeAtomic('other.bin', bytes('independent edit'), scheduler.now())
+          engine = open()
+          await engine.rescan()
+          expect(await state.getMeta(key)).not.toBeNull()
+          expect(await fs.stat(path)).toBeNull()
+          expect(await fs.read(target)).toEqual(bytes(edited))
+          expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+          expect((await remote.manifest()).items.map((row) => row.path)).toContain('other.bin')
+          await engine.stop()
+          scheduler.crash()
+          fs = fs.reopen()
+          state = state.reopen()
+          engine = open()
+          await engine.retryNow()
+          await engine.stop()
+        }
+        for (
+          let restart = 0;
+          restart <
+          (checkpoint === 'move' || (intent === 'rename' && local === 'recreate different')
+            ? 3
+            : 1);
+          restart++
+        ) {
+          engine = open()
+          let held = 0
+          for (let round = 0; round < (restart === 0 ? 4 : 1); round++) {
+            const report = await engine.sync()
+            held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+          }
+          const manifest = await remote.manifest()
+          expect(
+            sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
+          ).toEqual([])
+          if (local === 'nothing') expect(sent).toEqual([])
+          if (local === 'edit' || local === 'recreate different' || beforeMove) {
+            const bodies = []
+            for (const [name, body] of fs.snapshot()) {
+              if (
+                checkpoint === 'move' ||
+                capturedIdentity === undefined ||
+                (await fs.fileIdentity(name)) !== capturedIdentity
+              )
+                bodies.push(body)
+            }
+            expect(bodies).toContainEqual(bytes(edited))
+            if (checkpoint === 'move' || (intent === 'rename' && local === 'recreate different')) {
+              const published = await Promise.all(
+                manifest.items.map(async (row) => new Uint8Array(await remote.content(row.file_id)))
+              )
+              expect(published).toContainEqual(bytes(edited))
+            }
+          }
+          expect(held).toBe(0)
+          expect(await state.metadataKeys('pull-write:')).toEqual([])
+          if (intent === 'removal' || intent === 'eviction')
+            expect(await state.metadataKeys('removal-decision:')).toEqual([])
+          if (intent === 'eviction') expect(await state.metadataKeys('pull-evict:')).toEqual([])
+          expect(fs.stages.size).toBe(0)
+          const live = [...fs.snapshot().keys()].filter((name) => !name.startsWith('.abele-sync/'))
+          const expectedPaths = manifest.items.map((row) => row.path).sort()
+          expect(live.sort()).toEqual(expectedPaths)
+          const ledgerPaths = []
+          for await (const row of state.all()) ledgerPaths.push(row.path)
+          expect(ledgerPaths.sort()).toEqual(expectedPaths)
+          for (const row of manifest.items) {
+            expect(await state.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
+            expect(await fs.read(row.path)).toEqual(
+              new Uint8Array(await remote.content(row.file_id))
+            )
+          }
+          if (checkpoint === 'move' || (intent === 'rename' && local === 'recreate different')) {
+            await engine.stop()
+            scheduler.crash()
+            fs = fs.reopen()
+            state = state.reopen()
+          }
         }
       } finally {
         await engine.stop()

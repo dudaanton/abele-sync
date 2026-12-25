@@ -14,6 +14,26 @@ import {
 /** A filter that lets everything through: the scanner's own guards still apply. */
 const ALL: ScanFilter = { excluded: () => false }
 
+it('holds an inferred delete while the missing identity has a pull intent', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  await state.put({
+    path: 'source.bin',
+    wirePath: 'source.bin',
+    fileId: 'moving',
+    versionId: 'v1',
+    sha: await sha256(encodeText('original')),
+    size: 8,
+    mtime: 1,
+  })
+  await state.setMeta('pull-write:moving', '{"from":"source.bin","target":"target.bin"}')
+  expect((await scan(fs, state, ALL)).ops).toEqual([])
+  await state.setMeta('pull-write:moving', '{"from":null,"target":"source.bin","heldOrder":1}')
+  expect((await scan(fs, state, ALL)).ops).toEqual([
+    { op: 'delete', file_id: 'moving', base_version_id: 'v1' },
+  ])
+})
+
 it('reports normalization twins and holds a known loser after the tracked winner disappears', async () => {
   const fs = new MemoryFileSystem()
   const state = new MemoryStateStore()

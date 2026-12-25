@@ -19,6 +19,7 @@ import { publishPeerSettlement } from './peerPublications.js'
 import { generationOf, recordKnown, recordPull } from './pullHistory.js'
 import { rejectedOp } from './pushRefusal.js'
 import { isRecreatedTarget, sourceRecreation } from './sourceRecreation.js'
+import { PendingPullWrites } from './pullWrite.js'
 
 /**
  * A commit's verdicts carried onto this disk and into this state, one op at a time, inside the
@@ -83,6 +84,8 @@ export class VerdictRecorder {
   ): Promise<void> {
     await this.carry(op, result, at, verdicts, evenStopped)
     if (result === undefined || result.status === 'rejected') return
+    if (op.op === 'delete')
+      await new PendingPullWrites(this.state, this.fs).retireInPlaceUpdate(op.file_id)
     // The feed can hand out what this answer replaced after it: a position kept back by a held
     // change, or put back to 0, reads the old events again.
     if (await this.state.byFileId(result.file_id))

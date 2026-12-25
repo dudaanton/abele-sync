@@ -2,19 +2,28 @@ import { AbeleError, normalisePath, validatePath, type ChangeItem } from '@abele
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
-import { freshFingerprintFile, type FileSystem } from './fs.js'
+import {
+  changedUnderRead,
+  freshFingerprintFile,
+  proveAgain,
+  pullFingerprintFile,
+  type FileSystem,
+} from './fs.js'
 import type { EngineClient } from './engineClient.js'
 import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
 import { checkCancellation } from './cancellation.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
-import { isFileFailure, type FileRetries } from './fileRetry.js'
+import { FileOperationError, isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import { runPeerRecovery } from './peerEffectQueue.js'
+import { pathOccupant } from './pathOccupant.js'
+import { EngineError } from './errors.js'
 
 interface Intent {
   sourceIdentity?: string
+  moveCompleted?: true
   heldOrder?: number
   retiring?: boolean
   seq?: number
@@ -35,6 +44,8 @@ interface Intent {
 export function decodePullIntent(raw: string, fileId: string): Intent {
   try {
     const value = JSON.parse(raw) as Intent
+    if (value?.moveCompleted !== undefined && value.moveCompleted !== true)
+      throw new Error('invalid move completion')
     if (
       value?.sourceIdentity !== undefined &&
       (typeof value.sourceIdentity !== 'string' ||
@@ -118,20 +129,15 @@ async function undoMove(
   if (from === null || (await fs.stat(from)) !== null || (await fs.stat(target)) === null)
     return true
   if (base === null) return false
-  if (fs.fileIdentity) {
-    if (sourceIdentity === undefined && !allowLegacy) return false
-    if (sourceIdentity !== undefined && (await fs.fileIdentity(target)) !== sourceIdentity)
-      return true
-  }
-  const { sha, size, mtime } = base
+  if (fs.fileIdentity && sourceIdentity === undefined && !allowLegacy) return false
   if (!(await authorize())) return false
   if (
     await fs.conditionalFile?.({
       path: target,
       expected: {
-        sha,
-        size,
-        mtime,
+        sha: base.sha,
+        size: base.size,
+        mtime: base.mtime,
         ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
       },
       effect: { kind: 'move', to: from },
@@ -139,16 +145,53 @@ async function undoMove(
   )
     return true
   const there = await fs.stat(target)
-  if (there === null || there.size !== size || there.mtime !== mtime) return true
-  if (sourceIdentity !== undefined && (await fs.fileIdentity?.(target)) !== sourceIdentity)
-    return true
-  return (await freshFingerprintFile(fs, target, sha256)).sha !== sha
+  if (there === null) return true
+  try {
+    // Equal bytes can go through normal rename pairing. Unequal bytes need
+    // the same provenance check as a save found at the start of recovery.
+    return (await proveAgain(() => pullFingerprintFile(fs, target, base, sha256))).sha === base.sha
+  } catch (error) {
+    if (changedUnderRead(error)) throw new FileOperationError(target, error)
+    throw error
+  }
 }
-/** Legacy intents use metadata-only recovery. Stage intents resume their authorized
- * immutable version before ordinary scanning, using the supplied streaming client.
- * Legacy recovery never installs,
- * overwrites, renames or removes a file. The established PullPlacer provenance check
- * requires this exact intent AND its still-current pre-write ledger base.
+/** Bind the proof to one complete snapshot; a retry must take a new snapshot. */
+async function proveMoveTarget(
+  fs: FileSystem,
+  path: string,
+  incoming: { sha: string; size: number },
+  base: { sha: string; size: number },
+  signal?: AbortSignal
+) {
+  return proveAgain(async () => {
+    const target = await fs.stat(path)
+    const changed = () => new EngineError('conflict', 'pull target changed during recovery proof')
+    if (target === null) throw changed()
+    const identity = await fs.fileIdentity?.(path)
+    let content
+    if (target.size === incoming.size && (await fs.verifiedInstallation?.(path, incoming))) {
+      content = incoming
+    } else if (target.size === base.size && (await fs.verifiedInstallation?.(path, base))) {
+      content = base
+    } else {
+      content = await freshFingerprintFile(fs, path, sha256, signal)
+    }
+    const after = await fs.stat(path)
+    if (
+      after === null ||
+      content.size !== target.size ||
+      target.size !== after.size ||
+      target.mtime !== after.mtime ||
+      target.ctime !== after.ctime ||
+      identity !== (await fs.fileIdentity?.(path))
+    )
+      throw changed()
+    return { target, identity, content }
+  })
+}
+
+/** Settle durable pull effects before scan can classify their missing source as a delete.
+ * Replay requires the exact intent, the current ledger base and applicable peer authority.
  */
 export async function recoverPendingPullWrites(
   fs: FileSystem,
@@ -219,16 +262,22 @@ export async function recoverPendingPullWrites(
       checkCancellation(opts.signal)
       if (!opts.retries || !(isFileFailure(error) || error instanceof ExternalStateError))
         throw error
-      await opts.retries.failed(path, 'recovery', error, error instanceof ExternalStateError)
-      for (const name of protectedPaths)
-        if (name !== path)
-          await opts.retries.failed(name, 'recovery', error, error instanceof ExternalStateError)
+      for (const name of new Set([path, ...protectedPaths]))
+        await opts.retries.failed(
+          name,
+          'recovery',
+          error,
+          error instanceof ExternalStateError,
+          state,
+          `pull-write:${fileId}`
+        )
     }
     try {
       const intent = decodePullIntent(raw, fileId)
       const placer = placerFor(intent.seq !== undefined)
       path = intent.wirePath
       protectedPaths.add(path)
+      protectedPaths.add(normalisePath(intent.target))
       if (opts.retries && !opts.retries.ready(path) && !opts.retries.retriesAtStart(path)) continue
       const change: ChangeItem = {
         seq: intent.seq ?? 1,
@@ -278,58 +327,113 @@ export async function recoverPendingPullWrites(
         for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
         continue
       }
+      const move = intent.from !== null && intent.base !== null
+      // An absent destination after a recorded move leaves either a local
+      // removal/rename or a completed recovery move back to the source.
+      if (
+        intent.moveCompleted &&
+        intent.from !== null &&
+        intent.base !== null &&
+        (await placer.pending.matching(change, entry)) !== null &&
+        (await fs.stat(intent.target)) === null
+      ) {
+        await placer.pending.retireDecision(change)
+        for (const name of [...protectedPaths, `pull-write:${fileId}`])
+          await opts.retries?.succeeded(name, 'recovery')
+        continue
+      }
+      const adopted = move && (await placer.adopt(change, entry, true))
       // Installation may have committed the ledger before retiring a formerly
       // held stage. Only unresolved refusals remain available to scan/push.
-      if (intent.heldOrder !== undefined) {
+      if (!adopted && intent.heldOrder !== undefined) {
         report.held.push(change)
         await placer.pending.retain(fileId, undefined, opts.log)
         for (const name of [...protectedPaths, `pull-write:${fileId}`])
           await opts.retries?.succeeded(name, 'recovery')
         continue
       }
-      if ((await placer.pending.matching(change, entry)) === null)
+      if (!adopted && (await placer.pending.matching(change, entry)) === null)
         throw new ExternalStateError('recovery-required')
-      // Legacy intents cannot distinguish a displaced file from an unrelated occupant.
+      let matchesOnlyBase = false
       if (
-        !peers &&
-        intent.sourceIdentity !== undefined &&
+        !adopted &&
         intent.from !== null &&
         intent.base !== null &&
-        fs.conditionalFile &&
-        (await fs.stat(intent.from)) === null &&
-        (await state.get(intent.target)) === null
+        (await pathOccupant(fs, state, intent.target, fileId)) === null
       ) {
-        const target = await fs.stat(intent.target)
-        if (target !== null) {
-          const identity = await fs.fileIdentity?.(intent.target)
-          const content = await freshFingerprintFile(fs, intent.target, sha256, opts.signal)
+        if ((await fs.stat(intent.target)) !== null) {
+          let proven
+          try {
+            proven = await proveMoveTarget(
+              fs,
+              intent.target,
+              { sha: intent.sha!, size: intent.size! },
+              intent.base,
+              opts.signal
+            )
+          } catch (error) {
+            if (!changedUnderRead(error) && !(error instanceof EngineError && error.code === 'io'))
+              throw error
+            report.held.push(change)
+            if (opts.retries) throw new FileOperationError(intent.target, error)
+            continue
+          }
+          const { target, identity, content } = proven
+          matchesOnlyBase = content.sha === intent.base.sha && content.sha !== intent.sha
+          // A copy with exactly the old base's bytes is equivalent to that base.
           if (content.sha !== intent.base.sha && content.sha !== intent.sha) {
+            const sourceMissing = (await fs.stat(intent.from)) === null
+            // On a checked host, a completed move plus matching size and mtime
+            // lets recovery return the current bytes to the tracked name intact.
+            const movedByPull = fs.fileIdentity
+              ? identity != null && identity === intent.sourceIdentity
+              : intent.moveCompleted === true &&
+                target.size === intent.base.size &&
+                target.mtime === intent.base.mtime
+            if (sourceMissing && !movedByPull) {
+              report.held.push(change)
+              if (opts.retries) throw new ExternalStateError('recovery-required')
+              continue
+            }
             // The unfinished pull displaced the tracked name. Return the local
             // bytes to it before the scan can mistake that absence for a deletion.
-            if (
-              !(await fs.conditionalFile({
-                path: intent.target,
-                expected: {
-                  ...content,
-                  mtime: target.mtime,
-                  ...(identity == null ? {} : { identity }),
-                },
-                effect: { kind: 'move', to: intent.from },
-              }))
-            )
-              throw new ExternalStateError('recovery-required')
+            if (sourceMissing) {
+              const occupant = await pathOccupant(fs, state, intent.from, fileId)
+              if (
+                (occupant !== null && occupant.fileId !== fileId) ||
+                !(await peerAuthority()) ||
+                !fs.conditionalFile ||
+                !(await placer.pending.markMoveCompleted(change, entry))
+              )
+                throw new ExternalStateError('recovery-required')
+              if (
+                !(await fs.conditionalFile({
+                  path: intent.target,
+                  expected: {
+                    ...content,
+                    mtime: target.mtime,
+                    ...(identity == null ? {} : { identity }),
+                  },
+                  effect: { kind: 'move', to: intent.from },
+                }))
+              )
+                throw new FileOperationError(
+                  intent.target,
+                  new EngineError('conflict', 'pull paths changed before recovery move')
+                )
+            }
             await placer.pending.retireDecision(change)
             await opts.retries?.succeeded(path, 'recovery')
             await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
+            for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
             continue
           }
         }
       }
-      if (await peerAuthority()) {
-        await placer.adopt(change, entry)
-        // Retire the acknowledged alias before deciding whether to replay.
-        await placer.pending.flushCleanup()
-      }
+      if (!adopted && !matchesOnlyBase) await placer.adopt(change, entry)
+      // Adoption may have settled the ledger and discarded the stage. Retire
+      // its acknowledged alias before deciding whether installation needs replay.
+      await placer.pending.flushCleanup()
       const finish = async () => {
         await placer.pending.flushCleanup()
         const remaining = await state.getMeta?.(`pull-write:${fileId}`)

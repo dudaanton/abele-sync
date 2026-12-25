@@ -372,6 +372,13 @@ export class MemoryFileSystem implements FileSystem {
     this.files.set(this.fold(to), { ...entry, path: to })
   }
 
+  /** Model an editor changing the bytes of an existing object without replacing it. */
+  editInPlace(path: string, bytes: Uint8Array, mtime: number): void {
+    const entry = this.files.get(this.fold(path))
+    if (!entry) throw new EngineError('io', `no such file: ${path}`)
+    this.files.set(this.fold(path), { ...entry, bytes: bytes.slice(), mtime })
+  }
+
   async remove(path: string): Promise<void> {
     this.files.delete(this.fold(path))
   }

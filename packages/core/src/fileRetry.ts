@@ -214,6 +214,10 @@ export class FileRetries {
     const row = this.rows.get(path)
     return row !== undefined && (!phase || row.phase === phase)
   }
+  hasPullRecovery(path: string): boolean {
+    const row = this.rows.get(path)
+    return row?.phase === 'recovery' && row.owner?.startsWith('pull-write:') === true
+  }
   /**
    * Whether a recovery that used up its attempts gets one more. Each start asks once: what stood
    * in the way may be gone, or be something this build knows how to settle.

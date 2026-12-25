@@ -1332,6 +1332,10 @@ export class Puller {
     attempt: TakeAttempt
   ): Promise<void> {
     const entry = await this.state.byFileId(change.file_id)
+    if (entry && this.opts.retries?.hasPullRecovery(entry.wirePath)) {
+      attempt.held = true
+      return
+    }
     if (await olderPull(this.state, change, entry)) {
       attempt.report.skipped++
       return

@@ -180,7 +180,11 @@ export class PullPlacer {
    * The intent must name this exact version and the still-current pre-write ledger entry,
    * and the host must prove publication by a stage, a receipt, or the moved source's identity.
    */
-  async adopt(change: ChangeItem, entry: StateEntry | null): Promise<boolean> {
+  async adopt(
+    change: ChangeItem,
+    entry: StateEntry | null,
+    evidenceOnly = false
+  ): Promise<boolean> {
     if (await this.refusal(change, entry)) return false
     if (change.op === 'delete' || change.sha === null) return false
     if ((await this.paths(change.path)).blocked(change.path)) return false
@@ -196,7 +200,7 @@ export class PullPlacer {
       return false
     }
     const notWritten = async (): Promise<false> => {
-      if (pending.stageId !== undefined) return false
+      if (evidenceOnly || pending.stageId !== undefined) return false
       if (
         this.opts.peerPublications &&
         unreceiptedMove &&
@@ -239,6 +243,7 @@ export class PullPlacer {
     } catch (error) {
       if (!stageMissing(error)) throw error
     }
+    if (evidenceOnly && (!installed || have.size !== change.size)) return false
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
     const fingerprint =
@@ -940,6 +945,7 @@ export class PullPlacer {
       // What the file will be once this is done: as it was, or exactly what gets written.
       let wrote: { size: number; mtime: number }
       let placed: FileInfo | null = null
+      let moveCompleted = pending?.moveCompleted
       let moved = movedBase
       let sourceIdentity = movedBase ? pending?.sourceIdentity : undefined
       const refuse = async (writeRefused = false): Promise<false> => {
@@ -963,7 +969,8 @@ export class PullPlacer {
             sourceRecreationKey(change.file_id),
             JSON.stringify({ base: entry, target })
           )
-        await this.pending.clear(change.file_id)
+        if (!moveCompleted || (from !== null && (await this.fs.stat(from)) !== null))
+          await this.pending.clear(change.file_id)
         return false
       }
       checkCancellation(this.opts.signal)
@@ -1007,6 +1014,8 @@ export class PullPlacer {
             return false
           }
           moved = true
+          moveCompleted = true
+          if (!(await this.pending.markMoveCompleted(change, entry))) return false
         }
         // A host move can yield while an editor saves at the destination, including
         // when the remote version carries the old bytes and no replacement is planned.
@@ -1048,7 +1057,8 @@ export class PullPlacer {
               from,
               undefined,
               receipt,
-              sourceIdentity
+              sourceIdentity,
+              moveCompleted
             )
           this.opts.expected.expect(target, sha)
           if (
@@ -1180,13 +1190,23 @@ export class PullPlacer {
           from,
           undefined,
           undefined,
-          sourceIdentity
+          sourceIdentity,
+          pending?.moveCompleted
         )
     }
     const recordStage = (id: string) =>
       privateStage
         ? this.state.setMeta?.('pull-private:' + id, '1')
-        : this.pending.prepare(change, entry, target, from, id, undefined, sourceIdentity)
+        : this.pending.prepare(
+            change,
+            entry,
+            target,
+            from,
+            id,
+            undefined,
+            sourceIdentity,
+            pending?.moveCompleted
+          )
     const allocate = () =>
       this.fs.beginAtomicWrite!(target, change.mtime ?? 0, base, async (id) => {
         await recordStage(id)
@@ -1295,6 +1315,8 @@ export class PullPlacer {
         )
           throw new EngineError('conflict', 'pull source changed before move')
         moved = from !== null && beforeFrom !== null
+        if (moved && !(await this.pending.markMoveCompleted(change, entry)))
+          throw new EngineError('conflict', 'pull move intent changed before installation')
         this.opts.expected.expect(target, sha)
       }
       const remember = async () =>
@@ -1326,6 +1348,11 @@ export class PullPlacer {
               entry !== null &&
               sourceIdentity !== undefined &&
               (await this.restoreOrFindRecreatedSource(change, entry, from, target, sourceIdentity))
+            if (moved && from !== null && (await this.fs.stat(from)) === null) {
+              this.opts.expected.clear(target)
+              this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
+              return false
+            }
             if (claimed) {
               claimed = !(await transact(this.state, async (tx) => {
                 const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
@@ -1374,6 +1401,10 @@ export class PullPlacer {
       if (privateStage) throw error
       if (!this.inTheWay(error)) throw error
       await this.settlement()
+      if (moved && from !== null && (await this.fs.stat(from)) === null) {
+        this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
+        return false
+      }
       if (
         from !== null &&
         entry !== null &&

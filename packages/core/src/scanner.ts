@@ -444,6 +444,16 @@ async function pairRenames(
   return moves
 }
 
+function holdsInferredDelete(raw: string | null | undefined): boolean {
+  if (raw == null) return false
+  try {
+    return JSON.parse(raw)?.from !== null
+  } catch {
+    // A damaged record may still belong to an unfinished move.
+    return true
+  }
+}
+
 /**
  * Read the vault and say what to commit.
  *
@@ -917,7 +927,8 @@ export async function scan(
       !unreadCandidate &&
       !unresolvedRename(entry) &&
       !held.has(entry) &&
-      !doubted.has(entry.size)
+      !doubted.has(entry.size) &&
+      !holdsInferredDelete(await state.getMeta?.(`pull-write:${entry.fileId}`))
     ) {
       const op = opOf(entry, undefined)
       ops.push(op)

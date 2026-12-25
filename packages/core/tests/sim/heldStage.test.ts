@@ -4,13 +4,73 @@ import {
   EngineError,
   ExpectedWrites,
   peerEffectQueue,
+  recoverPendingPullWrites,
+  scan,
   sha256,
+  SyncEngine,
+  V2EngineClient,
+  selectiveDefaults,
   type EngineClient,
 } from '../../src/index.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { EpochError, SimScheduler } from './scheduler.js'
+import { simServer } from './server.js'
+import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
+
+it('sends a local deletion through a held in-place stage and cleans up the stage', async () => {
+  const scheduler = new SimScheduler(1)
+  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+  const fs = new MemoryStreamingFS(scheduler)
+  const state = new DurableStateStore(scheduler)
+  const client = new V2EngineClient(server.token, { fetch: server.fetch })
+  const engine = new SyncEngine({
+    client,
+    fs,
+    state,
+    selective: selectiveDefaults(),
+    deleteGuard: false,
+  })
+  const remote = new V2SyncClient(server.token, server.fetch)
+  try {
+    const bytes = Buffer.from('tracked bytes')
+    const upload = await remote.upload(bytes)
+    await remote.commit([{ op: 'create', path: 'a.bin', ...upload, mtime: 1 }])
+    await engine.sync()
+    const base = (await state.get('a.bin'))!
+    const stage = await fs.beginAtomicWrite('a.bin', base.mtime, base)
+    await stage.append(0, bytes)
+    await stage.seal(base)
+    const key = `pull-write:${base.fileId}`
+    await state.setMeta(
+      key,
+      JSON.stringify({
+        fileId: base.fileId,
+        versionId: 'unpublished-update',
+        wirePath: base.wirePath,
+        target: base.path,
+        from: null,
+        base,
+        sha: base.sha,
+        size: base.size,
+        mtime: base.mtime,
+        stageId: stage.id,
+        heldOrder: 1,
+      })
+    )
+    await fs.remove('a.bin')
+    await engine.sync()
+    expect((await remote.manifest()).items).toEqual([])
+    expect(await fs.stat('a.bin')).toBeNull()
+    await engine.sync()
+    expect(await state.getMeta(key)).toBeNull()
+    expect(fs.stages.size).toBe(0)
+  } finally {
+    await engine.stop()
+    await server.close()
+  }
+})
 
 it.each([
   ['streaming', 'none'],
@@ -100,7 +160,6 @@ it.each([
     }
   )
   expect(report.held).toHaveLength(1)
-  expect(await state.getMeta('pull-write:f')).toBeNull()
   if (save === 'source') {
     expect(await fs.read('from.bin')).toEqual(saved)
     expect(await fs.read('to.bin')).toEqual(base)
@@ -108,10 +167,18 @@ it.each([
   } else if (save === 'target') {
     expect(await fs.stat('from.bin')).toBeNull()
     expect(await fs.read('to.bin')).toEqual(saved)
+    expect(await state.getMeta('pull-write:f')).not.toBeNull()
+    const result = await scan(fs, state, { excluded: () => false })
+    expect(result.ops.filter((op) => op.op === 'delete')).toEqual([])
+    await fs.writeAtomic('from.bin', base, 1)
+    await recoverPendingPullWrites(fs, state, ['f'])
+    expect(await fs.read('from.bin')).toEqual(base)
+    expect(await fs.read('to.bin')).toEqual(saved)
   } else {
     expect(await fs.read('from.bin')).toEqual(base)
     expect(await fs.stat('to.bin')).toBeNull()
   }
+  expect(await state.getMeta('pull-write:f')).toBeNull()
   expect(fs.stages.size).toBe(0)
 })
 

@@ -115,6 +115,10 @@ export class MemoryStreamingFS {
     await this.point('remove')
     await this.disk.fs.remove(path)
   }
+  async editInPlace(path: string, bytes: Uint8Array, mtime: number) {
+    await this.point('editInPlace')
+    this.disk.fs.editInPlace(path, bytes, mtime)
+  }
   async move(from: string, to: string) {
     await this.point('move')
     await this.disk.fs.move(from, to)

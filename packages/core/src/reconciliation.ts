@@ -869,6 +869,10 @@ export async function reconciliationScan(
         (one) =>
           refusedName(one.path) === null &&
           !twins.has(one.path) &&
+          !(
+            one.reason === 'waiting for file retry' &&
+            retries?.hasPullRecovery(one.path.normalize('NFC'))
+          ) &&
           !copying.has(one.path.normalize('NFC'))
       )
     : []

@@ -8,7 +8,7 @@ import { recoverPullEvictions } from '../../src/pullEvictions.js'
 import { pull } from '../../src/puller.js'
 import type { EngineClient } from '../../src/engineClient.js'
 
-async function fixture(intent = true, live = false, retiring = false) {
+async function fixture(intent = true, live = false, retiring = false, move = false) {
   const fs = new MemoryFileSystem(),
     state = new MemoryStateStore()
   const bytes = new Uint8Array([1, 2, 3]),
@@ -26,9 +26,9 @@ async function fixture(intent = true, live = false, retiring = false) {
     seq: 2,
     file_id: 'f',
     version_id: 'v2',
-    path: entry.path,
-    prev_path: null,
-    op: 'modify',
+    path: move ? 'held/b.bin' : entry.path,
+    prev_path: move ? entry.path : null,
+    op: move ? 'move' : 'modify',
     kind: 'attachment',
     sha,
     size: 3,
@@ -39,7 +39,8 @@ async function fixture(intent = true, live = false, retiring = false) {
   await fs.writeAtomic(entry.path, bytes, 1)
   await state.put(entry)
   const pending = new PendingPullWrites(state, fs)
-  if (intent) await pending.prepare(change, entry, entry.path, null, 'stage', 'receipt')
+  if (intent)
+    await pending.prepare(change, entry, change.path, change.prev_path, 'stage', 'receipt')
   if (retiring)
     await state.setMeta(
       'pull-write:f',
@@ -116,10 +117,12 @@ const placerEffects = {
 >
 const pendingEffects = {
   prepare: true,
+  markMoveCompleted: true,
   settled: true,
   clear: true,
   superseded: true,
   retireDecision: true,
+  retireInPlaceUpdate: true,
   retireDecisions: true,
   finishRetirement: true,
   recoverRetirement: true,
@@ -143,6 +146,7 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   adoptExisting: (f) => f.placer.adoptExisting(f.change, f.entry),
   settled: (f) => f.placer.settled(f.change),
   edited: (f) => f.placer.edited(f.entry),
+  markMoveCompleted: (f) => f.pending.markMoveCompleted(f.change, f.entry),
   prepare: (f) => f.pending.prepare(f.change, f.entry, f.entry.path, null),
   pendingSettled: (f) =>
     f.pending.settled(f.change, async () => {
@@ -151,6 +155,7 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   clear: (f) => f.pending.clear('f'),
   superseded: (f) => f.pending.superseded({ ...f.change, version_id: 'v3', seq: 3 }),
   retireDecision: (f) => f.pending.retireDecision(f.change),
+  retireInPlaceUpdate: (f) => f.pending.retireInPlaceUpdate(f.change.file_id),
   retireDecisions: (f) => f.pending.retireDecisions([f.change]),
   finishRetirement: (f) => f.pending.finishRetirement(f.change),
   recoverRetirement: async (f) =>
@@ -183,7 +188,8 @@ it.each(Object.keys(entries).flatMap((name) => [false, true].map((live) => ({ na
     const f = await fixture(
       name !== 'adoptExisting',
       live,
-      name === 'finishRetirement' || name === 'recoverRetirement'
+      name === 'finishRetirement' || name === 'recoverRetirement',
+      name === 'markMoveCompleted'
     )
     expect(await f.placer.refusal(f.change, f.entry)).toBeTruthy()
     await entries[name]!(f)
