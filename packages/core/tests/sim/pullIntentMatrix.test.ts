@@ -25,17 +25,19 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const recreatedSourceCells = (['buffered', 'streamed'] as const).map(
-  (mode) =>
-    ({
-      intent: 'rename',
-      mode,
-      event: 'unchanged',
-      local: 'recreate source equal',
-      checkpoint: 'install',
-      large: false,
-      extra: null,
-    }) as const
+const sourceRecoveryCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
+  (['recreate source equal', 'exclude both paths'] as const).map(
+    (local) =>
+      ({
+        intent: 'rename',
+        mode,
+        event: 'unchanged',
+        local,
+        checkpoint: 'install',
+        large: false,
+        extra: null,
+      }) as const
+  )
 )
 const installationCells = (
   ['update', 'move', 'create', 'removal', 'rename', 'installed update', 'eviction'] as const
@@ -154,7 +156,7 @@ const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
 )
 
 const cells = [
-  ...recreatedSourceCells,
+  ...sourceRecoveryCells,
   ...installationCells,
   ...[
     ...moveCheckpoints,
@@ -271,7 +273,9 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const scheduler = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       const remote = new V2SyncClient(server.token, server.fetch)
-      const directory = peer?.action === 'depart' ? 'Shared/' : ''
+      const excludeBoth = local === 'exclude both paths'
+      const directory = excludeBoth ? 'Private/' : peer?.action === 'depart' ? 'Shared/' : ''
+      const settings = selectiveDefaults()
       const path = directory + 'file.bin'
       const beforeMove = local === 'recreate before move'
       const movesSource = intent === 'move' || intent === 'rename'
@@ -396,7 +400,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           prefetchBytes:
             mode === 'buffered' || (intent === 'rename' && scheduler.epoch === 0) ? 64 : 0,
           ...(peer || recoveryCut ? { now: () => scheduler.time } : {}),
-          selective: selectiveDefaults(),
+          selective: settings,
           deleteGuard: false,
           peerPublications,
         })
@@ -408,7 +412,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           if (result?.status !== 'applied') throw new Error(`remote ${op.op} failed`)
           return result
         }
-        if (directory) {
+        if (directory && !excludeBoth) {
           const scope = await commit({ op: 'mkdir', path: 'Shared' })
           peerToken = (await remote.share(scope.file_id)).token
           await engine.stop()
@@ -514,7 +518,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             if (applied && effect && peer.cut === `after ${effect}`) crash()
             return applied
           }
-          if (moving && beforeMove) crash()
+          if (moving && (beforeMove || excludeBoth)) crash()
           if (
             bufferedInstall &&
             intent !== 'installed update' &&
@@ -647,6 +651,20 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         fs = fs.reopen()
         state = state.reopen()
         const key = `pull-write:${id}`
+        if (excludeBoth) {
+          expect(await fs.read(path)).toEqual(bytes(base))
+          expect(await fs.stat(target)).toBeNull()
+          expect(await state.getMeta(key)).not.toBeNull()
+          settings.excludedFolders.push('Private')
+          engine = open()
+          await engine.sync()
+          expect(await fs.read(path)).toEqual(bytes(base))
+          expect(await fs.stat(target)).toBeNull()
+          expect(await state.getMeta(key)).toBeNull()
+          expect(await currentHeadOwners(state)).toEqual(new Map())
+          expect(sent).toEqual([])
+          return
+        }
         if (recoveryCut) {
           expect(await fs.stat(path)).toBeNull()
           expect(await fs.read(target)).toEqual(bytes(base))

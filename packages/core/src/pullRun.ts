@@ -1046,9 +1046,14 @@ export class Puller {
           if (record && record.revision !== revision) return
           const row = selected.get(id)
           const entry = await tx.byFileId(id)
-          if (row ? entry?.versionId !== row.version_id : entry !== null) return
+          const excludedHead = row && this.opts.filter.excluded(row.path, row.size)
+          const settledExclusion =
+            excludedHead && (!entry || this.opts.filter.excluded(entry.path, entry.size))
+          if (!settledExclusion && (row ? entry?.versionId !== row.version_id : entry !== null))
+            return
           if (
             row &&
+            !settledExclusion &&
             (!entry || entry.wirePath !== row.path || (await this.fs.stat(entry.path)) === null)
           )
             return
@@ -1057,7 +1062,11 @@ export class Puller {
             const info = await this.fs.stat(path)
             if (!info) continue
             // A completed departure leaves excluded public bytes in place.
-            if (!row && this.opts.filter.excluded(path.normalize('NFC'), info.size)) continue
+            if (
+              (!row || excludedHead) &&
+              this.opts.filter.excluded(path.normalize('NFC'), info.size)
+            )
+              continue
             // A separately published identity can own this path after the
             // original intent settles at the current head.
             const occupant = await tx.get(path)
@@ -2250,7 +2259,11 @@ export class Puller {
     if ((await this.placer.pending.retireDecision(change)).held.length) return true
     // A move the entry already stands at is this device's own coming back — a copy kept here
     // under a head over the cap, moved here — not a file leaving the synced set.
-    if (entry === null || entry.wirePath === change.path) {
+    if (
+      entry === null ||
+      entry.wirePath === change.path ||
+      this.opts.filter.excluded(entry.path, entry.size)
+    ) {
       this.report.skipped++
       return false
     }
