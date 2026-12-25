@@ -1,4 +1,4 @@
-import { lookupReconciliation } from '../../src/pullReconciliation.js'
+import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 import { v2Failures } from './recoveryKnownFailures.js'
 import { EAGER_READ_CAP } from '../../src/fs.js'
 import { expect, it } from 'vitest'
@@ -239,6 +239,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
+  // These 20 create cells exercise the handoff and current body placement
+  // through V2, including withdrawal of the intent's historical body.
+  const recoverCreateFromHead =
+    intent === 'create' && !peer && !extra && (event === 'update' || event === 'withdrawal')
   const run = known ? it.fails : it
   run(
     known ? `${cell} [BUG: ${known}]` : cell,
@@ -1170,6 +1174,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
             : 1);
           restart++
         ) {
+          if (recoverCreateFromHead)
+            await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
+              currentHeadConnection: 'A',
+            })
           engine = open()
           let held = 0
           for (let round = 0; round < (restart === 0 ? 4 : 1); round++) {
@@ -1201,6 +1209,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           }
           expect(held).toBe(0)
           expect(await state.metadataKeys('pull-write:')).toEqual([])
+          if (recoverCreateFromHead) {
+            expect(await currentHeadOwners(state)).toEqual(new Map())
+            expect(withdrawalObserved).toBe(false)
+          }
           if (intent === 'removal' || intent === 'eviction')
             expect(await state.metadataKeys('removal-decision:')).toEqual([])
           if (intent === 'eviction') expect(await state.metadataKeys('pull-evict:')).toEqual([])
