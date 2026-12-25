@@ -150,12 +150,14 @@ async function story(
     if (!row || row.kind === 'directory') throw new Error('test head missing')
     return row
   }
+  const commitRemote = async (ops: CommitOp[]) => {
+    const reply = await remote.commit(ops)
+    expect(reply.results.map((result) => result.status)).toEqual(ops.map(() => 'applied'))
+    return reply
+  }
   const move = async (id: string, to_path: string) => {
     const { version_id } = await head(id)
-    const { results } = await remote.commit([
-      { op: 'move', file_id: id, base_version_id: version_id, to_path },
-    ])
-    expect(results[0]?.status).toBe('applied')
+    await commitRemote([{ op: 'move', file_id: id, base_version_id: version_id, to_path }])
   }
 
   const recreations = new Map<string, Uint8Array>()
@@ -172,7 +174,7 @@ async function story(
     await sync(1 - (scenario % 2))
 
     const current = await head(old.file_id)
-    await remote.commit([
+    await commitRemote([
       {
         op: 'modify',
         file_id: old.file_id,
@@ -184,7 +186,7 @@ async function story(
     let replacement: Awaited<ReturnType<typeof create>> | undefined
     duringDownload = async () => {
       const current = await head(old.file_id)
-      await remote.commit([
+      await commitRemote([
         { op: 'delete', file_id: old.file_id, base_version_id: current.version_id },
       ])
       replacement = await create('x.bin', 'new')
@@ -235,7 +237,7 @@ async function story(
     }
     const destination = scenario % 3 === 0 ? 'new-name.bin' : 'moved.bin'
     const edited = await head(newer.file_id)
-    await remote.commit([
+    await commitRemote([
       {
         op: 'move',
         file_id: edited.file_id,
@@ -264,10 +266,10 @@ async function story(
       const reuse = length === 3 && scenario % 3 !== 1
       if (edit) {
         const file = await head(members.find((id) => id !== newer.file_id)!)
-        await remote.commit([
+        await commitRemote([
           {
             op: 'modify',
-            file_id: left.file_id,
+            file_id: file.file_id,
             base_version_id: file.version_id,
             ...(await remote.upload(Buffer.from('remote cycle edit'))),
             mtime: 3000,
@@ -294,7 +296,7 @@ async function story(
       expect(await remote.manifest()).toEqual(expected)
       if (temporary) {
         const file = await head(temporary.file_id)
-        await remote.commit([
+        await commitRemote([
           { op: 'delete', file_id: file.file_id, base_version_id: file.version_id },
         ])
         await sync(scenario % 2)
@@ -336,7 +338,7 @@ async function story(
         file_id: current.file_id,
         base_version_id: current.version_id,
       }
-      if (remoteOnly) await remote.commit([deletion])
+      if (remoteOnly) await commitRemote([deletion])
       else {
         await fs.remove(current.path)
         allowed.push(deletion)
@@ -374,7 +376,7 @@ async function story(
     // between stories. Each new pair joins at a fresh manifest fence.
     const active = (await remote.manifest()).items
     if (active.length)
-      await remote.commit(
+      await commitRemote(
         active.map((item) => ({
           op: 'delete',
           file_id: item.file_id,
