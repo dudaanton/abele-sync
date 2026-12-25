@@ -357,6 +357,7 @@ export class SyncCycle {
       )
       await recoverRemovals(fs, state, {
         ...this.ctx.opts.removalRetention,
+        currentHead: client,
         peerPublications: recoveryPeers,
         log,
         signal: this.ctx.signal?.(),

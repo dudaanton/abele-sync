@@ -16,7 +16,6 @@ import {
   selectiveDefaults,
 } from '../../src/index.js'
 import { PullPlacer } from '../../src/pullPlace.js'
-import { recoverRemovals } from '../../src/removalRetention.js'
 import { sha256 } from '../../src/hash.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler } from './scheduler.js'
@@ -1235,22 +1234,33 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             : 1);
           restart++
         ) {
-          if (!extra && intent === 'removal') {
-            const client = makeClient(peerToken)
-            await client.prepare(fs, state)
-            await recoverRemovals(fs, state, { currentHead: client })
-          }
           if (recoverFromHead)
             await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
               currentHeadConnection: 'A',
               currentHeadMoves: true,
             })
+          const restoredCaptures: string[] = []
+          if (intent === 'removal' && event === 'delete' && local === 'nothing') {
+            const apply = fs.conditionalFile.bind(fs)
+            fs.conditionalFile = async (op) => {
+              const applied = await apply(op)
+              if (
+                applied &&
+                op.path.startsWith('.abele-sync/retained-removals/') &&
+                op.effect.kind === 'move' &&
+                op.effect.to === path
+              )
+                restoredCaptures.push(op.path)
+              return applied
+            }
+          }
           engine = open()
           let held = 0
           for (let round = 0; round < (restart === 0 ? 4 : 1); round++) {
             const report = await engine.sync()
             held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
           }
+          expect(restoredCaptures).toEqual([])
           const manifest = await remote.manifest()
           expect(
             sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
