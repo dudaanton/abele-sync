@@ -612,9 +612,6 @@ export class SyncCycle {
       (earlyPull !== null || (first.applied === 0 && replayed === null && !reconciling))
         ? inspection.found
         : undefined
-    const verifyPaths = await work.set(
-      chain(observed === undefined ? inspection.found.dirty : [], reported)
-    )
     // Deletes that wait for the person, and what the server refused a moment ago.
     const waiting = await work.set(
       chain(
@@ -629,13 +626,17 @@ export class SyncCycle {
     const { filter: currentFilter, peers } = await this.scanWork(() =>
       peerScanFilter(this.ctx.opts.peerPublications, scanningFs, state, this.scanFilter, scheduling)
     )
+    const known = peers?.changed || peers?.blocked.size ? undefined : observed
+    const verifyPaths = await work.set(
+      chain(known === undefined ? inspection.found.dirty : [], reported)
+    )
     const found = await this.scanWork(() =>
       scan(scanningFs, state, currentFilter, {
         yieldTask: this.ctx.opts.yieldTask,
         retries: this.retries,
         signal: this.ctx.signal?.(),
         persistHints: true,
-        known: peers?.changed || peers?.blocked.size ? undefined : observed,
+        known,
         log,
         previous,
         withheld,
