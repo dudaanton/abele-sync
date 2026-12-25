@@ -4,6 +4,7 @@ import {
   lookupReconciliation,
   reconciliationById,
   type ReconciliationLookup,
+  type ReconciliationRecord,
 } from './pullReconciliation.js'
 import { caseKey, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import type { FileInfo, FileSystem } from './fs.js'
@@ -465,6 +466,25 @@ export async function peerScanFilter(
         : filter,
     peers,
   }
+}
+
+/** The receiving ledger already owns the exact installation named by the claim. */
+export async function isAdoptedPeerMove(
+  fs: FileSystem,
+  state: StateStore,
+  record: ReconciliationRecord
+): Promise<boolean> {
+  if (!record.baseline || !record.incoming || record.paths[0] === record.baseline.path) return false
+  if (!record.artifacts.some(({ kind }) => kind === 'receipt' || kind === 'stage')) return false
+  const entry = await state.byFileId(record.fileId)
+  return (
+    entry !== null &&
+    entry.path === record.paths[0] &&
+    entry.versionId === record.incoming.versionId &&
+    entry.sha === record.incoming.sha &&
+    entry.size === record.incoming.size &&
+    (await fs.stat(record.baseline.path)) === null
+  )
 }
 
 /** Current physical ownership is independent of the consumer's feed position.

@@ -9,6 +9,7 @@ import {
   writeReconciliation,
 } from './pullReconciliation.js'
 import {
+  isAdoptedPeerMove,
   PeerBaselines,
   peerOwnershipAllowed,
   peerPullAllowed,
@@ -279,6 +280,7 @@ export class Puller {
     target: string
     replacing: boolean
     beforeCapture: boolean
+    adoptedMove?: boolean
     installation?: { sha: string; receipt: string }
   } | null = null
   private recoveryOwners = new Map<string, string>()
@@ -324,6 +326,8 @@ export class Puller {
               this.peerCapturePlacement?.fileId === record.fileId &&
               this.peerCapturePlacement.revision === record.revision &&
               record.generation === (await generationOf(this.state)) &&
+              (!this.peerCapturePlacement.adoptedMove ||
+                (await isAdoptedPeerMove(this.fs, this.state, record))) &&
               (!this.peerCapturePlacement.installation ||
                 (record.baseline &&
                   (await this.fs.stat(record.baseline.path)) === null &&
@@ -340,6 +344,7 @@ export class Puller {
               (!this.peerCapturePlacement.replacing ||
                 !(await this.state.byFileId(record.fileId))) &&
               (this.peerCapturePlacement.replacing ||
+                this.peerCapturePlacement.adoptedMove ||
                 record.paths[0] === this.peerCapturePlacement.target ||
                 (record.paths[0] !== undefined && (await this.fs.stat(record.paths[0])) === null))
               ? { status: 'none' }
@@ -443,6 +448,7 @@ export class Puller {
     for (const change of this.heldFiles.values()) {
       if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
       if (await this.peerMoveInstallation(change)) selected.add(change.file_id)
+      if (await this.adoptedMoveRevision(change.file_id)) selected.add(change.file_id)
       const predecessor = await this.replacementCapture(change)
       if (predecessor) {
         selected.add(predecessor.fileId)
@@ -508,6 +514,18 @@ export class Puller {
     )
       return null
     return record
+  }
+
+  private async adoptedMoveRevision(id: string, generation?: string | null) {
+    const lookup = await this.opts.peerPublications?.lookupReconciliation?.({ fileId: id })
+    if (lookup?.status !== 'unresolved' || lookup.records.length !== 1) return null
+    const [record] = lookup.records
+    return record &&
+      record.generation ===
+        (generation === undefined ? await generationOf(this.state) : generation) &&
+      (await isAdoptedPeerMove(this.fs, this.state, record))
+      ? record.revision
+      : null
   }
 
   private async peerCaptureRevision(change: ChangeItem, generation?: string | null) {
@@ -588,9 +606,15 @@ export class Puller {
     this.report.currentHeadAbsent = [...ids].filter((id) => !selected.has(id))
     const items = [...selected.values()]
     const changes: ChangeItem[] = []
-    const captures: { change: ChangeItem; fileId: string; revision: string }[] = []
+    const captures: { change: ChangeItem; fileId: string; revision: string; adoptedMove?: true }[] =
+      []
     for (const row of items) {
       const change = asCreate(row)
+      const adopted = await this.adoptedMoveRevision(change.file_id, generation)
+      if (adopted) {
+        captures.push({ change, fileId: change.file_id, revision: adopted, adoptedMove: true })
+        continue
+      }
       const installation = await this.peerMoveInstallation(change, generation)
       if (installation) {
         this.peerCapturePlacement = {
@@ -639,6 +663,11 @@ export class Puller {
       // The sequenced deletion can finish an empty peer allocation through
       // ordinary conditional capture. Process it before any replacement.
       if (entry && held?.change.op === 'delete' && held.change.seq > 0 && held.change.seq <= head) {
+        const adopted = await this.adoptedMoveRevision(id, generation)
+        if (adopted) {
+          captures.push({ change: held.change, fileId: id, revision: adopted, adoptedMove: true })
+          continue
+        }
         const revision = await this.peerCaptureRevision(held.change, generation)
         if (
           revision &&
@@ -690,7 +719,7 @@ export class Puller {
     this.currentHeadPlacement = true
     try {
       if (changes.length) await this.page(changes)
-      for (const { change, fileId, revision } of captures) {
+      for (const { change, fileId, revision, adoptedMove } of captures) {
         if (
           fileId !== change.file_id &&
           ((await this.state.byFileId(fileId)) ||
@@ -705,7 +734,8 @@ export class Puller {
           revision,
           target: change.path,
           replacing: fileId !== change.file_id,
-          beforeCapture: fileId === change.file_id && change.op === 'delete',
+          beforeCapture: !adoptedMove && fileId === change.file_id && change.op === 'delete',
+          adoptedMove,
         }
         try {
           await this.page([change])

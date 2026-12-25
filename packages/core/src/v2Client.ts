@@ -1,6 +1,7 @@
 import { readCurrentHeads } from './currentHeadInventory.js'
 import { expiredManifestCursor } from './continuation.js'
 import {
+  isAdoptedPeerMove,
   peerOwnershipAllowed,
   publishPeerSettlement,
   type PeerPublications,
@@ -621,7 +622,7 @@ export class V2EngineClient implements EngineClient {
         lookup.status === 'unresolved' && lookup.records.length === 1
           ? lookup.records[0]
           : undefined
-      if (
+      const replacement =
         capture &&
         capture.fileId !== base.fileId &&
         capture.generation === row.generation &&
@@ -629,7 +630,11 @@ export class V2EngineClient implements EngineClient {
         capture.paths[0] === base.path &&
         capture.artifacts.some((artifact) => artifact.kind === 'capture') &&
         !(await state.byFileId(capture.fileId))
-      ) {
+      const adopted =
+        capture?.fileId === base.fileId &&
+        capture.generation === row.generation &&
+        (await isAdoptedPeerMove(fs, state, capture))
+      if (capture && (replacement || adopted)) {
         const head = (await this.state()).head_seq
         const heads = await readCurrentHeads(
           this,
@@ -650,7 +655,9 @@ export class V2EngineClient implements EngineClient {
                 found.records[0]?.fileId === capture.fileId &&
                 found.records[0].revision === capture.revision &&
                 found.records[0].generation === (this.http.observedGeneration ?? null) &&
-                !(await state.byFileId(capture.fileId))
+                (adopted
+                  ? await isAdoptedPeerMove(fs, state, found.records[0])
+                  : !(await state.byFileId(capture.fileId)))
                 ? { status: 'none' }
                 : found
             },
