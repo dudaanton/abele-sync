@@ -244,6 +244,7 @@ export async function recoverPendingPullWrites(
     peerPublications?: PeerPublicationAccess
     currentHeadConnection?: string
     currentHeadMoves?: boolean
+    resumeCurrentHead?: boolean
     replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
     log?: (message: string) => void
   } = {}
@@ -366,9 +367,10 @@ export async function recoverPendingPullWrites(
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
       // Placement after a handoff can itself leave an interrupted intent.
       // Continue with the durable owner even when this caller uses legacy recovery.
-      const ownerRevision = opts.currentHeadConnection
-        ? undefined
-        : (await currentHeadOwners(state)).get(fileId)
+      const ownerRevision =
+        opts.resumeCurrentHead && !opts.currentHeadConnection
+          ? (await currentHeadOwners(state)).get(fileId)
+          : undefined
       const handoff = ownerRevision === undefined ? null : await reconciliationById(state, fileId)
       const ownerConnection = handoff?.revision === ownerRevision ? handoff?.connection : undefined
       const connection = opts.currentHeadConnection ?? ownerConnection
