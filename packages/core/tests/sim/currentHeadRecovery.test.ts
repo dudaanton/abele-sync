@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler, EpochError } from './scheduler.js'
+import { lookupPublication, savePublication } from './peerHost.js'
 import { simServer } from './server.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { sha256 } from '../../src/hash.js'
@@ -69,7 +70,7 @@ for (const variant of cases) {
       const token = scope ? (await remote.share(scope.file_id)).token : server.token
       let withdrawn: string | undefined
       const downloads: string[] = []
-      const reader = new V2SyncClient(token, (input, init) => {
+      const fetch: typeof server.fetch = (input, init) => {
         const url = new URL(String(input))
         if (url.pathname.endsWith('/content')) {
           const version = url.searchParams.get('version_id')
@@ -78,7 +79,8 @@ for (const variant of cases) {
             return Promise.resolve(new Response('withdrawn', { status: 404 }))
         }
         return server.fetch(input, init)
-      })
+      }
+      const reader = new V2SyncClient(token, fetch)
       const old = scoped ? 'Shared/old.bin' : 'old.bin'
       const next = scoped ? 'Shared/new.bin' : 'new.bin'
       const copy = '.abele-sync/experiment-local'
@@ -196,6 +198,89 @@ for (const variant of cases) {
       withdrawn = interrupted.version_id
       const authoritativeHead = await reader.manifest()
       const privatePath = (path: string) => path.startsWith('.abele-sync/')
+      if (cut === 'none' || cut === 'restricted') {
+        const queue = peerEffectQueue()
+        let restrictedCut = false
+        const run = async (side: 'A' | 'B') => {
+          const state = side === 'A' ? a : b
+          const other = side === 'A' ? b : a
+          const disk = hostFiles()
+          const client = new V2EngineClient(token, { fetch })
+          const active = new SyncEngine({
+            client,
+            fs: disk,
+            state,
+            selective: selectiveDefaults(),
+            deleteGuard: false,
+            prefetchBytes: 64,
+            now: clock.now,
+            peerPublications: {
+              withEffectTurn: queue,
+              reconciliationOwner: side,
+              lookupReconciliation: async (key) => {
+                const found = await lookupReconciliation([other], key)
+                if (
+                  cut === 'restricted' &&
+                  !restrictedCut &&
+                  side === 'B' &&
+                  found.status === 'unresolved'
+                ) {
+                  restrictedCut = true
+                  clock.crash()
+                  throw new EpochError()
+                }
+                return found
+              },
+              lookup: (key) => lookupPublication(disk, other, key, true),
+              record: (tx, publication) => savePublication(disk, tx, publication),
+            },
+          })
+          try {
+            await active.sync()
+          } finally {
+            await active.stop()
+          }
+        }
+        if (cut === 'restricted') {
+          await expect(run('B')).rejects.toThrow('abandoned epoch')
+          expect(restrictedCut).toBe(true)
+          ;[fs, a, b] = [fs.reopen(), a.reopen(), b.reopen()]
+        }
+        await run('B')
+        expect(await a.byFileId(id)).toEqual(base)
+        for (let attempt = 0; attempt < 4; attempt++) {
+          clock.time += 300_001
+          await run('A')
+          await run('B')
+        }
+        const head = authoritativeHead.items.find((row) => row.file_id === id)
+        if (head) {
+          expect(await a.byFileId(id)).toMatchObject({ versionId: head.version_id })
+          expect(await b.byFileId(id)).toMatchObject({ versionId: head.version_id })
+          expect(await fs.read(head.path)).toEqual(encode('Z'))
+        } else {
+          expect(await a.byFileId(id)).toBeNull()
+          expect(await b.byFileId(id)).toBeNull()
+        }
+        expect(await lookupReconciliation([a, b], { fileId: id })).toEqual({ status: 'none' })
+        expect(await a.getMeta(`pull-write:${id}`)).toBeNull()
+        expect(await b.getMeta(`pull-write:${id}`)).toBeNull()
+        if (restriction.artifact) {
+          expect(await fs.read(restriction.artifact)).toEqual(encode('X'))
+          expect(await retentionSnapshot(fs)).toContainEqual(
+            expect.objectContaining({ victim: restriction.artifact, phase: 'committed' })
+          )
+          expect(await a.metadataKeys('removal-decision:')).toEqual([])
+        }
+        expect(fs.stages.size).toBe(0)
+        expect(downloads).not.toContain(withdrawn)
+        if (local)
+          expect(
+            [...fs.snapshot()].filter(([name]) => !privatePath(name)).map(([, bytes]) => bytes)
+          ).toContainEqual(encode('L'))
+        expect((await reader.manifest()).items.find((row) => row.file_id === id)).toEqual(head)
+        return
+      }
       let cutFired = false
       let ownerResumed = false
       const boundary = async (name: (typeof cuts)[number]) => {
@@ -338,9 +423,7 @@ for (const variant of cases) {
           ;[fs, a, b] = [fs.reopen(), a.reopen(), b.reopen()]
         }
       }
-      expect(cutFired).toBe(
-        cut !== 'none' && (local || !['copy reserved', 'preserved'].includes(cut))
-      )
+      expect(cutFired).toBe(local || !['copy reserved', 'preserved'].includes(cut))
       expect(await a.getMeta(key)).toBeNull()
       expect(await lookupReconciliation([a], { fileId: id })).toEqual({ status: 'none' })
       const finalManifest = await reader.manifest()
