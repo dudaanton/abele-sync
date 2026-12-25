@@ -193,6 +193,17 @@ export class PeerBaselines {
       })
       if (result.status === 'unavailable') blocked = true
       if (!('revision' in result) || result.generation !== generation) continue
+      // An absent older placement has no physical claim on a later move.
+      if (
+        result.status === 'published' &&
+        result.observed === null &&
+        (await olderPull(
+          this.state,
+          { file_id: result.entry.fileId, seq: result.seq },
+          await this.state.byFileId(result.entry.fileId)
+        ))
+      )
+        continue
       if (result.seq <= cursor) {
         const base = await this.state.byFileId(identity(result))
         if (result.status === 'removed') {
@@ -367,6 +378,10 @@ export async function peerOwnershipAllowed(
       if (row?.fileId === id && !(await olderPull(state, { file_id: id, seq: proof.seq }, row)))
         return false
       continue
+    }
+    if (proof.observed === null) {
+      const current = row?.fileId === id ? row : await state.byFileId(id)
+      if (await olderPull(state, { file_id: id, seq: proof.seq }, current)) continue
     }
     if (row?.fileId !== id || row.path !== proof.entry.path) return false
     if (base?.version !== undefined && row.versionId !== base.version) return false

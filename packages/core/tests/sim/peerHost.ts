@@ -103,6 +103,8 @@ export async function lookupPublication(
     const revision = JSON.stringify([row.seq, row.object, observed])
     if (row.status === 'removed') {
       if ('fileId' in key || observed === null) return { ...row, revision }
+    } else if (observed === null && 'fileId' in key && row.object !== null) {
+      return { ...row, observed, revision }
     } else if (observed) {
       if (row.object === null) return { status: 'unavailable' }
       if (

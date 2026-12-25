@@ -10,7 +10,14 @@ import {
   type EngineClient,
   type StateStore,
 } from '../../src/index.js'
-import type { PeerPublications, PeerPublicationRecord } from '../../src/peerPublications.js'
+import {
+  PeerBaselines,
+  peerOwnershipAllowed,
+  type PeerPublications,
+  type PeerPublicationRecord,
+} from '../../src/peerPublications.js'
+import { recordPull } from '../../src/pullHistory.js'
+import { lookupPublication, savePublication } from './peerHost.js'
 import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { VerdictRecorder } from '../../src/pushRecord.js'
@@ -18,6 +25,42 @@ import type { PushReport } from '../../src/pusher.js'
 import type { PushDisk } from '../../src/pushDisk.js'
 import type { Verdicts } from '../../src/pushVerdicts.js'
 import { SimScheduler } from './scheduler.js'
+
+it('allows a later placement to pass an absent older peer publication', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const peer = new MemoryStateStore()
+  const bytes = new Uint8Array([1])
+  const old = {
+    fileId: 'f',
+    path: 'old.bin',
+    wirePath: 'old.bin',
+    versionId: 'v1',
+    sha: await sha256(bytes),
+    size: bytes.length,
+    mtime: 1,
+  }
+  await fs.writeAtomic(old.path, bytes, old.mtime)
+  await savePublication(fs, peer, {
+    status: 'published',
+    entry: old,
+    seq: 1,
+    generation: null,
+  })
+  const current = { ...old, path: 'new.bin', wirePath: 'new.bin', versionId: 'v2' }
+  await fs.move(old.path, current.path)
+  await state.put(current)
+  await recordPull(state, { file_id: old.fileId, version_id: current.versionId, seq: 2 })
+  const port = {
+    lookup: (key: Parameters<PeerPublications['lookup']>[0]) => lookupPublication(fs, peer, key),
+  }
+  const key = { fileId: old.fileId }
+  expect(await port.lookup(key)).toMatchObject({ status: 'published', observed: null })
+  const peers = new PeerBaselines(port, fs, state, { excluded: () => false })
+  await peers.reconcile(key)
+  expect(peers.blocks({ file_id: old.fileId, path: current.path, prev_path: old.path })).toBe(false)
+  expect(await peerOwnershipAllowed(port, state, [key], { row: current })).toBe(true)
+})
 
 it.each(['install', 'remove'])('restarts a rolled-back %s publication', async (cut) => {
   const scheduler = new SimScheduler(1)
