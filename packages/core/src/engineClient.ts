@@ -90,13 +90,16 @@ export interface EngineClient {
    * Remote files above the server limit remain excluded from pulls. */
   readonly reportSizeRefusals?: true
   includes?(path: string): boolean
+  /** Fetch the connection state before entering the shared recovery turn. */
+  prepareConnection?(signal?: AbortSignal): Promise<void>
   prepare?(
     fs: FileSystem,
     state: StateStore,
     excludeDirectory?: (path: string) => boolean,
     signal?: AbortSignal,
     deferLocalScan?: boolean,
-    peerPublications?: import('./peerPublications.js').PeerPublications
+    peerPublications?: import('./peerPublications.js').PeerPublications,
+    connectionPrepared?: boolean
   ): Promise<void>
   scanLocal?(fs: FileSystem, signal?: AbortSignal, changed?: ReadonlySet<string>): Promise<void>
   /** Send this ledger's own folder operation again if its answer was lost. */

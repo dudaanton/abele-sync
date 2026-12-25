@@ -1,3 +1,5 @@
+import type { AtomicStage } from '../../src/streaming.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { expect, it } from 'vitest'
 import type { CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
@@ -29,7 +31,15 @@ const stateSaves = new Set<PropertyKey>([
   'put',
   'delete',
 ])
-const diskSaves = new Set<PropertyKey>(['conditionalFile', 'writeAtomic', 'remove', 'move'])
+const diskSaves = new Set<PropertyKey>([
+  'conditionalFile',
+  'writeAtomic',
+  'remove',
+  'move',
+  'moveDirectory',
+  'mkdir',
+  'removeDirectory',
+])
 
 /** Crash after a durable root effect. Transaction-private writes are not
  * durable, but a separate cut exercises the pending transaction's rollback. */
@@ -37,21 +47,55 @@ function traceSaves<T extends object>(
   adapter: T,
   scheduler: SimScheduler,
   saves: ReadonlySet<PropertyKey>,
-  kind: 'disk' | 'state'
+  kind: 'disk' | 'state',
+  assertTurn?: () => void
 ): T {
   const epoch = scheduler.epoch
   return new Proxy(adapter, {
     get(target, key) {
       const value = Reflect.get(target, key)
       if (typeof value !== 'function') return value
+      if (assertTurn && (key === 'beginAtomicWrite' || key === 'reopenStage'))
+        return async (...args: unknown[]) => {
+          const stage = (await Reflect.apply(value, target, args)) as AtomicStage
+          return {
+            ...stage,
+            get offset() {
+              return stage.offset
+            },
+            commit: (signal?: AbortSignal) => {
+              assertTurn()
+              return stage.commit(signal)
+            },
+          }
+        }
       if (!saves.has(key)) return value.bind(target)
       return async (...args: unknown[]) => {
+        assertTurn?.()
         const result: unknown = await Reflect.apply(value, target, args)
         if (result !== false) await scheduler.point(`saved.${kind}.${String(key)}`, epoch)
         return result
       }
     },
   })
+}
+
+function guardedQueue() {
+  const turn = peerEffectQueue()
+  const active = new AsyncLocalStorage<boolean>()
+  const guardedTurn =
+    <T>(work: () => Promise<T>) =>
+    async () => {
+      return active.run(true, work)
+    }
+  const withEffectTurn = Object.assign(
+    <T>(work: () => Promise<T>, signal?: AbortSignal) => turn(guardedTurn(work), signal),
+    {
+      recover: <T>(work: () => Promise<T>, signal?: AbortSignal) =>
+        turn.recover(guardedTurn(work), signal),
+    }
+  )
+  return { active, withEffectTurn }
 }
 
 async function story(
@@ -64,6 +108,7 @@ async function story(
   const remote = new V2SyncClient(server.token, server.fetch)
   let fs = new MemoryStreamingFS(scheduler)
   let states = [new DurableStateStore(scheduler), new DurableStateStore(scheduler)]
+  const { active, withEffectTurn } = guardedQueue()
   let duringDownload: (() => Promise<void>) | undefined
   const allowed: CommitOp[] = []
   const attempts: CommitOp[] = []
@@ -71,7 +116,12 @@ async function story(
   let pageSize = 1000
   const makeEngine = (index: number) => {
     const epoch = scheduler.epoch
-    const transport = new V2EngineClient(server.token, { fetch: server.fetch })
+    const transport = new V2EngineClient(server.token, {
+      fetch: (input, init) => {
+        expect(active.getStore()).toBeUndefined()
+        return server.fetch(input, init)
+      },
+    })
     const client = new Proxy(transport, {
       get(target, key) {
         // Use the ordinary prefetch path so the replacement can finish
@@ -104,13 +154,14 @@ async function story(
     })
     return new SyncEngine({
       client,
-      fs: traceSaves(fs, scheduler, diskSaves, 'disk'),
+      fs: traceSaves(fs, scheduler, diskSaves, 'disk', () => expect(active.getStore()).toBe(true)),
       state: traceSaves(states[index]!, scheduler, stateSaves, 'state'),
       selective: selectiveDefaults(),
       deleteGuard: false,
       log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
       peerPublications: {
-        lookup: (key) => lookupPublication(fs, states[1 - index]!, key),
+        withEffectTurn,
+        lookup: (key) => lookupPublication(fs, states[1 - index]!, key, true),
         record: (tx, record) => savePublication(fs, tx, record),
       },
     })
@@ -420,26 +471,7 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
   let fs = new MemoryStreamingFS(scheduler)
   const count = seed % 4 === 0 ? 3 : 2
   let states = Array.from({ length: count }, () => new DurableStateStore(scheduler))
-  const turn = peerEffectQueue()
-  let turnActive = false
-  const guardedTurn =
-    <T>(work: () => Promise<T>) =>
-    async () => {
-      expect(turnActive).toBe(false)
-      turnActive = true
-      try {
-        return await work()
-      } finally {
-        turnActive = false
-      }
-    }
-  const withEffectTurn = Object.assign(
-    <T>(work: () => Promise<T>, signal?: AbortSignal) => turn(guardedTurn(work), signal),
-    {
-      recover: <T>(work: () => Promise<T>, signal?: AbortSignal) =>
-        turn.recover(guardedTurn(work), signal),
-    }
-  )
+  const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []
   let killEngine = false
   let singleCrash = false
@@ -465,6 +497,7 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
     const epoch = scheduler.epoch
     const transport = new V2EngineClient(server.token, {
       fetch: async (input, init) => {
+        expect(active.getStore()).toBeUndefined()
         await scheduler.point(`client.${index}.request`, epoch)
         const reply = await server.fetch(input, init)
         await scheduler.point(`client.${index}.response`, epoch)
@@ -483,7 +516,7 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
     }
     return new SyncEngine({
       client: transport,
-      fs: traceSaves(fs, scheduler, diskSaves, 'disk'),
+      fs: traceSaves(fs, scheduler, diskSaves, 'disk', () => expect(active.getStore()).toBe(true)),
       state: traceSaves(states[index]!, scheduler, stateSaves, 'state'),
       selective: selectiveDefaults(),
       deleteGuard: false,
@@ -491,7 +524,7 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
       peerPublications: {
         withEffectTurn,
         record: (tx, publication) => {
-          expect(turnActive).toBe(true)
+          expect(active.getStore()).toBe(true)
           return savePublication(fs, tx, publication)
         },
         async lookup(key) {

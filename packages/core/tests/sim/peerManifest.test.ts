@@ -1,3 +1,4 @@
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import { expect, it } from 'vitest'
 import { PeerBaselines, type PeerPublications } from '../../src/peerPublications.js'
 
@@ -39,6 +40,7 @@ it.each(['unavailable', 'published'] as const)(
       filter: { excluded: () => false },
       recheck: new Set(['f']),
       peerPublications: {
+        withEffectTurn: peerEffectQueue(),
         async lookup(key) {
           if (status === 'unavailable') return { status }
           if ('fileId' in key && key.fileId !== 'replacement') return { status: 'none' }
@@ -73,6 +75,7 @@ it('uses an older tombstone to separate a replacement that now owns its path', a
   await state.put(old)
   await state.setCursor(6)
   const peers: PeerPublications = {
+    withEffectTurn: peerEffectQueue(),
     async lookup(key) {
       if ('fileId' in key && key.fileId === old.fileId)
         return {
@@ -110,6 +113,7 @@ it.each([1, 2])(
     await fs.writeAtomic(old.path, recreated, 1)
     await state.put(old)
     const port: PeerPublications = {
+      withEffectTurn: peerEffectQueue(),
       async lookup(key) {
         if ('path' in key) return { status: 'none' }
         return {

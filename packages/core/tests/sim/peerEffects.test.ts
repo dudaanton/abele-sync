@@ -1,3 +1,4 @@
+import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
 import { expect, it } from 'vitest'
 import { peerOwnershipAllowed, type PeerPublications } from '../../src/peerPublications.js'
 
@@ -8,6 +9,8 @@ import {
   captureRemoval,
   recoverRemovals,
   pull,
+  push,
+  scan,
   type EngineClient,
   sha256,
 } from '../../src/index.js'
@@ -167,6 +170,7 @@ it('holds a push verdict move when its old name now belongs to a peer replacemen
     {
       expected: new ExpectedWrites(),
       peerPublications: {
+        withEffectTurn: peerEffectQueue(),
         async lookup(key) {
           if (!('path' in key) || key.path !== base.path) return { status: 'none' }
           return {
@@ -261,7 +265,10 @@ it('waits for the displaced identity when a replacement has no departure evidenc
     expected: new ExpectedWrites(),
     dirty: new Set(),
     filter: { excluded: () => false },
-    peerPublications: { lookup: async () => ({ status: 'none' }) },
+    peerPublications: {
+      withEffectTurn: peerEffectQueue(),
+      lookup: async () => ({ status: 'none' }),
+    },
   })
   expect(report.held).toEqual([expect.objectContaining({ file_id: 'replacement' })])
   expect(await state.byFileId('old')).toEqual(base)
@@ -293,6 +300,7 @@ it('rechecks ownership after selecting the removal object and before capturing i
     return identity(path)
   }
   const peers: PeerPublications = {
+    withEffectTurn: peerEffectQueue(),
     async lookup() {
       const observed = replaced && (await fs.stat(base.path))
       if (!observed) return { status: 'none' }
@@ -322,4 +330,72 @@ it('rechecks ownership after selecting the removal object and before capturing i
     )
   ).toBe(false)
   expect(await fs.read(base.path)).toEqual(bytes)
+})
+
+it('checks conflict copy coverage and retires the push residue in one turn', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new Uint8Array([9])
+  const path = 'source.bin'
+  const copyPath = 'copy.bin'
+  const sha = await sha256(bytes)
+  await fs.writeAtomic(path, bytes, 1)
+  await fs.writeAtomic(copyPath, bytes, 1)
+  await state.put({
+    path: copyPath,
+    wirePath: copyPath,
+    fileId: 'copy',
+    versionId: 'v1',
+    sha,
+    size: bytes.length,
+    mtime: 1,
+  })
+  const source = await captureConflictSource(fs, path, sha, bytes.length, sha256)
+  expect(source).not.toBeNull()
+  await markConflictResidue(fs, state, source!, copyPath, 'copy', sha256)
+  const filter = { excluded: () => false }
+  const found = await scan(fs, state, filter)
+  expect(found.ops).toEqual([expect.objectContaining({ op: 'create', path })])
+  const turn = peerEffectQueue()
+  let inTurn = false
+  const conditional = fs.conditionalFile.bind(fs)
+  fs.conditionalFile = async (op) => {
+    expect(inTurn).toBe(true)
+    return conditional(op)
+  }
+  await push(
+    {
+      getBlob: async () => {
+        throw new Error('unexpected download')
+      },
+      commitRaw: async () => {
+        throw new Error('unexpected upload')
+      },
+    } as unknown as EngineClient,
+    fs,
+    state,
+    found,
+    {
+      expected: new ExpectedWrites(),
+      filter,
+      peerPublications: {
+        withEffectTurn: (work, signal) =>
+          turn(async () => {
+            inTurn = true
+            try {
+              return await work()
+            } finally {
+              inTurn = false
+            }
+          }, signal),
+        lookup: async () => {
+          expect(inTurn).toBe(true)
+          return { status: 'none' }
+        },
+      },
+    }
+  )
+  expect(await fs.stat(path)).toBeNull()
+  expect(await fs.read(copyPath)).toEqual(bytes)
+  expect(await state.getMeta('conflict-residue:source.bin')).toBeNull()
 })

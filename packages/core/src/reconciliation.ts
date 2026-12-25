@@ -12,7 +12,7 @@ import { isEngineOwn } from './selective.js'
 import { refusedName } from './unsyncable.js'
 import { StagedChanges } from './defer.js'
 import { keepCopy } from './conflictCopy.js'
-import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
+import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import { DeleteHolds, DEFAULT_DELETE_WINDOW_MS } from './deletes.js'
 import { checkCancellation } from './cancellation.js'
 import { authoredDirectory, authoredJournal } from './journalOrigin.js'
@@ -383,7 +383,7 @@ export async function preserveRestoredEdits(
   filter?: ScanFilter,
   retiredAuthority = false,
   deferred?: (path: string) => boolean,
-  turns?: { peers: PeerPublications; state: StateStore; signal?: AbortSignal }
+  turns?: { peers: PeerPublicationAccess; state: StateStore; signal?: AbortSignal }
 ): Promise<void> {
   const staged = await stagedPaths(state)
   for (const op of found.ops) {
@@ -441,7 +441,7 @@ export async function preserveGenerationConflicts(
   found: ScanResult,
   held: readonly ChangeItem[],
   filter: ScanFilter,
-  turns?: { peers: PeerPublications; state: StateStore; signal?: AbortSignal }
+  turns?: { peers: PeerPublicationAccess; state: StateStore; signal?: AbortSignal }
 ): Promise<void> {
   const entries: StateEntry[] = []
   const ops: ScanResult['ops'] = []

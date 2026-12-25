@@ -10,7 +10,7 @@ import { checkCancellation } from './cancellation.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites } from './pullWrite.js'
-import { peerPullAllowed, type PeerPublications } from './peerPublications.js'
+import { peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import { runPeerRecovery } from './peerEffectQueue.js'
 
 interface Intent {
@@ -146,28 +146,33 @@ export async function recoverPendingPullWrites(
     signal?: AbortSignal
     expected?: ExpectedWrites
     retries?: FileRetries
-    peerPublications?: PeerPublications
+    peerPublications?: PeerPublicationAccess
+    replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
     log?: (message: string) => void
   } = {}
 ): Promise<{ held: ChangeItem[] }> {
   const peers = opts.peerPublications
   if (peers?.withEffectTurn) {
+    const pending: (() => Promise<void>)[] = []
     const recover = () =>
       recoverPendingPullWrites(fs, state, fileIds, client, {
         ...opts,
+        replay: { peers, pending },
         peerPublications: {
           lookup: peers.lookup.bind(peers),
           record: peers.record?.bind(peers),
         },
       })
-    return runPeerRecovery(peers, recover, opts.signal)
+    const report = await runPeerRecovery(peers, recover, opts.signal)
+    for (const replay of pending) await replay()
+    return report
   }
   const report: { held: ChangeItem[] } = { held: [] }
   const cleanup = new PendingPullWrites(state, fs, true, client, opts.signal)
   await cleanup.recoverCleanup()
   checkCancellation(opts.signal)
   await cleanup.flushCleanup()
-  const placerFor = (sequenceKnown: boolean) =>
+  const placerFor = (sequenceKnown: boolean, port = opts.peerPublications) =>
     new PullPlacer(
       client ?? {
         getBlob: async () => {
@@ -181,7 +186,7 @@ export async function recoverPendingPullWrites(
         expected: opts.expected ?? new ExpectedWrites(),
         dirty: new Set(),
         filter: { excluded: () => false },
-        peerPublications: opts.peerPublications,
+        peerPublications: port,
         log: opts.log,
       },
       sha256,
@@ -197,6 +202,15 @@ export async function recoverPendingPullWrites(
     // base protected as well as the destination until recovery settles.
     const entry = await state.byFileId(fileId)
     const protectedPaths = new Set(entry ? [entry.wirePath] : [])
+    const failed = async (error: unknown) => {
+      checkCancellation(opts.signal)
+      if (!opts.retries || !(isFileFailure(error) || error instanceof ExternalStateError))
+        throw error
+      await opts.retries.failed(path, 'recovery', error, error instanceof ExternalStateError)
+      for (const name of protectedPaths)
+        if (name !== path)
+          await opts.retries.failed(name, 'recovery', error, error instanceof ExternalStateError)
+    }
     try {
       const intent = decodePullIntent(raw, fileId)
       const placer = placerFor(intent.seq !== undefined)
@@ -267,59 +281,80 @@ export async function recoverPendingPullWrites(
         // Retire the acknowledged alias before deciding whether to replay.
         await placer.pending.flushCleanup()
       }
+      const finish = async () => {
+        await placer.pending.flushCleanup()
+        const remaining = await state.getMeta?.(`pull-write:${fileId}`)
+        if (remaining != null && !(await peerAuthority())) {
+          report.held.push(change)
+          return
+        }
+        if (remaining != null && decodePullIntent(remaining, fileId).heldOrder === undefined)
+          throw new ExternalStateError('recovery-required')
+        await opts.retries?.succeeded(path, 'recovery')
+        await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
+        for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
+      }
       if (
         (intent.stageId !== undefined || (intent.from !== null && client !== undefined)) &&
         (await state.getMeta?.(`pull-write:${fileId}`)) != null
       ) {
         if (intent.stageId !== undefined && (!client?.openVersion || !fs.reopenStage))
           throw new ExternalStateError('recovery-required')
-        try {
-          await placer.place(change, intent.sha!, entry, new Map(), new Map())
-        } catch (error) {
-          const gone = error instanceof AbeleError && error.code === 'not_found'
-          if (gone) {
-            // The server does not hand this version out any more: the file left what is shared
-            // with this device, or the version was too old to keep. The feed says which.
-            if (!(await peerAuthority())) {
-              report.held.push(change)
-              continue
-            }
-            if (!(await undoMove(fs, intent, peerAuthority))) {
-              if (!(await peerAuthority())) {
-                report.held.push(change)
-                continue
+        const deferred = opts.replay
+        const resumed = deferred ? placerFor(intent.seq !== undefined, deferred.peers) : placer
+        const replay = async () => {
+          let failure: { error: unknown } | undefined
+          try {
+            if (!(await resumed.pending.matching(change, await state.byFileId(fileId)))) return
+            await resumed.place(change, intent.sha!, entry, new Map(), new Map())
+          } catch (error) {
+            failure = { error }
+          }
+          const settle = async () => {
+            if (failure) {
+              const { error } = failure
+              const gone = error instanceof AbeleError && error.code === 'not_found'
+              if (!gone && (!stageMissing(error) || intent.stageId === undefined)) throw error
+              // Only the still-current intent can authorize rollback of the moved base.
+              const current = await placer.pending.matching(change, await state.byFileId(fileId))
+              if (!current) return
+              if (gone) {
+                if (!(await peerAuthority())) {
+                  report.held.push(change)
+                  return
+                }
+                if (!(await undoMove(fs, intent, peerAuthority))) {
+                  if (!(await peerAuthority())) {
+                    report.held.push(change)
+                    return
+                  }
+                  throw error
+                }
+                opts.log?.(`pull: dropping the unfinished download of ${path}: ${error.message}`)
               }
-              throw error
+              for (const id of new Set([intent.stageId, current.stageId]))
+                if (id) await discardPullStage(fs, id)
+              await placer.pending.clear(fileId)
             }
-            opts.log?.(`pull: dropping the unfinished download of ${path}: ${error.message}`)
-          } else if (!stageMissing(error) || intent.stageId === undefined) throw error
-          const current = await state.getMeta?.(`pull-write:${fileId}`)
-          const stages = [intent.stageId, current && decodePullIntent(current, fileId).stageId]
-          for (const id of new Set(stages)) if (id) await discardPullStage(fs, id)
-          await placer.pending.clear(fileId)
+            await finish()
+          }
+          if (deferred?.peers.withEffectTurn)
+            await deferred.peers.withEffectTurn(settle, opts.signal)
+          else await settle()
         }
-      }
-      // adopt either recorded the completed installation or preserved both local bytes
-      // and the earlier base, retiring only a definite not-written intent.
-      await placer.pending.flushCleanup()
-      const remaining = await state.getMeta?.(`pull-write:${fileId}`)
-      if (remaining != null && !(await peerAuthority())) {
-        report.held.push(change)
-        continue
-      }
-      if (remaining != null && decodePullIntent(remaining, fileId).heldOrder === undefined)
-        throw new ExternalStateError('recovery-required')
-      await opts.retries?.succeeded(path, 'recovery')
-      await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
-      for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
+        if (deferred) {
+          // Prepare immutable bytes outside both the recovery and installation turns.
+          deferred.pending.push(async () => {
+            try {
+              await replay()
+            } catch (error) {
+              await failed(error)
+            }
+          })
+        } else await replay()
+      } else await finish()
     } catch (error) {
-      checkCancellation(opts.signal)
-      if (!opts.retries || !(isFileFailure(error) || error instanceof ExternalStateError))
-        throw error
-      await opts.retries.failed(path, 'recovery', error, error instanceof ExternalStateError)
-      for (const name of protectedPaths)
-        if (name !== path)
-          await opts.retries.failed(name, 'recovery', error, error instanceof ExternalStateError)
+      await failed(error)
     }
   }
   return report

@@ -324,6 +324,7 @@ export function stoppableClient(
         if (key === 'getBlob') args[1] = signal
         if (key === 'versionBytes') args[2] = signal
         if (key === 'prepare') args[3] = signal
+        if (key === 'prepareConnection') args[0] = signal
         if (key === 'putBlob') args[2] = signal
         let cleanup = () => {}
         if (key === 'openVersion' || key === 'putBlobSource') {
@@ -342,9 +343,14 @@ export function stoppableClient(
         }
         const mutating =
           (client.readEffects === true &&
-            ['prepare', 'manifest', 'changes', 'scanLocal', 'rememberManifest'].includes(
-              String(key)
-            )) ||
+            [
+              'prepareConnection',
+              'prepare',
+              'manifest',
+              'changes',
+              'scanLocal',
+              'rememberManifest',
+            ].includes(String(key))) ||
           [
             'commitRaw',
             'settleDirectory',

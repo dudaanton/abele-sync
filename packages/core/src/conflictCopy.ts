@@ -1,4 +1,4 @@
-import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
+import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import {
   AbeleError,
   fitGeneratedName,
@@ -71,7 +71,7 @@ export async function keepCopy(
   filter: ScanFilter | undefined,
   source: CopySource,
   turn?: {
-    peers: PeerPublications
+    peers: PeerPublicationAccess
     state: StateStore
     authorize: (path: string) => Promise<boolean>
     signal?: AbortSignal
@@ -236,7 +236,7 @@ export async function settleCopyMove(
   state: StateStore,
   fileId: string,
   retries?: FileRetries,
-  peers?: PeerPublications
+  peers?: PeerPublicationAccess
 ): Promise<CopyMoveEnd> {
   const key = copyMoveKey(fileId)
   const raw = await state.getMeta?.(key)
@@ -330,7 +330,7 @@ export async function recoverCopyMoves(
   retries: FileRetries,
   log: (line: string) => void,
   again = false,
-  peers?: PeerPublications
+  peers?: PeerPublicationAccess
 ): Promise<string[]> {
   const ids = ((await state.metadataKeys?.(COPY_MOVE_PREFIX)) ?? []).map((key) =>
     key.slice(COPY_MOVE_PREFIX.length)

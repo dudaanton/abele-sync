@@ -10,7 +10,7 @@ import { checkCancellation } from './cancellation.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import { pathRefusal } from './placementRefusal.js'
 import type { EngineClient } from './engineClient.js'
-import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
+import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 
 export const evictionKey = (fileId: string) => `pull-evict:${fileId}`
 export async function recoverPullEvictions(
@@ -19,7 +19,7 @@ export async function recoverPullEvictions(
   signal?: AbortSignal,
   retries?: FileRetries,
   client: Pick<EngineClient, 'pathRefusal'> = {},
-  peers?: PeerPublications
+  peers?: PeerPublicationAccess
 ): Promise<void> {
   const keys = (await state.metadataKeys?.('pull-evict:')) ?? []
   const work = new ScanWork({ signal })

@@ -1,3 +1,4 @@
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import { expect, it } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import {
@@ -101,6 +102,7 @@ it.each(['install', 'remove'])('restarts a rolled-back %s publication', async (c
     getBlob: async () => bytes,
   } as unknown as EngineClient
   const makePort = (): PeerPublications => ({
+    withEffectTurn: peerEffectQueue(),
     lookup: async () => ({ status: 'none' }),
     record: async (tx: StateStore, publication: PeerPublicationRecord) => {
       await tx.setMeta!('host-publication:f', JSON.stringify(publication))
@@ -192,6 +194,7 @@ it.each(['both deleted', 'push replacement'])(
       at: '',
     }
     const peers: PeerPublications = {
+      withEffectTurn: peerEffectQueue(),
       lookup: async () => ({ status: 'none' }),
       async record(tx, publication) {
         await tx.setMeta!('host-publication:old', JSON.stringify(publication))

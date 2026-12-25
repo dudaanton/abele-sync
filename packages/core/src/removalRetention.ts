@@ -1,4 +1,4 @@
-import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
+import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import type { ConditionalFileOperation, FileInfo, FileSystem, FileVersion } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -24,7 +24,7 @@ export interface RemovalRetentionPolicy extends ScanScheduling {
   maxBytes?: number
   now?: () => number
   log?: (message: string) => void
-  peerPublications?: PeerPublications
+  peerPublications?: PeerPublicationAccess
 }
 export interface RemovalPublication {
   kind: 'installation' | 'stage'
@@ -699,7 +699,7 @@ export async function captureRemoval(
   expected: FileVersion = base,
   signal?: AbortSignal,
   cohort?: RemovalCohort,
-  peers?: PeerPublications
+  peers?: PeerPublicationAccess
 ): Promise<boolean> {
   base = { ...base }
   expected = { ...expected }

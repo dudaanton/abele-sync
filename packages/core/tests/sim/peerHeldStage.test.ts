@@ -222,6 +222,7 @@ it.each(['create', 'move', 'interrupted', 'newer'])(
     const reopened = fs.reopen()
     const ledger = state.reopen()
     const port: PeerPublications = {
+      withEffectTurn: peerEffectQueue(),
       async lookup(key) {
         const saved = JSON.parse((await publisher.getMeta('host-publication:f'))!) as Extract<
           PeerPublicationRecord,
@@ -242,3 +243,98 @@ it.each(['create', 'move', 'interrupted', 'newer'])(
     expect(reopened.stages.has(stage.id)).toBe(false)
   }
 )
+
+it('commits a reopened held stage and settles its intent in the same turn', async () => {
+  const scheduler = new SimScheduler(1)
+  const fs = new MemoryStreamingFS(scheduler)
+  const state = new DurableStateStore(scheduler)
+  const entry = await row()
+  const stage = await fs.beginAtomicWrite(entry.path, entry.mtime, null)
+  await stage.append(0, bytes)
+  await stage.seal(entry)
+  await state.setMeta(
+    'pull-write:f',
+    JSON.stringify({
+      fileId: entry.fileId,
+      seq: 1,
+      versionId: entry.versionId,
+      target: entry.path,
+      wirePath: entry.wirePath,
+      from: null,
+      base: null,
+      sha: entry.sha,
+      size: entry.size,
+      mtime: entry.mtime,
+      stageId: stage.id,
+      heldOrder: 1,
+    })
+  )
+  scheduler.crash()
+  const disk = fs.reopen()
+  const ledger = state.reopen()
+  const turn = peerEffectQueue()
+  let inTurn = false
+  let committed = false
+  const reopen = disk.reopenStage.bind(disk)
+  disk.reopenStage = async (id) => {
+    const stage = await reopen(id)
+    const commit = stage.commit.bind(stage)
+    stage.commit = async (signal) => {
+      expect(inTurn).toBe(true)
+      await commit(signal)
+      committed = true
+    }
+    return stage
+  }
+  const client = {
+    openVersion: async () => {
+      throw new Error('unexpected download')
+    },
+  } as unknown as EngineClient
+  const report = await applyStaged(
+    client,
+    disk,
+    ledger,
+    [
+      {
+        seq: 1,
+        file_id: entry.fileId,
+        version_id: entry.versionId,
+        path: entry.path,
+        prev_path: null,
+        op: 'create',
+        kind: 'attachment',
+        sha: entry.sha,
+        size: entry.size,
+        mtime: entry.mtime,
+        actor: { kind: 'system', id: 'test', name: 'test' },
+        at: '',
+      },
+    ],
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+      prefetchBytes: 0,
+      peerPublications: {
+        withEffectTurn: (work, signal) =>
+          turn(async () => {
+            inTurn = true
+            try {
+              return await work()
+            } finally {
+              inTurn = false
+            }
+          }, signal),
+        lookup: async () => ({ status: 'none' }),
+        record: async () => {
+          expect(inTurn).toBe(true)
+          expect(committed).toBe(true)
+        },
+      },
+    }
+  )
+  expect(report.applied).toBe(1)
+  expect(await disk.read(entry.path)).toEqual(bytes)
+  expect(await ledger.getMeta('pull-write:f')).toBeNull()
+})

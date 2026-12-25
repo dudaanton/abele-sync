@@ -1,3 +1,4 @@
+import type { PeerEffectTurn } from './peerPublications.js'
 import { hostPathRefusal, assertHostPath, HostPathAdmissionError } from './pathAdmission.js'
 import { ScanWork, parents, scanScheduling, type ScanScheduling } from './scanWork.js'
 import { replayAuthority } from './replayAuthority.js'
@@ -355,7 +356,8 @@ export class V2Directories {
     private readonly commit: (ops: V2CommitOp[], key: string) => Promise<CommitOpResult[]>,
     private readonly signal?: AbortSignal,
     // Cleanup is governed by user exclusions, not live scope/departure membership.
-    private readonly cleanupIncludes: (path: string) => boolean = includes
+    private readonly cleanupIncludes: (path: string) => boolean = includes,
+    private readonly withEffectTurn?: PeerEffectTurn
   ) {}
   private async read(): Promise<Document> {
     const raw = await this.state.getMeta!(KEY)
@@ -459,6 +461,11 @@ export class V2Directories {
     }
   }
   async receive(item: DirectoryItem, seq?: number) {
+    const place = () => this.place(item, seq)
+    return this.withEffectTurn ? this.withEffectTurn(place, this.signal) : place()
+  }
+
+  private async place(item: DirectoryItem, seq?: number) {
     this.signal?.throwIfAborted()
     if (!this.includes(item.path)) return
     if (!this.fs.mkdir || !this.fs.listDirectories)
@@ -591,6 +598,11 @@ export class V2Directories {
     return true
   }
   async finishPull() {
+    const cleanup = () => this.cleanupDeparted()
+    return this.withEffectTurn ? this.withEffectTurn(cleanup, this.signal) : cleanup()
+  }
+
+  private async cleanupDeparted() {
     if (!this.fs.removeDirectory) return
     const doc = await this.read()
     const work = new ScanWork({ ...scanScheduling(this.state), signal: this.signal })

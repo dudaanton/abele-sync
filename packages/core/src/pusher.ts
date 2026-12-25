@@ -249,15 +249,18 @@ export async function push(
         continue
       }
       try {
-        if (
-          await retireConflictResidue(
+        const peers = opts.peerPublications
+        const retire = () =>
+          retireConflictResidue(
             fs,
             state,
             scan.diskPaths.get(op.path) ?? op.path,
             '',
             opts.hash ?? sha256,
-            opts.peerPublications
+            peers
           )
+        if (
+          peers?.withEffectTurn ? await peers.withEffectTurn(retire, opts.signal) : await retire()
         ) {
           await opts.retries?.succeeded(op.path, 'push')
           continue
@@ -564,13 +567,17 @@ class Pusher {
       if (verdicts.failures?.has(0)) throw verdicts.failures.get(0)
       if (verdicts.staged.size) await this.opts.onDefer?.([...verdicts.staged.values()])
       let current = false
-      await transact(this.state, async (tx) => {
-        current = await receiptStillCurrent(this.fs, tx, row)
-        if (current) await this.recorder.withState(tx).take(row.op, row.result, 0, verdicts)
-        await tx.setMeta?.(key, null)
-        await this.opts.retries?.succeeded(row.path, 'recovery', tx)
-        await this.opts.retries?.succeeded(key, 'recovery', tx)
-      })
+      const settle = () =>
+        transact(this.state, async (tx) => {
+          current = await receiptStillCurrent(this.fs, tx, row)
+          if (current) await this.recorder.withState(tx).take(row.op, row.result, 0, verdicts)
+          await tx.setMeta?.(key, null)
+          await this.opts.retries?.succeeded(row.path, 'recovery', tx)
+          await this.opts.retries?.succeeded(key, 'recovery', tx)
+        })
+      const peers = this.opts.peerPublications
+      if (peers?.withEffectTurn) await peers.withEffectTurn(settle, this.opts.signal)
+      else await settle()
       await this.opts.retries?.load()
       const result = row.result
       if (
@@ -839,19 +846,32 @@ class Pusher {
       await this.state.setJournal(null)
       return
     }
-    await this.state.setJournal(uploading === ops ? journal : { ...journal, ops: uploading })
+    if (!canFilter || !this.opts.peerPublications)
+      await this.state.setJournal(uploading === ops ? journal : { ...journal, ops: uploading })
     await this.upload(uploading, sources)
     // Path refusals filter fresh work before journaling. An uncertain old request
     // must replay unchanged, even if a later mkdir was refused for its parent.
     const sendable = await this.sendable(uploading, false)
     const authorizeSend = async () => {
-      const sending =
+      const candidates =
         canFilter && this.opts.peerPublications ? await checkPeers(sendable) : sendable
+      const sending: CommitOp[] = []
+      for (const op of candidates) {
+        if (canFilter && this.opts.peerPublications && op.op === 'delete') {
+          const row = await this.state.byFileId(op.file_id)
+          if (!row || (await this.fs.stat(row.path)) !== null) {
+            if (row) this.report.kept.push(row.wirePath)
+            continue
+          }
+        }
+        sending.push(op)
+      }
       if (sending.length === 0) {
         await this.state.setJournal(null)
         return sending
       }
-      if (sending.length !== ops.length) await this.state.setJournal({ ...journal, ops: sending })
+      if (!this.opts.peerPublications && sending.length !== ops.length)
+        await this.state.setJournal({ ...journal, ops: sending })
       // Persist uncertainty before issuing the request. The network stays outside
       // the local effect turn; replay still uses this exact idempotency key.
       await this.state.setJournal({ ...journal, ops: sending, commitAttempted: true })

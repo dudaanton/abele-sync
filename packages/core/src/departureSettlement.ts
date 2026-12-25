@@ -12,7 +12,7 @@ import { checkCancellation } from './cancellation.js'
 import type { FileSystem } from './fs.js'
 import type { FileRetries } from './fileRetry.js'
 import { DEPARTURE_MARK, writeDepartureMark } from './departureMarks.js'
-import type { PeerPublications } from './peerPublications.js'
+import type { PeerPublicationAccess } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 
 export interface DepartureEvent {
@@ -196,7 +196,7 @@ export async function dispatchDepartures(
   signal?: AbortSignal,
   limit = 1000,
   retries?: FileRetries,
-  withTurn?: PeerPublications['withEffectTurn']
+  withTurn?: PeerPublicationAccess['withEffectTurn']
 ): Promise<void> {
   const obligations: DepartureObligation[] = []
   const work = new ScanWork({ ...scanScheduling(state), signal })

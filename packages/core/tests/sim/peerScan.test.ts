@@ -1,7 +1,14 @@
+import { lookupPublication, savePublication } from './peerHost.js'
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import { expect, it } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
+  type EngineClient,
+  ExpectedWrites,
   MemoryFileSystem,
+  push,
+  scan,
+  sha256,
   MemoryStateStore,
   SyncEngine,
   V2EngineClient,
@@ -23,6 +30,7 @@ it('sends an unrelated same-stamp edit while peer evidence stays unavailable', a
     selective: selectiveDefaults(),
     deleteGuard: false,
     peerPublications: {
+      withEffectTurn: peerEffectQueue(),
       lookup: async (key) => ({
         status: unavailable && 'path' in key && key.path === 'a.bin' ? 'unavailable' : 'none',
       }),
@@ -40,6 +48,106 @@ it('sends an unrelated same-stamp edit while peer evidence stays unavailable', a
     expect(await remote.content(original.file_id)).toEqual(Buffer.from('ccc'))
   } finally {
     await engine.stop()
+    await server.close()
+  }
+})
+
+it('checks the file again before journaling a peer scan delete', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = new Uint8Array([1])
+  const row = {
+    path: 'file.bin',
+    wirePath: 'file.bin',
+    fileId: 'file',
+    versionId: 'version',
+    sha: await sha256(bytes),
+    size: bytes.length,
+    mtime: 1,
+  }
+  await state.put(row)
+  const filter = { excluded: () => false }
+  const found = await scan(fs, state, filter)
+  expect(found.ops).toEqual([{ op: 'delete', file_id: row.fileId, base_version_id: row.versionId }])
+  const withEffectTurn = peerEffectQueue()
+  await withEffectTurn(() => fs.writeAtomic(row.path, bytes, row.mtime))
+  const report = await push(
+    {
+      getBlob: async () => {
+        throw new Error('unexpected download')
+      },
+      commitRaw: async () => {
+        throw new Error('unexpected delete')
+      },
+    } as unknown as EngineClient,
+    fs,
+    state,
+    found,
+    {
+      expected: new ExpectedWrites(),
+      filter,
+      peerPublications: { withEffectTurn, lookup: async () => ({ status: 'none' }) },
+    }
+  )
+  expect(report.kept).toContain(row.wirePath)
+  expect(await state.getJournal()).toBeNull()
+  expect(await state.byFileId(row.fileId)).toEqual(row)
+  expect(await fs.read(row.path)).toEqual(bytes)
+})
+
+it('refreshes the final inventory when a peer moves a file and fills its old path', async () => {
+  const server = await simServer(new SimScheduler(3), { memoryDatabase: true })
+  const remote = new V2SyncClient(server.token, server.fetch)
+  const fs = new MemoryFileSystem()
+  const states = [new MemoryStateStore(), new MemoryStateStore()]
+  const clients = states.map(() => new V2EngineClient(server.token, { fetch: server.fetch }))
+  const withEffectTurn = peerEffectQueue()
+  const engines = states.map(
+    (state, index) =>
+      new SyncEngine({
+        client: clients[index]!,
+        fs,
+        state,
+        selective: selectiveDefaults(),
+        deleteGuard: false,
+        peerPublications: {
+          withEffectTurn,
+          lookup: (key) => lookupPublication(fs, states[1 - index]!, key, true),
+          record: (tx, row) => savePublication(fs, tx, row),
+        },
+      })
+  )
+  const [publisher, consumer] = engines
+  try {
+    const original = await remote.create('a.bin', 'original')
+    if (original.status !== 'applied') throw new Error('test create failed')
+    await publisher!.sync()
+    await consumer!.sync()
+
+    const client = clients[1]!
+    const scanLocal = client.scanLocal.bind(client)
+    client.scanLocal = async (...args) => {
+      client.scanLocal = scanLocal
+      const moved = await remote.commit([
+        {
+          op: 'move',
+          file_id: original.file_id,
+          base_version_id: original.version_id,
+          to_path: 'b.bin',
+        },
+      ])
+      expect(moved.results[0]?.status).toBe('applied')
+      expect((await remote.create('a.bin', 'replacement')).status).toBe('applied')
+      await publisher!.sync()
+      await scanLocal(...args)
+    }
+    const report = await consumer!.sync()
+    expect(report.push.kept).toEqual([])
+    expect(report.push.committed).toBeNull()
+    expect(await states[1]!.byFileId(original.file_id)).toMatchObject({ path: 'b.bin' })
+    expect(await fs.read('b.bin')).toEqual(new TextEncoder().encode('original'))
+  } finally {
+    await Promise.all(engines.map((engine) => engine.stop()))
     await server.close()
   }
 })

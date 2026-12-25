@@ -1,4 +1,9 @@
-import { peerOwnershipAllowed, peerPullAllowed, publishPeerSettlement } from './peerPublications.js'
+import {
+  peerOwnershipAllowed,
+  peerPullAllowed,
+  publishPeerSettlement,
+  type PeerPublicationAccess,
+} from './peerPublications.js'
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -87,8 +92,7 @@ export class PullPlacer {
       | 'onApplied'
       | 'prefetchBytes'
       | 'heldStageLimits'
-      | 'peerPublications'
-    >,
+    > & { peerPublications?: PeerPublicationAccess },
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly sequenceKnown = true,
     private readonly settlement: () => Promise<void> = async () => {},
@@ -1124,7 +1128,7 @@ export class PullPlacer {
             (await this.edited(entry, target)))
         )
           throw new EngineError('conflict', 'pull target changed during transfer')
-        if (privateStage) {
+        if (withTurn) {
           if (
             !replayAuthority(
               change.file_id,
@@ -1134,6 +1138,10 @@ export class PullPlacer {
             )
           )
             throw new EngineError('conflict', 'pull base changed during transfer')
+          if (!privateStage && (await this.pending.stageId(change)) !== stage.id)
+            throw new EngineError('conflict', 'pull stage changed during transfer')
+        }
+        if (privateStage) {
           await transact(this.state, async (tx) => {
             const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
             await writes.prepare(change, entry, target, from, stage.id, undefined, sourceIdentity)
@@ -1176,13 +1184,13 @@ export class PullPlacer {
           null,
           stage,
           await this.fs.stat(target),
-          privateStage
+          withTurn !== undefined
         )
-      if (privateStage) {
+      if (withTurn) {
         await receiveToStage(source, stage, identity, this.budget, this.opts.signal)
-        if (entry !== null && (await this.edited(entry, target))) return false
+        if (privateStage && entry !== null && (await this.edited(entry, target))) return false
         await this.settlement()
-        const installed = await withTurn!(async () => {
+        const installed = await withTurn(async () => {
           try {
             await beforeCommit()
             await stage.commit()
@@ -1209,11 +1217,22 @@ export class PullPlacer {
                 return true
               }))
             }
+            if (!privateStage) {
+              if (recreated)
+                await this.state.setMeta?.(
+                  sourceRecreationKey(change.file_id),
+                  JSON.stringify({ base: entry, target })
+                )
+              await this.pending.retain(change.file_id, this.opts.heldStageLimits, this.opts.log)
+            }
             this.opts.expected.clear(target)
             this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
             return false
           }
-          return remember()
+          const recorded = await remember()
+          if (!recorded && !privateStage)
+            await this.pending.retain(change.file_id, this.opts.heldStageLimits, this.opts.log)
+          return recorded
         }, this.opts.signal)
         if (installed) await this.notifyInstalled(change, from)
         return installed

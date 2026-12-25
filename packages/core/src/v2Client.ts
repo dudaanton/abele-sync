@@ -173,7 +173,8 @@ export class V2EngineClient implements EngineClient {
         return results
       },
       signal,
-      (path) => !excludeDirectory(path)
+      (path) => !excludeDirectory(path),
+      this.ports?.peers?.withEffectTurn?.bind(this.ports.peers)
     )
   }
 
@@ -182,20 +183,25 @@ export class V2EngineClient implements EngineClient {
     await this.directories.loadRefusals()
   }
 
+  async prepareConnection(signal?: AbortSignal): Promise<void> {
+    this.http.generation = undefined
+    await this.connection(signal)
+  }
+
   async prepare(
     fs: FileSystem,
     state: StateStore,
     excludeDirectory: (path: string) => boolean = () => false,
     signal?: AbortSignal,
     deferLocalScan = false,
-    peers?: PeerPublications
+    peers?: PeerPublications,
+    connectionPrepared = false
   ) {
     if (!state.getMeta || !state.setMeta)
       throw new AbeleError('invalid_request', 'token sync requires durable metadata state ports')
     this.ports = { fs, state, peers }
     this.departureExcluded = excludeDirectory
-    this.http.generation = undefined
-    await this.connection(signal)
+    if (!connectionPrepared) await this.prepareConnection(signal)
     const generation = this.http.observedGeneration
     const work = new ScanWork({ signal })
     if (await reconcileGeneration(state, generation, { signal })) {

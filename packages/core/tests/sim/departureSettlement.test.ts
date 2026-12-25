@@ -240,6 +240,7 @@ it('acknowledges a captured departure already published by a peer', async () => 
     mtime: 1,
   }
   await client.prepare(fs, state, () => false, undefined, true, {
+    withEffectTurn: peerEffectQueue(),
     lookup: async () => ({
       status: 'removed',
       fileId: base.fileId,

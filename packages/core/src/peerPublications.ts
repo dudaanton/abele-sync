@@ -70,25 +70,18 @@ export type PeerEffectTurn = {
  * base and its path. For a push, the commit journal precedes the request. Retained
  * push-receipt:<fileId> results and the host's conditional installation receipts
  * name affected IDs and paths when settlement must resume.
- * Without turns, keep relevant lookups unavailable when the effect's outcome cannot
- * be established. With turns, recovery settles outstanding effects before ordinary
- * work and lookup uses completed rows. Private stages carry no ownership claim.
+ * Recovery examines outstanding effects in the shared turn before ordinary work.
+ * Lookup uses completed rows. Private stages carry no ownership claim.
  * Recovery can settle the intent and publish the completed row before retiring its receipt.
  * An intent, equal bytes or the publishing ledger's cursor cannot prove an installation.
- * Without turns, a host that cannot verify a recorded object's ownership must report
- * unavailable until it can distinguish a subsequent edit from another placement.
  * On hosts without stable file identity, a ready host index supplies this evidence: matching size
  * and mtime preserve the verified baseline, a changed stamp denotes a subsequent
  * edit, and an absent path has no live placement. An unready index is unavailable.
  * Compare stable file identity in addition where available. Return none after a
  * successful lookup that found no applicable evidence. Lookups can run during conditional
  * filesystem effects, so they must neither acquire placement locks nor wait on an engine. */
-export interface PeerPublications {
-  /**
-   * Shared FIFO turn for overlapping engines in the same server and vault.
-   * Abort while queued. Once admitted, retain exclusion until work settles,
-   * even if its signal aborts. The callback must not take another turn.
-   */
+export interface PeerPublicationAccess {
+  /** Internal recovery can supply evidence alone while it already owns the turn. */
   withEffectTurn?: PeerEffectTurn
 
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
@@ -100,9 +93,16 @@ export interface PeerPublications {
   record?(tx: StateStore, publication: PeerPublicationRecord): Promise<void>
 }
 
+export interface PeerPublications extends PeerPublicationAccess {
+  /** Shared FIFO turn for engines in the same server and vault. Abort while queued.
+   * Once admitted, retain exclusion until work settles. Callbacks do local work only
+   * and must not acquire another turn. */
+  withEffectTurn: PeerEffectTurn
+}
+
 /** The sole host publication boundary. Call inside the transaction settling the row. */
 export async function publishPeerSettlement(
-  port: PeerPublications | undefined,
+  port: PeerPublicationAccess | undefined,
   tx: StateStore,
   entry: StateEntry,
   change: Pick<ChangeItem, 'seq' | 'version_id'>,
@@ -151,7 +151,7 @@ export class PeerBaselines {
   private context?: Promise<[string | null, number]>
 
   constructor(
-    private readonly port: PeerPublications,
+    private readonly port: PeerPublicationAccess,
     private readonly fs: FileSystem,
     private readonly state: StateStore,
     private readonly filter: ScanFilter,
@@ -349,7 +349,7 @@ export class PeerBaselines {
 
 /** Classify before the scanner pairs absent rows with new names. */
 export async function peerScanFilter(
-  port: PeerPublications | undefined,
+  port: PeerPublicationAccess | undefined,
   fs: FileSystem,
   state: StateStore,
   filter: ScanFilter,
@@ -383,7 +383,7 @@ export async function peerScanFilter(
  * A removal record only retires a logical identity. It makes no claim to a
  * later occupant at the same path. */
 export async function peerOwnershipAllowed(
-  port: PeerPublications | undefined,
+  port: PeerPublicationAccess | undefined,
   state: StateStore,
   keys: readonly PeerPublicationKey[],
   base?: { row: StateEntry | null; version?: string }
@@ -415,7 +415,7 @@ export async function peerOwnershipAllowed(
 
 /** Queued work has the authority of the ledger row it was scanned against. */
 export async function peerPushAllowed(
-  port: PeerPublications,
+  port: PeerPublicationAccess,
   state: StateStore,
   op: CommitOp,
   row: StateEntry | null,
@@ -433,7 +433,7 @@ export async function peerPushAllowed(
 
 /** A placement prepared earlier in a page may have become stale during prefetch. */
 export async function peerPullAllowed(
-  port: PeerPublications,
+  port: PeerPublicationAccess,
   state: StateStore,
   change: Pick<ChangeItem, 'file_id' | 'path' | 'prev_path'>,
   entry: StateEntry | null,

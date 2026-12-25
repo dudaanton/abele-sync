@@ -301,14 +301,13 @@ export class SyncCycle {
     const log = this.ctx.log
     // Recovery already owns the turn. Keep publication checks and writes available
     // without letting an inner recovery path enqueue itself behind that turn.
-    const withTurn = peerPort?.withEffectTurn
-    const recoveryPeers =
-      peerPort && withTurn
-        ? {
-            lookup: peerPort.lookup.bind(peerPort),
-            record: peerPort.record?.bind(peerPort),
-          }
-        : peerPort
+    const recoveryPeers = peerPort && {
+      lookup: peerPort.lookup.bind(peerPort),
+      record: peerPort.record?.bind(peerPort),
+    }
+    const connectionPrepared = !!peerPort && !!client.prepareConnection
+    if (connectionPrepared) await client.prepareConnection?.(scheduling.signal)
+    const pendingPullReplays: (() => Promise<void>)[] = []
     const recover = async () => {
       await this.retries.load()
       if (this.retryRefusedDirectories) this.rewind = true
@@ -324,7 +323,8 @@ export class SyncCycle {
           ),
         this.ctx.signal?.(),
         true,
-        this.ctx.opts.peerPublications
+        this.ctx.opts.peerPublications,
+        connectionPrepared
       )
       if (generationBefore !== (await state.getMeta?.(GENERATION_KEY))) {
         await this.retries.load()
@@ -372,6 +372,7 @@ export class SyncCycle {
         }
       await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
         peerPublications: recoveryPeers,
+        replay: peerPort ? { peers: peerPort, pending: pendingPullReplays } : undefined,
         log,
         expected: this.ctx.expected,
         signal: this.ctx.signal?.(),
@@ -406,11 +407,16 @@ export class SyncCycle {
             }),
         log,
       }
-      await resumeReceipts(client, fs, state, { ...common, peerPublications: recoveryPeers })
-      await client.settleDirectory?.()
+      if (!peerPort) await resumeReceipts(client, fs, state, common)
+      if (!peerPort) await client.settleDirectory?.()
       return { common, goneCopies }
     }
     const { common, goneCopies } = await runPeerRecovery(peerPort, recover, scheduling.signal)
+    if (peerPort) {
+      for (const replay of pendingPullReplays) await replay()
+      await resumeReceipts(client, fs, state, common)
+      await client.settleDirectory?.()
+    }
 
     // Read before a rescan winds the cursor back: only a device that has not joined yet joins.
     // A join a process started and did not finish is marked in the state, so a restart after
@@ -497,13 +503,14 @@ export class SyncCycle {
         () => client.scanLocal?.(scanningFs, this.ctx.signal?.()) ?? Promise.resolve()
       )
     const inspection = await this.scanWork(async () => {
-      const { filter } = await peerScanFilter(
+      const { filter, peers } = await peerScanFilter(
         this.ctx.opts.peerPublications,
         scanningFs,
         state,
         this.scanFilter,
         scheduling
       )
+      if (peers?.changed) invalidateInventory()
       return reconciliationScan(
         scanningFs,
         state,
@@ -644,6 +651,7 @@ export class SyncCycle {
     const { filter: currentFilter, peers } = await this.scanWork(() =>
       peerScanFilter(this.ctx.opts.peerPublications, scanningFs, state, this.scanFilter, scheduling)
     )
+    if (peers?.changed) invalidateInventory()
     const known = peers?.changed || peers?.blocked.size ? undefined : observed
     const verifyPaths = await work.set(
       chain(known === undefined ? inspection.found.dirty : [], reported)

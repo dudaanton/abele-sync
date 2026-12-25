@@ -1,4 +1,4 @@
-import type { PeerEffectTurn, PeerPublications } from './peerPublications.js'
+import type { PeerEffectTurn, PeerPublicationAccess } from './peerPublications.js'
 
 const recoveryBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
 
@@ -20,7 +20,7 @@ async function awaitRecoveries<T>(turn: PeerEffectTurn, result: Promise<T>): Pro
 
 /** Custom host turns can share a barrier by supplying the same callable. */
 export function runPeerRecovery<T>(
-  peers: PeerPublications | undefined,
+  peers: PeerPublicationAccess | undefined,
   work: () => Promise<T>,
   signal?: AbortSignal
 ): Promise<T> {

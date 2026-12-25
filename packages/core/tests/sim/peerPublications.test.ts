@@ -124,9 +124,7 @@ it.each([
   const batch = story.startsWith('batch-')
   const editedSwap = story.startsWith('batch-edit')
   const portless = story === 'batch-edit-portless'
-  const withEffectTurn = ['batch-turn-swap', 'queued'].includes(story)
-    ? peerEffectQueue()
-    : undefined
+  const withEffectTurn = peerEffectQueue()
   let unavailableId: string | null = null
   const clients = states.map(() => new V2EngineClient(server.token, { fetch: server.fetch }))
   const makeEngine = (index: number) =>
@@ -428,7 +426,10 @@ it.each(['state.begin#1', 'state.delete#1', 'state.put#3', 'state.setMeta#1', 's
       })
     }
     await state.setCursor(2)
-    const port: PeerPublications = { lookup: (key) => lookupPublication(fs, publisherState, key) }
+    const port: PeerPublications = {
+      withEffectTurn: peerEffectQueue(),
+      lookup: (key) => lookupPublication(fs, publisherState, key),
+    }
     const reconcile = () =>
       new PeerBaselines(port, fs, state, { excluded: () => false }).reconcile({ fileId: 'a' })
     scheduler.cut = cut

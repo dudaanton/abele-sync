@@ -1,4 +1,4 @@
-import { peerOwnershipAllowed, type PeerPublications } from './peerPublications.js'
+import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import type { FileSystem } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
 import type { StateStore } from './state.js'
@@ -78,7 +78,7 @@ export async function retireConflictResidue(
   path: string,
   fileId: string,
   hash: (bytes: Uint8Array) => Promise<string>,
-  peers?: PeerPublications
+  peers?: PeerPublicationAccess
 ): Promise<boolean> {
   if (!fs.conditionalFile || !fs.fileIdentity || !state.getMeta || !state.setMeta) return false
   const raw = await state.getMeta(key(path))
