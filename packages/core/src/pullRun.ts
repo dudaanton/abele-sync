@@ -500,7 +500,7 @@ export class Puller {
         (await this.fs.stat(row.path)) === null
       )
         captures.push({ change, revision })
-      else if (await this.preserveMoveEdits(row, generation)) changes.push(change)
+      else if (await this.preserveMoveEdits(row.file_id, row, generation)) changes.push(change)
       else this.hold(change)
     }
     let clearedAbsentHold = false
@@ -520,9 +520,9 @@ export class Puller {
         held?.change.op === 'delete' &&
         held.change.seq > 0 &&
         held.change.seq <= head
-      )
-        changes.push(held.change)
-      else if (entry && (await this.fs.stat(entry.path)) === null)
+      ) {
+        if (await this.preserveMoveEdits(id, null, generation)) changes.push(held.change)
+      } else if (entry && (await this.fs.stat(entry.path)) === null)
         changes.push(goneFrom(entry, head))
       else if (!entry) {
         const held = this.holds.records.get(id)
@@ -552,8 +552,11 @@ export class Puller {
   }
 
   /** Preserve distinct bytes under the same restriction that protects the move. */
-  private async preserveMoveEdits(row: ManifestItem, generation: string | null): Promise<boolean> {
-    const id = row.file_id
+  private async preserveMoveEdits(
+    id: string,
+    row: ManifestItem | null,
+    generation: string | null
+  ): Promise<boolean> {
     const revision = this.recoveryOwners.get(id)
     if (!revision) return true
     const peers = this.opts.peerPublications
@@ -563,7 +566,7 @@ export class Puller {
       if (record.revision !== revision || (await generationOf(this.state)) !== generation)
         return false
       if (
-        this.opts.filter.excluded(row.path, row.size) ||
+        (row && this.opts.filter.excluded(row.path, row.size)) ||
         record.paths.some((path) => this.defers(path.normalize('NFC')))
       )
         return true
@@ -577,10 +580,11 @@ export class Puller {
         const base = await this.state.byFileId(id)
         if (occupant && occupant.fileId !== id) {
           if (
-            occupant.path === path &&
-            base?.versionId === row.version_id &&
-            base.wirePath === row.path &&
-            caseKey(path) !== caseKey(base.path)
+            !row ||
+            (occupant.path === path &&
+              base?.versionId === row.version_id &&
+              base.wirePath === row.path &&
+              caseKey(path) !== caseKey(base.path))
           )
             continue
           return false
@@ -608,7 +612,10 @@ export class Puller {
           record.baseline?.versionId === base?.versionId &&
           record.baseline?.sha === proof.sha &&
           record.baseline.size === proof.size &&
-          (row.sha !== proof.sha || row.size !== proof.size || caseKey(path) !== caseKey(row.path))
+          (!row ||
+            row.sha !== proof.sha ||
+            row.size !== proof.size ||
+            caseKey(path) !== caseKey(row.path))
         ) {
           const retained = await retainRemoval(
             this.fs,
@@ -636,6 +643,7 @@ export class Puller {
           continue
         }
         if (
+          !row ||
           [record.baseline, record.incoming, row].some(
             (item) => item?.sha === proof.sha && item.size === proof.size
           )
@@ -725,7 +733,7 @@ export class Puller {
             ) {
               // A separately published identity can own this path after the
               // original intent settles at the current head.
-              if (!record || (record.interruptedMove && !entry)) return
+              if (!record) return
               const occupant = await tx.get(path)
               if (!occupant || occupant.fileId === id) return
             }

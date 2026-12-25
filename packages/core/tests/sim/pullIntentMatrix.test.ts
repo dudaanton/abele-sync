@@ -239,8 +239,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
-  // Current-head recovery covers 180 create/update cells and 36 move/rename
-  // installations superseded by an update, onward move or withdrawal.
+  // Current-head recovery covers 180 create/update cells and 72 move/rename
+  // installation cells without an intermediate legacy hold.
   const recoverFromHead =
     !peer &&
     !extra &&
@@ -249,7 +249,6 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       intent === 'update' ||
       intent === 'installed update' ||
       ((intent === 'move' || intent === 'rename') &&
-        (event === 'update' || event === 'move' || event === 'withdrawal') &&
         local !== 'edit' &&
         local !== 'recreate different'))
   const run = known ? it.fails : it
