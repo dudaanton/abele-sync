@@ -24,6 +24,7 @@ import {
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
+import { legacyPullDeleteHold, protectedMovePaths } from './pullReconciliation.js'
 import {
   decidingSizes,
   holdRenamed,
@@ -450,16 +451,6 @@ async function pairRenames(
   return moves
 }
 
-function holdsInferredDelete(raw: string | null | undefined): boolean {
-  if (raw == null) return false
-  try {
-    return JSON.parse(raw)?.from !== null
-  } catch {
-    // A damaged record may still belong to an unfinished move.
-    return true
-  }
-}
-
 /**
  * Read the vault and say what to commit.
  *
@@ -495,6 +486,15 @@ export async function scan(
   const skip = (path: string, reason: string): void => {
     skipped.push({ path, reason })
     opts.log?.(`scan: skipped ${path}: ${reason}`)
+  }
+  const protectedPaths = await protectedMovePaths(state)
+  if (protectedPaths.size) {
+    const previousFilter = filter
+    filter = {
+      unresolved: previousFilter.unresolved,
+      excluded: (path, size) =>
+        protectedPaths.has(caseKey(path)) || previousFilter.excluded(path, size),
+    }
   }
   const heldDirectories = await heldDirectoryPaths(state)
   if (heldDirectories.size) {
@@ -942,6 +942,7 @@ export async function scan(
     dirty.add(path)
     dirty.add(record.target.normalize('NFC'))
   }
+  const legacyDeleteHeld = missing.length ? await legacyPullDeleteHold(state) : undefined
   for (const entry of missing) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
@@ -951,7 +952,7 @@ export async function scan(
       !unresolvedRename(entry) &&
       !held.has(entry) &&
       !doubted.has(entry.size) &&
-      !holdsInferredDelete(await state.getMeta?.(`pull-write:${entry.fileId}`))
+      !(await legacyDeleteHeld?.(entry.fileId))
     ) {
       const op = opOf(entry, undefined)
       ops.push(op)

@@ -215,6 +215,37 @@ export async function currentHeadOwners(state: StateStore): Promise<Map<string, 
   return new Map(JSON.parse((await state.getMeta?.(CURRENT_HEAD_OWNERS)) ?? '[]'))
 }
 
+/** Both public names remain off limits while the old move baseline is tracked. */
+export async function protectedMovePaths(state: StateStore): Promise<Set<string>> {
+  const paths = new Set<string>()
+  for (const [id, revision] of await currentHeadOwners(state)) {
+    const record = await reconciliationById(state, id)
+    if (record?.revision !== revision || !record.interruptedMove || !record.baseline) continue
+    const entry = await state.byFileId(id)
+    if (entry?.versionId !== record.baseline.versionId) continue
+    for (const path of record.paths) paths.add(caseKey(path))
+  }
+  return paths
+}
+
+/** Before conversion, only a pending move can explain a missing tracked name.
+ * A deferred in-place write still permits an ordinary local deletion. */
+export async function legacyPullDeleteHold(state: StateStore) {
+  const keys = await state.metadataKeys?.('pull-write:')
+  const pending = keys && new Set(keys)
+  return async (id: string): Promise<boolean> => {
+    const key = `pull-write:${id}`
+    if (pending && !pending.has(key)) return false
+    const raw = await state.getMeta?.(key)
+    if (raw == null) return false
+    try {
+      return JSON.parse(raw)?.from !== null
+    } catch {
+      return true
+    }
+  }
+}
+
 export async function saveCurrentHeadOwners(tx: StateStore, owners: Map<string, string>) {
   await tx.setMeta?.(CURRENT_HEAD_OWNERS, owners.size ? JSON.stringify([...owners]) : null)
 }

@@ -10,9 +10,42 @@ import {
   type ScanResult,
   type StateEntry,
 } from '../../src/index.js'
+import { saveCurrentHeadOwners, writeReconciliation } from '../../src/pullReconciliation.js'
 
 /** A filter that lets everything through: the scanner's own guards still apply. */
 const ALL: ScanFilter = { excluded: () => false }
+
+it('holds both names of a durable move handoff in a standalone scan', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const baseline = {
+    path: 'source.bin',
+    wirePath: 'source.bin',
+    fileId: 'moving',
+    versionId: 'v1',
+    sha: await sha256(encodeText('original')),
+    size: 8,
+    mtime: 1,
+  }
+  await state.put(baseline)
+  await fs.writeAtomic('target.bin', encodeText('original'), 1)
+  await writeReconciliation(state, baseline.fileId, {
+    schema: 1,
+    connection: 'local',
+    generation: null,
+    revision: 'move',
+    fileId: baseline.fileId,
+    paths: [baseline.path, 'target.bin'],
+    baseline,
+    incoming: null,
+    interruptedMove: true,
+    artifacts: [],
+  })
+  await saveCurrentHeadOwners(state, new Map([[baseline.fileId, 'move']]))
+  expect((await scan(fs, state, ALL)).ops).toEqual([])
+  await fs.writeAtomic('unrelated.bin', encodeText('unrelated'), 2)
+  expect((await scan(fs, state, ALL)).ops).toMatchObject([{ op: 'create', path: 'unrelated.bin' }])
+})
 
 it('holds an inferred delete while the missing identity has a pull intent', async () => {
   const fs = new MemoryFileSystem()
@@ -32,6 +65,24 @@ it('holds an inferred delete while the missing identity has a pull intent', asyn
   expect((await scan(fs, state, ALL)).ops).toEqual([
     { op: 'delete', file_id: 'moving', base_version_id: 'v1' },
   ])
+})
+
+it('does not probe legacy intent keys for ordinary missing rows', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const sha = await sha256(encodeText('original'))
+  for (const id of ['first', 'second']) {
+    const path = id + '.bin'
+    await state.put({ path, wirePath: path, fileId: id, versionId: 'v1', sha, size: 8, mtime: 1 })
+  }
+  const getMeta = state.getMeta.bind(state)
+  let probes = 0
+  state.getMeta = async (key) => {
+    if (key.startsWith('pull-write:')) probes++
+    return getMeta(key)
+  }
+  expect((await scan(fs, state, ALL)).ops).toHaveLength(2)
+  expect(probes).toBe(0)
 })
 
 it('reports normalization twins and holds a known loser after the tracked winner disappears', async () => {

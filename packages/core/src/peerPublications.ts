@@ -1,8 +1,7 @@
 import {
-  currentHeadOwners,
   hasUnresolvedReconciliation,
   lookupReconciliation,
-  reconciliationById,
+  protectedMovePaths,
   type ReconciliationLookup,
   type ReconciliationRecord,
 } from './pullReconciliation.js'
@@ -424,14 +423,7 @@ export async function peerScanFilter(
   filter: ScanFilter,
   scheduling: ScanScheduling
 ) {
-  const protectedPaths = new Set<string>()
-  for (const [id, revision] of await currentHeadOwners(state)) {
-    const record = await reconciliationById(state, id)
-    if (record?.revision !== revision || !record.interruptedMove || !record.baseline) continue
-    const entry = await state.byFileId(id)
-    if (entry?.versionId !== record.baseline.versionId) continue
-    for (const path of record.paths) protectedPaths.add(caseKey(path))
-  }
+  const protectedPaths = await protectedMovePaths(state)
   const excluded = (path: string, size: number) =>
     protectedPaths.has(caseKey(path)) || filter.excluded(path, size)
   const peers = port

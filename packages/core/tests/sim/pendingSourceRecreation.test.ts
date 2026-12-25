@@ -12,6 +12,7 @@ import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { DurableStateStore } from './durableState.js'
 import { SimScheduler, EpochError } from './scheduler.js'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
 
 it.each([
   [false, false, false, true],
@@ -168,15 +169,19 @@ it.each([
         expect(fs.stages.get(stage.id)?.bytes).toEqual(bytes)
         expect(JSON.parse((await state.getMeta('pull-write:sample'))!).heldOrder).toBeUndefined()
       }
-      // Unverified evidence remains a recovery obligation, not a verified held cache.
-      if (unsealable)
-        await expect(recoverPendingPullWrites(fs, state, ['sample'], client)).rejects.toMatchObject(
-          {
-            reason: 'recovery-required',
-          }
-        )
-      else await recoverPendingPullWrites(fs, state, ['sample'], client)
+      await recoverPendingPullWrites(fs, state, ['sample'], client)
+      // An unverifiable stage is retired only after protecting both names.
+      if (unsealable) {
+        expect(await state.getMeta('pull-write:sample')).toBeNull()
+        expect(fs.stages.has(stage.id)).toBe(false)
+        for (const path of [from, to])
+          expect(await lookupReconciliation([state], { path })).toMatchObject({
+            status: 'unresolved',
+          })
+      }
       expect(fs.snapshot().get(from)).toEqual(recreated)
+      expect(fs.snapshot().has(to)).toBe(false)
+      expect(await state.byFileId('sample')).toEqual(base)
       await fs.writeAtomic(from, new Uint8Array([9]), 1001)
       const found = await scan(fs, state, { excluded: () => false })
       expect(found.ops).not.toContainEqual(expect.objectContaining({ file_id: 'sample' }))
