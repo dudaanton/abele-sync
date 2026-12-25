@@ -647,21 +647,26 @@ export async function retainRemoval(
     const rows = await retentionSnapshot(fs)
     // A sequenced replacement can have its own victim at a path already
     // captured for a different identity. The effect still checks authorization.
-    if (
-      rows.some(
-        (row) =>
-          row.path === op.path &&
-          row.phase !== 'committed' &&
-          row.phase !== 'restored' &&
-          !(
-            options.peerAware &&
-            row.expected.identity &&
-            op.expected?.identity &&
-            row.expected.identity !== op.expected.identity
-          )
-      )
-    )
+    for (const row of rows) {
+      if (row.path !== op.path || row.phase === 'committed' || row.phase === 'restored') continue
+      if (options.peerAware) {
+        // A stopped allocation with no victim has transferred no bytes.
+        // Leave its record for its owner and let the next capture authorize itself.
+        if (
+          row.phase === 'prepared' &&
+          !activeCohorts.has(row.id) &&
+          (await fs.stat(row.victim)) === null
+        )
+          continue
+        if (
+          row.expected.identity &&
+          op.expected?.identity &&
+          row.expected.identity !== op.expected.identity
+        )
+          continue
+      }
       return false
+    }
     if (op.expected === null || (await fs.stat(op.path)) === null)
       return (await fs.conditionalFile?.({ ...op, expected: null })) ?? false
     const id = options.id ?? crypto.randomUUID()
