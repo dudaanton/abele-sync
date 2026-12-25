@@ -437,6 +437,8 @@ const shardCount = 32
 // (546 cells), verifying installation evidence and finishing the ledger commit.
 // Prepared update: 231 buffered cuts (1,386 cells) and 223 staged cuts
 // (1,338 cells), from baseline checks through publication and artifact cleanup.
+// Installed update: 89 buffered cuts (534 cells) and 91 staged cuts
+// (546 cells), with exact object evidence for intentional post-install removal.
 // The historical replay matrix still runs below.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
@@ -446,6 +448,8 @@ for (const [kind, mode, start] of [
   ['create', 'staged', 'installed'],
   ['update', 'buffered', 'prepared'],
   ['update', 'staged', 'prepared'],
+  ['update', 'buffered', 'installed'],
+  ['update', 'staged', 'installed'],
 ] as const) {
   const scenario = `${kind} ${mode} ${start}`
   let baseline: Promise<string[]> | undefined
