@@ -66,13 +66,13 @@ export async function recoverPullEvictions(
               )
             if (
               !same ||
-              (await fs.stat(base.path)) !== null ||
               !(await peerOwnershipAllowed(
                 peers,
                 tx,
                 [{ path: base.path }, { fileId: base.fileId }],
                 { row: base }
-              ))
+              )) ||
+              (await fs.stat(base.path)) !== null
             )
               return
             checkCancellation(signal)

@@ -229,6 +229,28 @@ it('rechecks absence after entering eviction publication', async () => {
   expect(f.retries.list()).toHaveLength(2)
 })
 
+it('keeps the eviction pending when the path is recreated during peer validation', async () => {
+  const f = await fixture()
+  const bytes = new Uint8Array([9])
+  await recoverPullEvictions(
+    f.fs,
+    f.state,
+    undefined,
+    f.retries,
+    {},
+    {
+      lookup: async () => {
+        await f.fs.writeAtomic(f.base.path, bytes, 2)
+        return { status: 'none' }
+      },
+    }
+  )
+  expect(await f.state.get(f.base.path)).toEqual(f.base)
+  expect(await f.state.getMeta(f.key)).toBe(f.raw)
+  expect(await f.fs.read(f.base.path)).toEqual(bytes)
+  expect(f.retries.list()).toHaveLength(2)
+})
+
 it('rechecks a directory refusal at eviction publication', async () => {
   const f = await fixture()
   let blocked = false
