@@ -213,9 +213,10 @@ it('adopts a peer placement over an unpublished buffered download', async () => 
   const fs = new MemoryStreamingFS(new SimScheduler(1))
   const state = new MemoryStateStore()
   const base = await row()
-  const entry = { ...base, versionId: 'v2' }
+  const content = new Uint8Array([2])
+  const entry = { ...base, versionId: 'v2', sha: await sha256(content) }
   await state.put(base)
-  await fs.writeAtomic(base.path, bytes, 1)
+  await fs.writeAtomic(base.path, content, 1)
   await state.setMeta(
     'pull-write:f',
     JSON.stringify({
@@ -226,7 +227,7 @@ it('adopts a peer placement over an unpublished buffered download', async () => 
       target: base.path,
       from: null,
       base,
-      sha: base.sha,
+      sha: entry.sha,
       size: 1,
       mtime: 1,
       receiptId: 'unwritten',
@@ -252,4 +253,69 @@ it('adopts a peer placement over an unpublished buffered download', async () => 
   await peers.reconcile({ fileId: 'f' })
   expect(await state.byFileId('f')).toEqual(entry)
   expect(await state.getMeta('pull-write:f')).toBeNull()
+})
+
+it('recovers two buffered pulls interrupted at competing durable intents', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  let resume!: () => void
+  const bothDurable = new Promise<void>((resolve) => {
+    resume = resolve
+  })
+  let ready = 0
+  let gate = true
+  const pending = 'pull-write:f'
+  class Ledger extends MemoryStateStore {
+    private arrived = false
+    override async transaction<T>(fn: (tx: StateStore) => Promise<T>): Promise<T> {
+      const result = await super.transaction(fn)
+      if (gate && !this.arrived && (await this.getMeta(pending))) {
+        this.arrived = true
+        if (++ready === 2) resume()
+        await bothDurable
+      }
+      return result
+    }
+  }
+  const states = [new Ledger(), new Ledger()]
+  const file = {
+    file_id: 'f',
+    version_id: 'v2',
+    seq: 2,
+    path: 'y.bin',
+    kind: 'attachment',
+    sha: await sha256(bytes),
+    size: 1,
+    mtime: 1,
+  }
+  const client = {
+    manifest: async () => ({ items: [file], head_seq: 2, next: null }),
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+    getBlob: async () => bytes,
+  } as unknown as EngineClient
+  const ports: PeerPublications[] = states.map((_, index) => ({
+    lookup: async () => ({
+      status: ready === 2 && (await states[1 - index]!.getMeta(pending)) ? 'unavailable' : 'none',
+    }),
+  }))
+  const sync = (index: number) =>
+    pull(client, fs, states[index]!, {
+      peerPublications: ports[index],
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+    })
+  const reports = await Promise.all(states.map((_, index) => sync(index)))
+  expect(reports.map((report) => report.held.length)).toEqual([1, 1])
+  expect(await fs.stat(file.path)).toBeNull()
+  gate = false
+  await Promise.all(
+    states.map((state, index) =>
+      recoverPendingPullWrites(fs, state, ['f'], client, { peerPublications: ports[index] })
+    )
+  )
+  for (const state of states) expect(await state.getMeta(pending)).toBeNull()
+  await sync(0)
+  await sync(1)
+  expect(await fs.read(file.path)).toEqual(bytes)
+  for (const state of states) expect(await state.byFileId('f')).toMatchObject({ versionId: 'v2' })
 })

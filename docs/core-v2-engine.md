@@ -112,9 +112,11 @@ tombstone again inside its transaction and leaves the physical path alone.
 
 A general ordering rule needs a host decision that distinguishes an
 unexecuted intent from an uncertain or active effect. Among conflicting
-unexecuted intents, an atomic grant to the lowest ledger ID makes every
-wait point from a higher ID to a lower one. Such edges cannot form a
-cycle, including across three ledgers. The lookup result `unavailable`
+unexecuted intents, an atomic grant to the lowest ledger ID makes waits
+between contenders point from a higher ID to a lower one. A granted
+owner must finish or yield without waiting on another contender. The
+strictly descending edges cannot form a cycle, including across three
+ledgers. The lookup result `unavailable`
 currently carries neither that distinction nor a turn grant. It continues
 to block effects with uncertain ownership.
 
