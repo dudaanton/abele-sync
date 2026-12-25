@@ -11,6 +11,7 @@ import {
   captureRemoval,
   commitRemoval,
   recoverRemovals,
+  replacesCapturedRemoval,
   prepareCaptureCohort,
   type RemovalCohort,
 } from './removalRetention.js'
@@ -73,6 +74,7 @@ import type {
   MembershipEvent,
 } from './departureSettlement.js'
 import { predatesDeparture } from './departureSettlement.js'
+import { pullHistoryKey } from './pullHistory.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
@@ -899,7 +901,15 @@ export class V2EngineClient implements EngineClient {
       if (!(await allowed(tx))) return false
       if (this.authoredDepartures.has(event.path))
         await writeDepartureMark(tx, AUTHORED_MARK, event.path, false)
-      await writeDepartureMark(tx, DEPARTURE_MARK, event.path, true)
+      // A prior deletion may have already captured the old identity. A new
+      // object at that path is a local create and must remain eligible to scan.
+      const recreated =
+        base === null &&
+        this.connectionInfo?.scope.kind === 'folder' &&
+        !(await pathOccupant(fs, tx, event.path, event.file_id)) &&
+        (await tx.getMeta?.(pullHistoryKey(event.file_id))) != null &&
+        (await replacesCapturedRemoval(fs, event.path))
+      await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !recreated)
       if (base) {
         await tx.delete(base.path)
         await commitRemoval(tx, base, fs)
@@ -917,7 +927,8 @@ export class V2EngineClient implements EngineClient {
       }
       afterStateCommit(tx, () => {
         this.authoredDepartures.delete(event.path)
-        this.departed.add(event.path)
+        if (recreated) this.departed.delete(event.path)
+        else this.departed.add(event.path)
         this.files.delete(event.path)
       })
       return true

@@ -418,6 +418,17 @@ export async function retentionSnapshot(
   return recent.size === 0 ? [...base.values()] : [...new Map([...base, ...recent]).values()]
 }
 
+export async function replacesCapturedRemoval(fs: FileSystem, path: string): Promise<boolean> {
+  const identity = await fs.fileIdentity?.(path)
+  if (identity == null) return false
+  for (const row of await retentionSnapshot(fs)) {
+    if (row.path !== path || row.phase !== 'committed') continue
+    const victim = await fs.fileIdentity?.(row.victim)
+    if (victim != null && victim !== identity) return true
+  }
+  return false
+}
+
 type Owners = ReadonlyMap<string, RetainedRemoval>
 interface RetentionRecord {
   /** The summary's hash; null when there is none yet. */
