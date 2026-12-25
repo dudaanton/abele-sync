@@ -645,16 +645,18 @@ export class V2EngineClient implements EngineClient {
         )
           return null
         const proof = await peers.lookup({ fileId: event.file_id })
+        const current = await tx.byFileId(event.file_id)
+        // An earlier peer deletion can already have retired the captured
+        // baseline. The new departure then only acknowledges membership.
         if (
           proof.status !== 'removed' ||
           proof.generation !== row.generation ||
-          proof.seq < event.cursor ||
+          (proof.seq < event.cursor && (current !== null || (await fs.stat(base.path)) !== null)) ||
           proof.fileId !== base.fileId ||
           proof.path !== base.path ||
           proof.wirePath !== base.wirePath
         )
           return null
-        const current = await tx.byFileId(event.file_id)
         if (current && (current.path !== base.path || current.versionId !== base.versionId))
           return null
         return { proof, current }
