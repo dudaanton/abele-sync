@@ -273,7 +273,7 @@ export class Puller {
   private followedCheckpoint = false
   private latestSnapshot = false
   private currentHeadPlacement = false
-  private peerCapturePlacement: { fileId: string; revision: string } | null = null
+  private peerCapturePlacement: { fileId: string; revision: string; target: string } | null = null
   private recoveryOwners = new Map<string, string>()
 
   private wantsCurrentHead(id: string): boolean {
@@ -315,7 +315,9 @@ export class Puller {
             // capture restriction. The owning ledger keeps the victim.
             return record &&
               this.peerCapturePlacement?.fileId === record.fileId &&
-              this.peerCapturePlacement.revision === record.revision
+              this.peerCapturePlacement.revision === record.revision &&
+              (record.paths[0] === this.peerCapturePlacement.target ||
+                (record.paths[0] !== undefined && (await this.fs.stat(record.paths[0])) === null))
               ? { status: 'none' }
               : result
           },
@@ -431,16 +433,22 @@ export class Puller {
     const lookup = await peers.lookupReconciliation({ fileId: change.file_id })
     if (lookup.status !== 'unresolved' || lookup.records.length !== 1) return null
     const [record] = lookup.records
-    return record &&
-      record.generation ===
-        (generation === undefined ? await generationOf(this.state) : generation) &&
-      record.paths.length === 1 &&
-      (record.paths[0] === change.path ||
-        record.paths[0] === change.prev_path ||
-        (change.op !== 'delete' && !(await this.state.byFileId(change.file_id)))) &&
-      record.artifacts.some((artifact) => artifact.kind === 'capture')
-      ? record.revision
-      : null
+    if (
+      !record ||
+      record.generation !==
+        (generation === undefined ? await generationOf(this.state) : generation) ||
+      record.paths.length !== 1 ||
+      !record.artifacts.some((artifact) => artifact.kind === 'capture')
+    )
+      return null
+    if (change.op === 'delete') return record.paths[0] === change.path ? record.revision : null
+    const entry = await this.state.byFileId(change.file_id)
+    if (
+      !entry ||
+      (entry.path === record.paths[0] && entry.versionId === record.baseline?.versionId)
+    )
+      return record.revision
+    return null
   }
 
   private async settlePeerCapture(change: ChangeItem, generation: string | null): Promise<boolean> {
@@ -494,9 +502,10 @@ export class Puller {
     for (const row of items) {
       const change = asCreate(row)
       const revision = await this.peerCaptureRevision(change, generation)
+      const entry = revision ? await this.state.byFileId(row.file_id) : null
       if (
         revision &&
-        !(await this.state.byFileId(row.file_id)) &&
+        (!entry || (await this.fs.stat(entry.path)) === null) &&
         (await this.fs.stat(row.path)) === null
       )
         captures.push({ change, revision })
@@ -537,7 +546,7 @@ export class Puller {
     try {
       if (changes.length) await this.page(changes)
       for (const { change, revision } of captures) {
-        this.peerCapturePlacement = { fileId: change.file_id, revision }
+        this.peerCapturePlacement = { fileId: change.file_id, revision, target: change.path }
         try {
           await this.page([change])
         } finally {

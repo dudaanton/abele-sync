@@ -720,7 +720,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           }
 
           if (peer.action !== 'nothing') {
-            await syncPeer()
+            const captureSupersededWhileStopped =
+              intent === 'removal' &&
+              peer.cut === 'after capture' &&
+              (peer.action === 'update' || peer.action === 'move on')
+            if (!captureSupersededWhileStopped) await syncPeer()
             if (peer.action !== 'complete') {
               const version =
                 intent === 'removal' && peer.action !== 'delete'
