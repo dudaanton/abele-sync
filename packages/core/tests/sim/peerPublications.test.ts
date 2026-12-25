@@ -38,6 +38,8 @@ it.each([
   'batch-replacement',
   'batch-onward',
   'batch-edit',
+  'batch-edit-before',
+  'batch-edit-during',
   'batch-edit-portless',
   'batch-reuse',
   'equal-content',
@@ -176,18 +178,9 @@ it.each([
       if (story === 'double-replacement') await drop(await create('c.bin', 'temporary'))
       await move(b, 'c.bin')
     } else {
-      await move(a, 'c.bin')
-      if (!batch) await first.sync()
-      await move(b, 'a.bin')
-      if (!batch) await first.sync()
-      if (c) {
-        await move(c, 'b.bin')
-        if (!batch) await first.sync()
-      }
-      await move(a, c ? 'e.bin' : 'b.bin')
-      if (editedSwap) {
+      const editA = async () => {
         const file = (await remote.manifest()).items.find((item) => item.file_id === a)!
-        await remote.commit([
+        const result = await remote.commit([
           {
             op: 'modify',
             file_id: a,
@@ -196,7 +189,20 @@ it.each([
             mtime: 2000,
           },
         ])
+        expect(result.results[0]?.status).toBe('applied')
       }
+      if (story === 'batch-edit-before') await editA()
+      await move(a, 'c.bin')
+      if (story === 'batch-edit-during') await editA()
+      if (!batch) await first.sync()
+      await move(b, 'a.bin')
+      if (!batch) await first.sync()
+      if (c) {
+        await move(c, 'b.bin')
+        if (!batch) await first.sync()
+      }
+      await move(a, c ? 'e.bin' : 'b.bin')
+      if (story === 'batch-edit' || portless) await editA()
       if (story === 'batch-reuse') await create('c.bin', 'unrelated replacement')
       await first.sync()
       if (batch) {

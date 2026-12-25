@@ -878,7 +878,6 @@ export class Puller {
       if (
         base === null ||
         base.wirePath !== move.prev_path ||
-        base.sha !== move.sha ||
         this.passedOver(move) ||
         this.isDirty(move, base) ||
         this.isNoted(move, base) ||
@@ -889,7 +888,7 @@ export class Puller {
       )
         continue
       try {
-        await this.pageItems([move], peers, undefined, true)
+        await this.pageItems([move], peers, undefined, base.sha === move.sha)
       } finally {
         // Only the final obligations advance the feed frontier.
         this.lastCompleted = null
