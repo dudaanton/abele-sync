@@ -70,11 +70,14 @@ export type PeerEffectTurn = {
  * base and its path. For a push, the commit journal precedes the request. Retained
  * push-receipt:<fileId> results and the host's conditional installation receipts
  * name affected IDs and paths when settlement must resume.
- * Keep relevant lookups unavailable when the effect's outcome cannot be established.
+ * Without turns, keep relevant lookups unavailable when the effect's outcome cannot
+ * be established. With turns, recovery settles outstanding effects before ordinary
+ * work and lookup uses completed rows. Private stages carry no ownership claim.
  * Recovery can settle the intent and publish the completed row before retiring its receipt.
  * An intent, equal bytes or the publishing ledger's cursor cannot prove an installation.
- * A host that cannot verify a recorded object's ownership must report unavailable until
- * it can distinguish a subsequent edit from another placement. On hosts without
+ * Without turns, a host that cannot verify a recorded object's ownership must report
+ * unavailable until it can distinguish a subsequent edit from another placement.
+ * On hosts without
  * stable file identity, a ready host index supplies this evidence: matching size
  * and mtime preserve the verified baseline, a changed stamp denotes a subsequent
  * edit, and an absent path has no live placement. An unready index is unavailable.

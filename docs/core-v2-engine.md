@@ -94,11 +94,11 @@ up or a newer publication supersedes them. The post-commit `onApplied`
 notification is independent of this record.
 
 Read outstanding pull-write intents, removal decisions and push journals
-when rebuilding the path and identity lookup after restart. A pending intent
-does not establish publication. Return `unavailable` for relevant unreadable
-state, effects whose outcome cannot yet be established, or ambiguous ownership.
-Return `none` after a successful lookup with no applicable evidence. Keep
-unavailable results scoped to affected files.
+when recovering the ledger after restart. Hosts using turns serve settled
+publications and return `unavailable` for unreadable ledgers or an index
+that is still loading. Without turns, unresolved effects and ambiguous
+ownership also return `unavailable`. Return `none` after a successful lookup
+with no applicable evidence. Keep unavailable results scoped to affected files.
 Lookups can run inside conditional filesystem effects. They must be read-only
 and complete without acquiring placement locks or waiting on another engine.
 
@@ -114,26 +114,37 @@ Hosts can share `peerEffectQueue()` as the `withEffectTurn` port for
 overlapping engines on the same server and vault. The queue is FIFO.
 Cancellation removes a waiter's right to run. Once a callback starts, it
 holds the turn until it settles, including on failure or cancellation.
+Pass the same function to all overlapping engines, including its
+`recover` method. The method queues each starting engine's recovery, then
+holds its caller at the barrier until the other pending recoveries have
+finished. An engine admitted after startup recovers under the same queue.
 
-Buffered pull writes and moves use the turn when both the new content
-and any tracked source are at most 1 MiB. Pull removals use it for
-tracked files of at most 1 MiB. This bounds the payload presented to
-these paths. Conditional file operations and publication checks can
-still read local bytes. Transfers are prepared outside the turn, and
-bounded pull recovery takes turns for unwritten-create retirement and
-local adoption. The final push authority check persists the exact attempted journal
-before releasing the turn and issuing the request.
+An effect turn covers the authority check, durable intent, physical effect
+and ledger publication. A fresh streaming pull downloads and seals a
+private stage before requesting a turn. The ledger records only the stage
+ID while it is private. Recovery can discard that stage, and peer lookup
+ignores it. One transaction exchanges the private marker for a pull intent.
+Removal, departure and conflict-copy operations use turns for their
+physical effects. Buffered pulls finish preparing the incoming bytes before
+acquiring the turn. Push authorization saves the exact
+attempted journal before releasing the turn and issuing its server request.
+Verdict content is prepared before the engine takes a turn for each
+filesystem update and its ledger acknowledgement.
 
-A complete effect-turn protocol must also separate private staging from
-public effect intents and cover recovery on startup across engines, departures and
-conflict effects. A large file needs a sealed private stage prepared
-outside the turn and a bounded host publication operation, such as a
-conditional rename. Copying or hashing the whole file under the turn
-would make other engines wait for work proportional to its size. Once all effects use one queue and do not request
-another turn while holding it, the active effect cannot wait on a
-queued peer. FIFO then lets each queued engine advance after the prior
-callback finishes. Until that coverage is in place, an unresolved
-intent can still block a peer.
+A host should publish a sealed stage with a bounded operation, such as a
+rename or a hard link. A host that needs to copy should cap the bytes copied
+per installation. The Node host uses a hard link and checks the live
+stage's filesystem revision against its sealed revision. Verification of a
+displaced victim and recovery of a reopened stage can still reread local bytes.
+
+Each recovery releases the queue before waiting at the startup barrier.
+Recovery helpers use a peer port without turn acquisition because their
+caller already holds the turn. An ordinary pull waits for its local
+settlement order before taking a turn. Inside the turn, peer lookups read
+published evidence without acquiring another turn or waiting on a peer.
+Two or three callers therefore have the same ordering: a queued callback
+waits only for callbacks ahead of it, which can finish independently of
+the callers behind them.
 
 If several changes permute occupied paths, a connection with the old ledger
 checks the peer publications for the whole group, including any member that
@@ -141,8 +152,9 @@ was removed or whose path was reused. It reassigns the rows in a single
 transaction after rechecking the evidence. A member without proof holds the
 group until a later pull can verify it. This adoption leaves the files in
 place. Later changes act on the proven placement. When a connection is the
-first to receive a pure move cycle, it preserves the feed move through an
-empty temporary path so it can apply the final moves with ordinary recovery.
+first to receive a move cycle, it keeps the page's full history while planning
+how to vacate temporary names. The latest versions still determine the final
+contents, whether the edits occur before, during, or after the moves.
 Recovery can settle an interrupted buffered rename when its intent binds the
 source object and the destination still contains that object with verified
 bytes. Without this evidence, the interrupted move remains a recovery
@@ -161,9 +173,9 @@ The host contract is:
 7. Store tombstones with former paths, identity, version, and sequence. A tombstone
    does not retire the path index entry of a replacement file.
 8. Expose records after commit and tolerate callback replay after rollback.
-9. Rebuild indexes and unresolved-effect evidence before either engine starts.
+9. Rebuild indexes and recover unresolved effects before allowing ordinary work.
    Keep records until they are safely superseded or consumed.
-10. Return `unavailable` for unresolved ownership and `none` for established absence.
+10. Return `unavailable` while a ledger or index cannot be read and `none` when a lookup finds no applicable evidence.
     Lookups are read-only and do not take placement locks.
 
 The current physical owner remains relevant after the consumer advances its feed
