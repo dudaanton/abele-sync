@@ -4,9 +4,11 @@ import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
   SyncEngine,
   V2EngineClient,
+  peerEffectQueue,
   selectiveDefaults,
   sha256,
   type EngineClient,
+  type PeerPublication,
 } from '../../src/index.js'
 import { DurableStateStore } from './durableState.js'
 import {
@@ -405,6 +407,235 @@ it('covers crashable saved steps across two overlapping engines', async () => {
         await story(server, seed, cut, scenario)
       } catch (error) {
         throw new Error(`peer story seed ${seed}, cut ${cut}`, { cause: error })
+      }
+    }
+  } finally {
+    await server.close()
+  }
+}, 120_000)
+
+async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, seed: number) {
+  const scheduler = new SimScheduler(seed)
+  const remote = new V2SyncClient(server.token, server.fetch)
+  let fs = new MemoryStreamingFS(scheduler)
+  const count = seed % 4 === 0 ? 3 : 2
+  let states = Array.from({ length: count }, () => new DurableStateStore(scheduler))
+  const turn = peerEffectQueue()
+  let turnActive = false
+  const guardedTurn =
+    <T>(work: () => Promise<T>) =>
+    async () => {
+      expect(turnActive).toBe(false)
+      turnActive = true
+      try {
+        return await work()
+      } finally {
+        turnActive = false
+      }
+    }
+  const withEffectTurn = Object.assign(
+    <T>(work: () => Promise<T>, signal?: AbortSignal) => turn(guardedTurn(work), signal),
+    {
+      recover: <T>(work: () => Promise<T>, signal?: AbortSignal) =>
+        turn.recover(guardedTurn(work), signal),
+    }
+  )
+  const sent: CommitOp[] = []
+  let killEngine = false
+  let singleCrash = false
+  const remoteOnly = seed % 3 === 0
+  const crashIndex = seed % count
+  const create = async (path: string, value: string) => {
+    const result = await remote.create(path, value)
+    if (result.status !== 'applied') throw new Error('test create failed')
+    return result.file_id
+  }
+  const commit = async (op: CommitOp) => {
+    const result = await remote.commit([op])
+    expect(result.results[0]?.status).toBe('applied')
+  }
+  const head = async (id: string) => {
+    const row = (await remote.manifest()).items.find((item) => item.file_id === id)
+    if (!row) throw new Error('missing test file')
+    return row
+  }
+  const move = async (id: string, to_path: string) =>
+    commit({ op: 'move', file_id: id, base_version_id: (await head(id)).version_id, to_path })
+  const makeEngine = (index: number) => {
+    const epoch = scheduler.epoch
+    const transport = new V2EngineClient(server.token, {
+      fetch: async (input, init) => {
+        await scheduler.point(`client.${index}.request`, epoch)
+        const reply = await server.fetch(input, init)
+        await scheduler.point(`client.${index}.response`, epoch)
+        if (killEngine && index === crashIndex && String(input).includes('/changes')) {
+          killEngine = false
+          singleCrash = true
+          throw new EpochError()
+        }
+        return reply
+      },
+    })
+    const commitRaw = transport.commitRaw.bind(transport)
+    transport.commitRaw = (...args) => {
+      sent.push(...args[0])
+      return commitRaw(...args)
+    }
+    return new SyncEngine({
+      client: transport,
+      fs: traceSaves(fs, scheduler, diskSaves, 'disk'),
+      state: traceSaves(states[index]!, scheduler, stateSaves, 'state'),
+      selective: selectiveDefaults(),
+      deleteGuard: false,
+      log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
+      peerPublications: {
+        withEffectTurn,
+        record: (tx, publication) => {
+          expect(turnActive).toBe(true)
+          return savePublication(fs, tx, publication)
+        },
+        async lookup(key) {
+          const found = await Promise.all(
+            states.flatMap((state, owner) =>
+              owner === index ? [] : [lookupPublication(fs, state, key, true)]
+            )
+          )
+          const proofs = found.filter(
+            (one): one is Extract<PeerPublication, { revision: string }> => 'revision' in one
+          )
+          return (
+            proofs.sort((a, b) => b.seq - a.seq)[0] ??
+            found.find((one) => one.status === 'unavailable') ?? { status: 'none' }
+          )
+        },
+      },
+    })
+  }
+  let engines = states.map((_, index) => makeEngine(index))
+  const stop = () => Promise.all(engines.map((engine) => engine.stop()))
+  const round = () => Promise.allSettled(engines.map((engine) => engine.sync()))
+  try {
+    const a = await create('a.bin', 'aaa')
+    const b = await create('b.bin', 'bbb')
+    const baseline = await round()
+    for (const result of baseline) if (result.status === 'rejected') throw result.reason
+    await move(a, 'temp.bin')
+    await move(b, 'a.bin')
+    await commit({
+      op: 'modify',
+      file_id: a,
+      base_version_id: (await head(a)).version_id,
+      ...(await remote.upload(Buffer.from('edited'))),
+      mtime: 2000,
+    })
+    await move(a, 'b.bin')
+    await create('temp.bin', 'replacement')
+
+    if (seed % 2 === 0) {
+      const saved = scheduler.points.filter((point) =>
+        point.startsWith('saved.disk.conditionalFile#')
+      )
+      scheduler.cut = `saved.disk.conditionalFile#${saved.length + 1 + ((seed / 2) % 3)}`
+    } else killEngine = true
+    const interrupted = await round()
+    expect(interrupted.some((result) => result.status === 'rejected')).toBe(true)
+    if (seed % 2 === 0) {
+      expect(scheduler.epoch).toBe(1)
+      await stop()
+      scheduler.cut = undefined
+      fs = fs.reopen()
+      states = states.map((state) => state.reopen())
+      const claimed = new Set<string>()
+      for (const state of states) {
+        for (const key of await state.metadataKeys('pull-write:')) {
+          const intent = JSON.parse((await state.getMeta(key))!) as {
+            from: string | null
+            target: string
+          }
+          for (const path of new Set([intent.from, intent.target])) {
+            if (path === null) continue
+            expect(claimed.has(path), `second intent for ${path}`).toBe(false)
+            claimed.add(path)
+          }
+        }
+      }
+      engines = states.map((_, index) => makeEngine(index))
+    } else {
+      expect(singleCrash).toBe(true)
+      await engines[crashIndex]!.stop()
+      engines[crashIndex] = makeEngine(crashIndex)
+    }
+    if (!remoteOnly)
+      await fs.writeAtomic('personal.bin', new TextEncoder().encode('local bytes'), 3000)
+    let synced = false
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const results = await round()
+      for (const result of results) if (result.status === 'rejected') throw result.reason
+      const manifest = await remote.manifest()
+      const rows = await Promise.all(
+        states.map((state) =>
+          Promise.all(manifest.items.map((file) => state.byFileId(file.file_id)))
+        )
+      )
+      if (
+        results.every(
+          (result) =>
+            result.status === 'fulfilled' &&
+            result.value.pull.held.length === 0 &&
+            !result.value.secondPull?.held.length
+        ) &&
+        engines.every((engine) => !engine.status.waitingFiles?.length) &&
+        rows.every((ledger) =>
+          ledger.every(
+            (row, i) =>
+              row?.path === manifest.items[i]!.path &&
+              row.versionId === manifest.items[i]!.version_id
+          )
+        ) &&
+        manifest.items.length === (remoteOnly ? 3 : 4)
+      ) {
+        synced = true
+        const published = new Set(manifest.items.map((row) => row.path))
+        expect(
+          new Set([...fs.snapshot().keys()].filter((path) => !path.startsWith('.abele-sync/')))
+        ).toEqual(published)
+        for (const state of states) {
+          const paths = new Set<string>()
+          for await (const row of state.all()) paths.add(row.path)
+          expect(paths).toEqual(published)
+          expect(await state.metadataKeys('pull-write:')).toEqual([])
+        }
+        for (const row of manifest.items)
+          expect(await fs.read(row.path)).toEqual(new Uint8Array(await remote.content(row.file_id)))
+        break
+      }
+    }
+    expect(synced, 'all ledgers settled in five rounds').toBe(true)
+    expect(await fs.read('a.bin')).toEqual(new Uint8Array(Buffer.from('bbb')))
+    expect(await fs.read('b.bin')).toEqual(new Uint8Array(Buffer.from('edited')))
+    expect(await fs.read('temp.bin')).toEqual(new Uint8Array(Buffer.from('replacement')))
+    if (remoteOnly) expect(sent).toEqual([])
+    else {
+      expect(await fs.read('personal.bin')).toEqual(new Uint8Array(Buffer.from('local bytes')))
+      expect(sent.every((op) => op.op === 'create' && op.path === 'personal.bin')).toBe(true)
+    }
+  } finally {
+    await stop()
+    for (const row of (await remote.manifest()).items)
+      await commit({ op: 'delete', file_id: row.file_id, base_version_id: row.version_id })
+  }
+}
+
+it('converges concurrent two- and three-engine crash stories', async () => {
+  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+  try {
+    const start = Number(process.env.PEER_CONCURRENT_START ?? 1)
+    const count = Number(process.env.PEER_CONCURRENT_COUNT ?? 4)
+    for (let seed = start; seed < start + count; seed++) {
+      try {
+        await concurrentStory(server, seed)
+      } catch (error) {
+        throw new Error(`concurrent peer story seed ${seed}`, { cause: error })
       }
     }
   } finally {

@@ -92,9 +92,10 @@ export async function savePublication(
 export async function lookupPublication(
   fs: PeerDisk,
   peer: StateStore,
-  key: PeerPublicationKey
+  key: PeerPublicationKey,
+  coordinated = false
 ): Promise<PeerPublication> {
-  if (await publicationPending(peer, key)) return { status: 'unavailable' }
+  if (!coordinated && (await publicationPending(peer, key))) return { status: 'unavailable' }
   const rows = await savedPublications(peer)
   for (const row of rows) {
     const path = publishedPath(row)
@@ -106,7 +107,10 @@ export async function lookupPublication(
     } else if (observed === null && 'fileId' in key && row.object !== null) {
       return { ...row, observed, revision }
     } else if (observed) {
-      if (row.object === null) return { status: 'unavailable' }
+      if (row.object === null) {
+        if (coordinated) continue
+        return { status: 'unavailable' }
+      }
       if (
         row.object === (await fs.fileIdentity(path)) &&
         !rows.some(
