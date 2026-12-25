@@ -12,6 +12,7 @@ import { checkCancellation } from './cancellation.js'
 import type { FileSystem } from './fs.js'
 import type { FileRetries } from './fileRetry.js'
 import { DEPARTURE_MARK, writeDepartureMark } from './departureMarks.js'
+import { olderPull, recordPull } from './pullHistory.js'
 import type { PeerPublicationAccess } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 
@@ -280,7 +281,7 @@ export async function dispatchDepartures(
                   row.connection,
                   row.generation
                 ))
-              )
+              ) {
                 await tx.setMeta!(
                   completedKey(row.event.file_id),
                   JSON.stringify({
@@ -289,6 +290,19 @@ export async function dispatchDepartures(
                     event: row.event,
                   })
                 )
+                // Content from this page may already have been decoded before
+                // the departure settled. Fence those old placements as well.
+                const departed = {
+                  file_id: row.event.file_id,
+                  seq: sequence,
+                  version_id: `departure:${sequence}`,
+                }
+                if (
+                  (await tx.byFileId(departed.file_id)) === null &&
+                  !(await olderPull(tx, departed, null))
+                )
+                  await recordPull(tx, departed, true, row.generation)
+              }
               await tx.setMeta!(key(sequence), JSON.stringify({ ...row, pending: false }))
               await indexSettlement(tx, sequence, false)
               await retries?.succeeded(row.event.path, 'departure', tx)

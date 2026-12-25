@@ -223,8 +223,9 @@ export class PeerBaselines {
         const base = await this.state.byFileId(identity(result))
         if (result.status === 'removed') {
           if (
-            base === null ||
-            (await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base))
+            base
+              ? await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base)
+              : (await this.state.getMeta?.(`pull-write:${result.fileId}`)) == null
           )
             continue
         } else if (

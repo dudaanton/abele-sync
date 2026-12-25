@@ -16,13 +16,13 @@ import { checkCancellation } from './cancellation.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
 import { FileOperationError, isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites, type PullRollback } from './pullWrite.js'
-import { peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
+import { PeerBaselines, peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import { runPeerRecovery } from './peerEffectQueue.js'
 import { pathOccupant } from './pathOccupant.js'
 import { pullRecheckPrefix } from './scanHints.js'
 import type { ScanFilter } from './scanner.js'
 import { transact } from './stateTransaction.js'
-import { recordPull } from './pullHistory.js'
+import { generationOf, recordPull } from './pullHistory.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
@@ -342,6 +342,32 @@ export async function recoverPendingPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
+      if (peers && entry === null) {
+        const key = { fileId }
+        const proof = await peers.lookup(key)
+        if (
+          proof.status === 'removed' &&
+          proof.seq > change.seq &&
+          proof.generation === (await generationOf(state))
+        ) {
+          // A pending create can have neither a public path nor a ledger row.
+          // Reconcile its tombstone by identity before replaying a sealed stage.
+          const baselines = new PeerBaselines(
+            peers,
+            fs,
+            state,
+            opts.filter ?? { excluded: () => false },
+            opts.signal
+          )
+          await baselines.reconcile(key)
+          if ((await state.getMeta?.(owner)) === null) await transact(state, clearRetries)
+          else {
+            report.held.push(change)
+            opts.log?.(`pull: ${path} awaits proof that its private write can be retired`)
+          }
+          continue
+        }
+      }
       if (peers && (await placer.pending.retireUnwrittenCreate(fileId))) {
         await opts.retries?.succeeded(path, 'recovery')
         await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
