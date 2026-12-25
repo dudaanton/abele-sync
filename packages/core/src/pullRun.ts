@@ -706,8 +706,8 @@ export class Puller {
               (await this.fs.stat(path)) !== null
             ) {
               // A create never owned a previous baseline at this name. A
-              // separately published identity can own it after the head moves.
-              if (!row || record?.baseline !== null || record.interruptedMove) return
+              // separately published identity can own it after a move or deletion.
+              if (record?.baseline !== null || record.interruptedMove) return
               const occupant = await tx.get(path)
               if (!occupant || occupant.fileId === id) return
             }
