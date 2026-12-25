@@ -20,43 +20,23 @@ const cells = (
   )
 )
 
-// Same-path update intents do not record the base object's identity.
-const losesEqualRecreation = {
-  buffered: ['update', 'move', 'withdrawal'],
-  streamed: ['update', 'move', 'delete', 'replacement', 'withdrawal'],
-}
-const createLosesEqualRecreation = ['update', 'replacement', 'withdrawal']
-const removalLosesEqualRecreation = ['update', 'withdrawal']
-const installedUpdateLosesEqualRecreation = ['update', 'withdrawal']
-const renameWithdrawalFailures = ['edit', 'recreate equal', 'recreate different']
+const renameWithdrawalFailures = ['edit', 'recreate different']
 const moveFailures = {
   buffered: {
-    'recreate equal': ['update', 'replacement', 'withdrawal'],
     edit: ['update', 'restore', 'withdrawal'],
     'recreate different': ['update', 'restore', 'withdrawal'],
   },
   streamed: {
-    'recreate equal': ['update', 'move', 'replacement', 'withdrawal'],
     edit: ['update', 'move', 'restore', 'withdrawal'],
     'recreate different': ['update', 'move', 'restore', 'withdrawal'],
   },
 }
 for (const { intent, mode, remote: event, local } of cells) {
   const known =
-    intent === 'update'
-      ? local === 'recreate equal' && losesEqualRecreation[mode].includes(event)
-      : intent === 'create'
-        ? local === 'recreate equal' && createLosesEqualRecreation.includes(event)
-        : intent === 'removal'
-          ? local === 'recreate equal' && removalLosesEqualRecreation.includes(event)
-          : intent === 'rename'
-            ? event === 'withdrawal' && renameWithdrawalFailures.includes(local)
-            : intent === 'installed update'
-              ? local === 'recreate equal' && installedUpdateLosesEqualRecreation.includes(event)
-              : intent === 'move' &&
-                local !== 'nothing' &&
-                local !== 'delete' &&
-                moveFailures[mode][local].includes(event)
+    (intent === 'rename' && event === 'withdrawal' && renameWithdrawalFailures.includes(local)) ||
+    (intent === 'move' &&
+      (local === 'edit' || local === 'recreate different') &&
+      moveFailures[mode][local].includes(event))
   const test = known ? it.fails : it
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   test(
@@ -344,8 +324,9 @@ for (const { intent, mode, remote: event, local } of cells) {
           sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
         ).toEqual([])
         if (local === 'nothing') expect(sent).toEqual([])
-        if (local === 'edit' || local.startsWith('recreate')) {
-          const expected = bytes(local === 'recreate equal' ? equal : edited)
+        // A recreation with the known name and bytes is the same file.
+        if (local === 'edit' || local === 'recreate different') {
+          const expected = bytes(edited)
           const bodies = []
           for (const [name, body] of fs.snapshot()) {
             if (
