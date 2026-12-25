@@ -228,9 +228,25 @@ async function proveMoveTarget(
   })
 }
 
-/** Settle durable pull effects before scan can classify their missing source as a delete.
- * Replay requires the exact intent, the current ledger base and applicable peer authority.
- */
+/** Convert startup intents before the scanner or publisher can use their paths. */
+export function recoverPullIntents(
+  fs: FileSystem,
+  state: StateStore,
+  fileIds: readonly string[],
+  client?: Parameters<typeof recoverPendingPullWrites>[3],
+  opts: Omit<
+    NonNullable<Parameters<typeof recoverPendingPullWrites>[4]>,
+    'currentHeadConnection' | 'currentHeadMoves'
+  > = {}
+) {
+  return recoverPendingPullWrites(fs, state, fileIds, client, {
+    ...opts,
+    currentHeadConnection: opts.peerPublications?.reconciliationOwner ?? 'local',
+    currentHeadMoves: true,
+  })
+}
+
+/** Settle durable pull effects before scan can classify their missing source as a delete. */
 export async function recoverPendingPullWrites(
   fs: FileSystem,
   state: StateStore,
@@ -244,7 +260,6 @@ export async function recoverPendingPullWrites(
     peerPublications?: PeerPublicationAccess
     currentHeadConnection?: string
     currentHeadMoves?: boolean
-    resumeCurrentHead?: boolean
     replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
     log?: (message: string) => void
   } = {}
@@ -365,20 +380,11 @@ export async function recoverPendingPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
-      // Placement after a handoff can itself leave an interrupted intent.
-      // Continue with the durable owner even when this caller uses legacy recovery.
-      const ownerRevision =
-        opts.resumeCurrentHead && !opts.currentHeadConnection
-          ? (await currentHeadOwners(state)).get(fileId)
-          : undefined
-      const handoff = ownerRevision === undefined ? null : await reconciliationById(state, fileId)
-      const ownerConnection = handoff?.revision === ownerRevision ? handoff?.connection : undefined
-      const connection = opts.currentHeadConnection ?? ownerConnection
+      const connection = opts.currentHeadConnection
       if (
         connection &&
-        (intent.from !== null
-          ? opts.currentHeadMoves || ownerConnection
-          : !intent.base || intent.base.path === intent.target)
+        (opts.currentHeadMoves ||
+          (intent.from === null && (!intent.base || intent.base.path === intent.target)))
       ) {
         if (
           intent.heldOrder !== undefined ||
@@ -408,11 +414,6 @@ export async function recoverPendingPullWrites(
           const existing = await reconciliationById(tx, fileId)
           const owners = await currentHeadOwners(tx)
           if (
-            ownerConnection &&
-            (existing?.revision !== ownerRevision || owners.get(fileId) !== ownerRevision)
-          )
-            return false
-          if (
             existing &&
             existing.revision !== intent.restriction &&
             existing.revision !== owners.get(fileId)
@@ -422,7 +423,7 @@ export async function recoverPendingPullWrites(
           const revision = existing?.revision ?? crypto.randomUUID()
           await writeReconciliation(tx, fileId, {
             schema: 1,
-            connection,
+            connection: existing?.connection ?? connection,
             generation,
             revision,
             fileId,
@@ -434,7 +435,9 @@ export async function recoverPendingPullWrites(
                 ...(intent.base ? [intent.base.path] : []),
               ]),
             ],
-            ...(intent.from !== null || existing?.interruptedMove
+            ...(intent.from !== null ||
+            (intent.base !== null && intent.base.path !== intent.target) ||
+            existing?.interruptedMove
               ? { interruptedMove: true as const }
               : {}),
             ...(intent.from !== null && intent.sourceIdentity

@@ -197,6 +197,9 @@ const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
 )
 // The 24 legacy absence/undo cells are replaced by 24 manifest-read and
 // head-recheck cells, with the same modes, paths and local mutations.
+// The crash after undo is replaced by one staged move crash after preservation.
+// Each mode also covers seven after-capture removal actions and thirteen
+// eviction actions (six before capture and seven after capture).
 const recoveryCutCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
   (['manifest read', 'head recheck'] as const).flatMap((boundary) =>
     (['source', 'destination'] as const).flatMap((location) =>
@@ -1236,11 +1239,6 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             : 1);
           restart++
         ) {
-          if (recoverFromHead)
-            await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
-              currentHeadConnection: 'A',
-              currentHeadMoves: true,
-            })
           const restoredCaptures: string[] = []
           if (intent === 'removal' && event === 'delete' && local === 'nothing') {
             const apply = fs.conditionalFile.bind(fs)

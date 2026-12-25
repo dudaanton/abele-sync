@@ -4,6 +4,7 @@ import { AbeleError } from '@abele/sync-protocol'
 import {
   MemoryFileSystem,
   MemoryStateStore,
+  recoverPullIntents,
   recoverPendingPullWrites,
   sha256,
   decodePullIntent,
@@ -12,7 +13,41 @@ import {
 import { SimScheduler } from '../sim/scheduler.js'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { EAGER_READ_CAP } from '../../src/fs.js'
+import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
+
+it('hands off a released buffered move during startup without requesting its old version', async () => {
+  const image = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
+  const fs = new MemoryStreamingFS(new SimScheduler(9))
+  const state = new MemoryStateStore()
+  await state.put(image.base)
+  await state.setMeta(`pull-write:${image.base.fileId}`, image.intent)
+  for (const file of image.files)
+    await fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+  const before = [...fs.snapshot()]
+  const getBlob = vi.fn(async () => {
+    throw new AbeleError('not_found', 'version withdrawn')
+  })
+
+  await recoverPullIntents(fs, state, [image.base.fileId], { getBlob })
+
+  expect(getBlob).not.toHaveBeenCalled()
+  expect([...fs.snapshot()]).toEqual(before)
+  expect(await state.byFileId(image.base.fileId)).toEqual(image.base)
+  expect(await state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
+  expect((await currentHeadOwners(state)).has(image.base.fileId)).toBe(true)
+  expect(await lookupReconciliation([state], { fileId: image.base.fileId })).toMatchObject({
+    status: 'unresolved',
+    records: [
+      {
+        paths: expect.arrayContaining([
+          image.base.path,
+          decodePullIntent(image.intent, image.base.fileId).target,
+        ]),
+      },
+    ],
+  })
+})
 
 // Captured from the released PullPlacer at the first successful buffered move,
 // immediately before stage commit, and after stage commit before ledger settlement.

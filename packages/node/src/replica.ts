@@ -10,7 +10,7 @@ import {
   ExpectedWrites,
   resumeJournal,
   fenceRestoredJournal,
-  recoverPendingPullWrites,
+  recoverPullIntents,
   StagedChanges,
   IgnoreRules,
   isExcluded,
@@ -307,7 +307,7 @@ export async function recoverNodeReplica(vault: NodeReplica, held: () => boolean
   const pullIds = vault.state
     .metadataKeys('pull-write:')
     .map((key) => key.slice('pull-write:'.length))
-  await recoverPendingPullWrites(recoveryDisk, vault.state, pullIds, pullRecoveryClients.get(vault))
+  await recoverPullIntents(recoveryDisk, vault.state, pullIds, pullRecoveryClients.get(vault))
   pullRecoveryClients.delete(vault)
   await publicationRecovery.get(vault)?.(recoveryDisk)
   publicationRecovery.delete(vault)

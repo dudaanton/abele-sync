@@ -36,7 +36,7 @@ import { followedTo, resumesScopeRecheck } from './pullRun.js'
 import { importLegacyPullHolds } from './pullHolds.js'
 import { scanSnapshot } from './scanSnapshot.js'
 import { readReconciliation } from './reconciliation.js'
-import { recoverPendingPullWrites } from './pullRecovery.js'
+import { recoverPullIntents } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
 import { runPeerRecovery, runPeerStartup } from './peerEffectQueue.js'
 import { recoverPullEvictions } from './pullEvictions.js'
@@ -309,7 +309,6 @@ export class SyncCycle {
       record: peerPort.record?.bind(peerPort),
     }
     const connectionPrepared = !!peerPort && !!client.prepareConnection
-    const pendingPullReplays: (() => Promise<void>)[] = []
     const recover = async () => {
       await this.retries.load()
       if (this.retryRefusedDirectories) this.rewind = true
@@ -373,11 +372,9 @@ export class SyncCycle {
           if (checkpoint) await checkpoint
           pendingFiles.add(entry.fileId)
         }
-      await recoverPendingPullWrites(fs, state, await work.collect(pendingFiles), client, {
-        resumeCurrentHead: true,
+      await recoverPullIntents(fs, state, await work.collect(pendingFiles), client, {
         filter: this.filter,
         peerPublications: recoveryPeers,
-        replay: peerPort ? { peers: peerPort, pending: pendingPullReplays } : undefined,
         log,
         expected: this.ctx.expected,
         signal: this.ctx.signal?.(),
@@ -420,7 +417,6 @@ export class SyncCycle {
       if (connectionPrepared) await client.prepareConnection?.(scheduling.signal)
       const recovered = await runPeerRecovery(peerPort, recover, scheduling.signal)
       if (peerPort) {
-        for (const replay of pendingPullReplays) await replay()
         await resumeReceipts(client, fs, state, recovered.common)
         await client.settleDirectory?.()
       }

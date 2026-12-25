@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { selectiveDefaults, SyncEngine } from '@abele/sync-core'
 import { encodeAccessToken } from '@abele/sync-protocol'
+import releasedPulls from '../../../core/tests/fixtures/released-pull-5ee4498.json' with { type: 'json' }
 import {
   openNodeReplica,
   writeConfig,
@@ -33,6 +34,37 @@ const connection = {
   status: 'active',
   limits: { max_file_bytes: 200 * 1024 * 1024, quota_bytes: null },
 }
+
+it('converts an interrupted released pull during Node startup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'abele-pull-startup-'))
+  const image = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
+  const transport = vi.fn(async () => Response.json(connection))
+  const options = { dir, key, fetch: transport }
+  try {
+    const replica = await openNodeReplica(options)
+    try {
+      await replica.state.put(image.base)
+      replica.state.setMeta(`pull-write:${image.base.fileId}`, image.intent)
+      for (const file of image.files)
+        await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+    } finally {
+      replica.close()
+    }
+    transport.mockClear()
+    const reopened = await openNodeReplica(options)
+    try {
+      expect(transport).toHaveBeenCalledTimes(1)
+      expect(reopened.state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
+      expect(await reopened.state.byFileId(image.base.fileId)).toEqual(image.base)
+      for (const file of image.files)
+        expect(await readFile(join(dir, file.path))).toEqual(Buffer.from(file.bytes))
+    } finally {
+      reopened.close()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 it('keeps durable state outside the folder and resumes on restart', async () => {
   const root = await mkdtemp(join(tmpdir(), 'abele-state-'))
