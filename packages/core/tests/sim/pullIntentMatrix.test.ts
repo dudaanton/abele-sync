@@ -20,27 +20,9 @@ const cells = (
   )
 )
 
-const renameWithdrawalFailures = ['edit', 'recreate different']
-const moveFailures = {
-  buffered: {
-    edit: ['update', 'restore', 'withdrawal'],
-    'recreate different': ['update', 'restore', 'withdrawal'],
-  },
-  streamed: {
-    edit: ['update', 'move', 'restore', 'withdrawal'],
-    'recreate different': ['update', 'move', 'restore', 'withdrawal'],
-  },
-}
 for (const { intent, mode, remote: event, local } of cells) {
-  const known =
-    (intent === 'rename' && event === 'withdrawal' && renameWithdrawalFailures.includes(local)) ||
-    (intent === 'move' &&
-      (local === 'edit' || local === 'recreate different') &&
-      moveFailures[mode][local].includes(event))
-  const test = known ? it.fails : it
-  const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
-  test(
-    known ? `BUG: ${name}` : name,
+  it(
+    `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`,
     async () => {
       const scheduler = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })

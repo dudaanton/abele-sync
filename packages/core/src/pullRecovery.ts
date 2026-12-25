@@ -289,6 +289,40 @@ export async function recoverPendingPullWrites(
       }
       if ((await placer.pending.matching(change, entry)) === null)
         throw new ExternalStateError('recovery-required')
+      if (
+        !peers &&
+        intent.from !== null &&
+        intent.base !== null &&
+        fs.conditionalFile &&
+        (await fs.stat(intent.from)) === null &&
+        (await state.get(intent.target)) === null
+      ) {
+        const target = await fs.stat(intent.target)
+        if (target !== null) {
+          const identity = await fs.fileIdentity?.(intent.target)
+          const content = await freshFingerprintFile(fs, intent.target, sha256, opts.signal)
+          if (content.sha !== intent.base.sha && content.sha !== intent.sha) {
+            // The unfinished pull displaced the tracked name. Return the local
+            // bytes to it before the scan can mistake that absence for a deletion.
+            if (
+              !(await fs.conditionalFile({
+                path: intent.target,
+                expected: {
+                  ...content,
+                  mtime: target.mtime,
+                  ...(identity == null ? {} : { identity }),
+                },
+                effect: { kind: 'move', to: intent.from },
+              }))
+            )
+              throw new ExternalStateError('recovery-required')
+            await placer.pending.retireDecision(change)
+            await opts.retries?.succeeded(path, 'recovery')
+            await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
+            continue
+          }
+        }
+      }
       if (await peerAuthority()) {
         await placer.adopt(change, entry)
         // Retire the acknowledged alias before deciding whether to replay.
