@@ -1,10 +1,18 @@
+import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
 import {
   currentHeadOwners,
   reconciliationById,
+  reconciliationByPath,
   releaseReconciliation,
   saveCurrentHeadOwners,
+  writeReconciliation,
 } from './pullReconciliation.js'
-import { PeerBaselines, peerPullAllowed, publishPeerSettlement } from './peerPublications.js'
+import {
+  PeerBaselines,
+  peerOwnershipAllowed,
+  peerPullAllowed,
+  publishPeerSettlement,
+} from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 import { prepareCaptureCohort } from './removalRetention.js'
 import {
@@ -34,6 +42,7 @@ import { replayAuthority } from './replayAuthority.js'
 import { isFileFailure } from './fileRetry.js'
 import {
   AbeleError,
+  caseKey,
   type ChangeItem,
   type ManifestItem,
   type ManifestResponse,
@@ -419,7 +428,12 @@ export class Puller {
     }
     this.report.currentHeadAbsent = [...ids].filter((id) => !selected.has(id))
     const items = [...selected.values()]
-    const changes = items.map(asCreate)
+    const changes: ChangeItem[] = []
+    for (const row of items) {
+      const change = asCreate(row)
+      if (await this.preserveMoveEdits(row, generation)) changes.push(change)
+      else this.hold(change)
+    }
     let clearedAbsentHold = false
     for (const id of this.report.currentHeadAbsent) {
       const entry = await this.state.byFileId(id)
@@ -439,9 +453,104 @@ export class Puller {
     try {
       if (changes.length) await this.page(changes)
       await this.finishCurrentHeadOwners(selected, generation)
-      if (changes.length || clearedAbsentHold) await this.save()
+      if (items.length || changes.length || clearedAbsentHold) await this.save()
     } finally {
       this.currentHeadPlacement = false
+    }
+  }
+
+  /** Preserve distinct bytes under the same restriction that protects the move. */
+  private async preserveMoveEdits(row: ManifestItem, generation: string | null): Promise<boolean> {
+    const id = row.file_id
+    const revision = this.recoveryOwners.get(id)
+    if (!revision) return true
+    const peers = this.opts.peerPublications
+    const preserve = async () => {
+      const record = await reconciliationById(this.state, id)
+      if (!record?.interruptedMove) return true
+      if (record.revision !== revision || (await generationOf(this.state)) !== generation)
+        return false
+      if (
+        this.opts.filter.excluded(row.path, row.size) ||
+        record.paths.some((path) => this.defers(path.normalize('NFC')))
+      )
+        return true
+      for (const path of record.paths) {
+        if (record.preservedCopies?.includes(path)) continue
+        this.assertClaim()
+        const stat = await this.fs.stat(path)
+        if (!stat) continue
+        if (this.opts.filter.excluded(path.normalize('NFC'), stat.size)) return false
+        const occupant = await pathOccupant(this.fs, this.state, path, id)
+        if (occupant && occupant.fileId !== id) return false
+        const base = await this.state.byFileId(id)
+        if (
+          !(await peerOwnershipAllowed(peers, this.state, [{ fileId: id }, { path }], {
+            row: base,
+          }))
+        )
+          return false
+        const identity = (await this.fs.fileIdentity?.(path)) ?? undefined
+        const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal)
+        if (
+          [record.baseline, record.incoming, row].some(
+            (item) => item?.sha === proof.sha && item.size === proof.size
+          )
+        )
+          continue
+        const copy = await moveToCopy(
+          this.client,
+          this.fs,
+          this.opts.filter,
+          { path, label: 'local ', content: { ...proof, identity, mtime: stat.mtime } },
+          async (name) => {
+            if (
+              caseKey(name) === caseKey(row.path) ||
+              (await pathOccupant(this.fs, this.state, name, id)) ||
+              !(await peerOwnershipAllowed(peers, this.state, [{ path: name }], { row: null }))
+            )
+              throw new ConflictCopyError('conflict copy path occupied')
+            await transact(this.state, async (tx) => {
+              const current = await reconciliationById(tx, id)
+              if (
+                current?.revision !== revision ||
+                (await generationOf(tx)) !== generation ||
+                (await currentHeadOwners(tx)).get(id) !== revision ||
+                (await reconciliationByPath(tx, name)).some((other) => other.fileId !== id) ||
+                current.paths.some(
+                  (path) =>
+                    caseKey(path) === caseKey(name) && !current.preservedCopies?.includes(path)
+                )
+              )
+                throw new ConflictCopyError('move recovery changed during preservation')
+              await writeReconciliation(tx, id, {
+                ...current,
+                paths: [...new Set([...current.paths, name])],
+                preservedCopies: [...new Set([...(current.preservedCopies ?? []), name])],
+              })
+            })
+          },
+          async () => {
+            checkCancellation(this.opts.signal)
+            this.assertClaim()
+            return true
+          }
+        )
+        if (!copy) return false
+        this.opts.log?.(`pull: preserved local bytes from ${path} as ${copy}`)
+      }
+      return true
+    }
+    try {
+      return peers?.withEffectTurn
+        ? await peers.withEffectTurn(preserve, this.opts.signal)
+        : await preserve()
+    } catch (error) {
+      if (!(error instanceof ConflictCopyError) && !changedUnderRead(error)) throw error
+      this.opts.log?.(
+        `pull: holding ${row.path}: ${error instanceof Error ? error.message : String(error)}`
+      )
+      return false
     }
   }
 
@@ -466,13 +575,18 @@ export class Puller {
           )
             return
           for (const path of record?.paths ?? [])
-            if (path !== entry?.path && (await this.fs.stat(path)) !== null) return
+            if (
+              path !== entry?.path &&
+              !record?.preservedCopies?.includes(path) &&
+              (await this.fs.stat(path)) !== null
+            )
+              return
           if (record) await releaseReconciliation(tx, id, revision)
           owners.delete(id)
           await saveCurrentHeadOwners(tx, owners)
         })
-      const turn = this.opts.peerPublications?.withEffectTurn
-      if (turn) await turn(finish, this.opts.signal)
+      const peers = this.opts.peerPublications
+      if (peers?.withEffectTurn) await peers.withEffectTurn(finish, this.opts.signal)
       else await finish()
     }
   }

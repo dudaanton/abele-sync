@@ -243,6 +243,7 @@ export async function recoverPendingPullWrites(
     retries?: FileRetries
     peerPublications?: PeerPublicationAccess
     currentHeadConnection?: string
+    currentHeadMoves?: boolean
     replay?: { peers: PeerPublicationAccess; pending: (() => Promise<void>)[] }
     log?: (message: string) => void
   } = {}
@@ -366,8 +367,9 @@ export async function recoverPendingPullWrites(
       const connection = opts.currentHeadConnection
       if (
         connection &&
-        intent.from === null &&
-        (!intent.base || intent.base.path === intent.target)
+        (intent.from !== null
+          ? opts.currentHeadMoves
+          : !intent.base || intent.base.path === intent.target)
       ) {
         if (
           intent.heldOrder !== undefined ||
@@ -414,9 +416,14 @@ export async function recoverPendingPullWrites(
               ...new Set([
                 ...(existing?.paths ?? []),
                 intent.target,
+                ...(intent.from === null ? [] : [intent.from]),
                 ...(intent.base ? [intent.base.path] : []),
               ]),
             ],
+            ...(intent.from !== null || existing?.interruptedMove
+              ? { interruptedMove: true as const }
+              : {}),
+            ...(existing?.preservedCopies ? { preservedCopies: existing.preservedCopies } : {}),
             baseline: intent.base,
             incoming:
               intent.sha === null || intent.size === null

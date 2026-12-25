@@ -631,3 +631,108 @@ it('keeps a partial in-place stage owned across restart until cleanup', async ()
     status: 'unresolved',
   })
 })
+
+it.each([false, true])(
+  'hands off an interrupted move without replay or undo (occupied: %s)',
+  async (occupied) => {
+    const f = await fixture()
+    const source = 'old.bin'
+    const target = f.change.path
+    const old = new Uint8Array([1])
+    const base = {
+      fileId: f.change.file_id,
+      path: source,
+      wirePath: source,
+      versionId: 'old',
+      sha: await sha256(old),
+      size: 1,
+      mtime: 1,
+    }
+    await f.state.put(base)
+    if (occupied) {
+      await f.fs.writeAtomic(target, new Uint8Array([9]), 3)
+      await f.fs.writeAtomic(source, new Uint8Array([8]), 4)
+    }
+    const move = { ...f.change, op: 'move' as const, prev_path: source }
+    await new PendingPullWrites(f.state).prepare(
+      move,
+      base,
+      target,
+      source,
+      undefined,
+      undefined,
+      undefined,
+      true
+    )
+    const before = await f.fs.stat(target)
+    const reads: string[] = []
+    await recoverPendingPullWrites(
+      f.fs,
+      f.state,
+      [base.fileId],
+      {
+        getBlob: async (hash) => {
+          reads.push(hash)
+          throw new Error('historical download')
+        },
+      },
+      { currentHeadConnection: 'owner', currentHeadMoves: true }
+    )
+    expect(reads).toEqual([])
+    expect(await f.state.getMeta('pull-write:file')).toBeNull()
+    if (occupied) expect(await f.fs.read(source)).toEqual(new Uint8Array([8]))
+    else expect(await f.fs.stat(source)).toBeNull()
+    expect(await f.fs.stat(target)).toEqual(before)
+    for (const path of [source, target])
+      expect(await lookupReconciliation([f.state], { path })).toMatchObject({
+        status: 'unresolved',
+      })
+
+    await f.state.setCursor(5)
+    Object.assign(f.client, {
+      changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+      manifest: async () => ({
+        items: [{ ...move, version_id: 'current', seq: 5 }],
+        next: null,
+        head_seq: 5,
+      }),
+      state: async () => ({ head_seq: 5 }),
+      getBlob: async () => f.bytes,
+    })
+    const opts = {
+      expected: new ExpectedWrites(),
+      filter: { excluded: () => false },
+      dirty: new Set<string>(),
+      protectMissing: true,
+    }
+    const conditional = f.fs.conditionalFile!.bind(f.fs)
+    let copy: string | undefined
+    if (occupied) {
+      f.fs.conditionalFile = async (op) => {
+        const applied = await conditional(op)
+        if (applied && op.effect.kind === 'move' && op.path === target) {
+          copy = op.effect.to
+          throw new Error('interrupted after preserving local bytes')
+        }
+        return applied
+      }
+      await expect(pull(f.client, f.fs, f.state, opts)).rejects.toThrow(
+        'interrupted after preserving'
+      )
+      expect(await lookupReconciliation([f.state], { path: copy! })).toMatchObject({
+        status: 'unresolved',
+      })
+      expect(await f.fs.read(copy!)).toEqual(new Uint8Array([9]))
+    }
+    await pull(f.client, f.fs, f.state, opts)
+    expect(await f.fs.stat(source)).toBeNull()
+    expect(await f.fs.read(target)).toEqual(f.bytes)
+    if (copy) {
+      expect(await f.fs.read(copy)).toEqual(new Uint8Array([9]))
+      const bodies: number[][] = []
+      for await (const file of f.fs.list()) bodies.push([...(await f.fs.read(file.path))])
+      expect(bodies).toContainEqual([8])
+    }
+    expect(await lookupReconciliation([f.state], { path: target })).toEqual({ status: 'none' })
+  }
+)

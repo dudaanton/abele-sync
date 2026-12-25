@@ -8,6 +8,8 @@ export interface ReconciliationRecord {
   revision: string
   fileId: string
   paths: readonly string[]
+  interruptedMove?: true
+  preservedCopies?: readonly string[]
   baseline: StateEntry | null
   incoming: { versionId: string; sha: string; size: number } | null
   artifacts: readonly { kind: 'stage' | 'receipt' | 'capture'; id: string }[]
