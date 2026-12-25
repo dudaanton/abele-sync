@@ -9,7 +9,7 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const cells = (['update', 'move', 'create', 'removal'] as const).flatMap((intent) =>
+const cells = (['update', 'move', 'create', 'removal', 'rename'] as const).flatMap((intent) =>
   (['buffered', 'streamed'] as const).flatMap((mode) =>
     remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
   )
@@ -22,6 +22,7 @@ const losesEqualRecreation = {
 }
 const createLosesEqualRecreation = ['update', 'replacement', 'withdrawal']
 const removalLosesEqualRecreation = ['update', 'withdrawal']
+const renameWithdrawalFailures = ['edit', 'recreate equal', 'recreate different']
 const moveFailures = {
   buffered: {
     'recreate equal': ['update', 'replacement', 'withdrawal'],
@@ -42,7 +43,9 @@ for (const { intent, mode, remote: event, local } of cells) {
         ? local === 'recreate equal' && createLosesEqualRecreation.includes(event)
         : intent === 'removal'
           ? local === 'recreate equal' && removalLosesEqualRecreation.includes(event)
-          : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
+          : intent === 'rename'
+            ? event === 'withdrawal' && renameWithdrawalFailures.includes(local)
+            : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
   const test = known ? it.fails : it
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   test(
@@ -52,7 +55,8 @@ for (const { intent, mode, remote: event, local } of cells) {
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       const remote = new V2SyncClient(server.token, server.fetch)
       const path = 'file.bin'
-      const target = intent === 'move' ? 'target.bin' : path
+      const movesSource = intent === 'move' || intent === 'rename'
+      const target = movesSource ? 'target.bin' : path
       const moved = 'moved.bin'
       const bytes = (text: string) => new TextEncoder().encode(text)
       const base = intent === 'create' ? 'interrupted' : 'original'
@@ -86,7 +90,10 @@ for (const { intent, mode, remote: event, local } of cells) {
           client,
           fs,
           state,
-          prefetchBytes: mode === 'buffered' ? 64 : 0,
+          // A same-content rename needs no download. Vary the download mode on
+          // restart, when later remote events may require new bytes.
+          prefetchBytes:
+            mode === 'buffered' || (intent === 'rename' && scheduler.epoch === 0) ? 64 : 0,
           selective: selectiveDefaults(),
           deleteGuard: false,
         })
@@ -115,19 +122,19 @@ for (const { intent, mode, remote: event, local } of cells) {
             mtime: scheduler.now(),
           })
         if (intent !== 'create') await engine.sync()
-        const capturedIdentity = intent === 'removal' ? await fs.fileIdentity(path) : undefined
-        const beforeUpdate =
-          intent === 'move'
-            ? await commit({
-                op: 'move',
-                file_id: id,
-                base_version_id: original.version_id,
-                to_path: target,
-              })
-            : original
+        const capturedIdentity =
+          intent === 'removal' || intent === 'rename' ? await fs.fileIdentity(path) : undefined
+        const beforeUpdate = movesSource
+          ? await commit({
+              op: 'move',
+              file_id: id,
+              base_version_id: original.version_id,
+              to_path: target,
+            })
+          : original
         const interrupted =
-          intent === 'create'
-            ? original
+          intent === 'create' || intent === 'rename'
+            ? beforeUpdate
             : intent === 'removal'
               ? await commit({ op: 'delete', file_id: id, base_version_id: original.version_id })
               : await update(beforeUpdate.version_id, pending)
@@ -145,6 +152,14 @@ for (const { intent, mode, remote: event, local } of cells) {
           )
             crash()
           const applied = await conditional(op)
+          if (
+            intent === 'rename' &&
+            applied &&
+            op.path === path &&
+            op.effect.kind === 'move' &&
+            op.effect.to === target
+          )
+            crash()
           if (
             intent === 'removal' &&
             applied &&
@@ -184,16 +199,21 @@ for (const { intent, mode, remote: event, local } of cells) {
           expect(await state.metadataKeys('pull-write:')).toEqual([key])
           const recorded = decodePullIntent((await state.getMeta(key))!, id)
           expect(recorded).toMatchObject({
-            from: intent === 'move' ? path : null,
+            from: movesSource ? path : null,
             target,
             versionId: interrupted.version_id,
           })
-          expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
+          expect(fs.stages.size).toBe(mode === 'streamed' && intent !== 'rename' ? 1 : 0)
+          if (intent === 'rename') {
+            expect(recorded.stageId).toBeUndefined()
+            expect(recorded.receiptId).toBeUndefined()
+            expect(recorded.sourceIdentity).toBe(await fs.fileIdentity(target))
+          }
           if (intent === 'create') {
             expect(recorded.base).toBeNull()
             expect(await fs.stat(target)).toBeNull()
           } else expect(await fs.read(target)).toEqual(bytes(base))
-          if (intent === 'move') expect(await fs.stat(path)).toBeNull()
+          if (movesSource) expect(await fs.stat(path)).toBeNull()
         }
         // A tombstone must be restored before it can be updated, moved or deleted again.
         const needsLiveHead = intent === 'removal' && event !== 'replacement' && event !== 'restore'

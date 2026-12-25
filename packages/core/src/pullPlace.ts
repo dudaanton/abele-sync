@@ -178,7 +178,7 @@ export class PullPlacer {
    * Recover only a write this pull recorded before touching the disk. Content equality alone
    * can be an offline edit matching an intermediate feed version, not a completed pull.
    * The intent must name this exact version and the still-current pre-write ledger entry,
-   * and the host must prove publication by stage/receipt identity, never matching bytes alone.
+   * and the host must prove publication by a stage, a receipt, or the moved source's identity.
    */
   async adopt(change: ChangeItem, entry: StateEntry | null): Promise<boolean> {
     if (await this.refusal(change, entry)) return false
@@ -186,7 +186,7 @@ export class PullPlacer {
     if ((await this.paths(change.path)).blocked(change.path)) return false
     const pending = await this.pending.matching(change, entry)
     if (pending === null) return false
-    const peerMove = this.opts.peerPublications && isUnreceiptedMove(pending) ? pending : null
+    const unreceiptedMove = isUnreceiptedMove(pending) ? pending : null
     try {
       const resolved = await resolveLocalFile(this.fs, this.state, change.path, pending.target)
       if (resolved !== pending.target) return false
@@ -198,8 +198,9 @@ export class PullPlacer {
     const notWritten = async (): Promise<false> => {
       if (pending.stageId !== undefined) return false
       if (
-        peerMove &&
-        ((await this.fs.stat(peerMove.from)) === null ||
+        this.opts.peerPublications &&
+        unreceiptedMove &&
+        ((await this.fs.stat(unreceiptedMove.from)) === null ||
           (await this.fs.stat(pending.target)) !== null)
       )
         return false
@@ -219,7 +220,7 @@ export class PullPlacer {
     const occupant = await pathOccupant(this.fs, this.state, pending.target, change.file_id)
     if (!replayAuthority(change.file_id, pending.base, entry, occupant)) return false
     const moved =
-      peerMove &&
+      unreceiptedMove &&
       pending.sourceIdentity !== undefined &&
       (await this.fs.fileIdentity?.(pending.target)) === pending.sourceIdentity
     // A moved source recreated since the crash belongs to the user; do not remove it.
@@ -253,7 +254,11 @@ export class PullPlacer {
       return notWritten()
     if (!installed && !moved) return notWritten()
     const after = await this.fs.stat(pending.target)
-    if (!sameStat(have, after)) return notWritten()
+    if (
+      !sameStat(have, after) ||
+      (moved && (await this.fs.fileIdentity?.(pending.target)) !== pending.sourceIdentity)
+    )
+      return notWritten()
     return this.remember(
       change,
       change.sha,
