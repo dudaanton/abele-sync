@@ -78,11 +78,22 @@ export async function writeReconciliation(
   await tx.setMeta(recordKey(id), record ? JSON.stringify(record) : null)
 }
 
-type Observation = { content: 'original' | 'received' | 'local' }
+interface Observation {
+  sha: string
+  size: number
+  /** Logical ownership established by the host. A stable filesystem ID is optional. */
+  fileId?: string
+}
+
 export interface ReconciliationEvidence {
   effect?: 'private' | 'public' | 'cleanup'
-  /** Settlement evidence must already be verified against ownership and generation. */
-  settlement?: 'local' | 'peer'
+  record?: ReconciliationRecord
+  /** Callers verify the publication's revision and ordering before supplying it. */
+  settlement?: {
+    kind: 'local' | 'peer'
+    fileId: string
+    generation: string | null
+  }
   source?: Observation
   target?: Observation
   captured?: boolean
@@ -97,23 +108,46 @@ export interface ReconciliationEvidence {
     | 'head unavailable'
 }
 
-/** Classify verified observations. Uncertain attribution must be passed as local content. */
+function contentOf(observation: Observation, record?: ReconciliationRecord) {
+  if (!record || observation.fileId !== record.fileId) return 'local'
+  const matches = (content: { sha: string; size: number } | null) =>
+    content?.sha === observation.sha && content.size === observation.size
+  if (matches(record.baseline)) return 'original'
+  if (matches(record.incoming)) return 'received'
+  return 'local'
+}
+
+/** Classify observations without granting authority to replay a saved version. */
 export function classifyReconciliation(evidence: ReconciliationEvidence) {
-  const { effect, settlement, source, target, captured, departed, deferred, blocked } = evidence
-  if (!effect) return { state: 'ordinary' } as const
+  const { effect, record, settlement, source, target, captured, departed, deferred, blocked } =
+    evidence
+  if (!effect && !blocked) return { state: 'ordinary' } as const
   if (effect === 'cleanup') return { state: 'cleanup only' } as const
   if (departed) return { state: 'departed or excluded' } as const
-  if (settlement === 'peer') return { state: 'peer settled' } as const
-  if (settlement === 'local') return { state: 'already settled' } as const
+  if (
+    settlement &&
+    record &&
+    settlement.fileId === record.fileId &&
+    settlement.generation === record.generation
+  )
+    return settlement.kind === 'peer'
+      ? ({ state: 'peer settled' } as const)
+      : ({ state: 'already settled' } as const)
   if (deferred) return { state: 'deferred by user' } as const
   if (blocked) return { state: 'blocked', reason: blocked } as const
   if (captured) return { state: 'captured victim' } as const
   if (effect === 'private') return { state: 'private only' } as const
-  if (source && target) return { state: 'both names occupied', source, target } as const
-  if (source?.content === 'original') return { state: 'original present' } as const
+  if (source && target)
+    return {
+      state: 'both names occupied',
+      source: contentOf(source, record),
+      target: contentOf(target, record),
+    } as const
+  if (source && contentOf(source, record) === 'original')
+    return { state: 'original present' } as const
   const present = source ?? target
   if (!present) return { state: 'absent by sync' } as const
-  if (present.content === 'local') return { state: 'local content present' } as const
+  if (contentOf(present, record) === 'local') return { state: 'local content present' } as const
   return { state: 'received bytes present' } as const
 }
 

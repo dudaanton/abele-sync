@@ -19,26 +19,43 @@ import {
   type ReconciliationEvidence,
 } from '../../src/pullReconciliation.js'
 
-const active = { effect: 'public' } as const
-const original = { content: 'original' } as const
-const received = { content: 'received' } as const
-const local = { content: 'local' } as const
+const original = { sha: 'original', size: 1, fileId: 'file' }
+const received = { sha: 'received', size: 1, fileId: 'file' }
+const local = { sha: 'local', size: 1, fileId: 'file' }
+const record: ReconciliationRecord = {
+  schema: 1,
+  connection: 'connection',
+  generation: 'generation',
+  revision: 'move',
+  fileId: 'file',
+  paths: ['old.bin', 'new.bin'],
+  baseline: { ...original, path: 'old.bin', wirePath: 'old.bin', versionId: 'old', mtime: 1 },
+  incoming: { ...received, versionId: 'new' },
+  artifacts: [],
+}
+const active = { effect: 'public', record } as const
+const peer = { kind: 'peer', fileId: record.fileId, generation: record.generation } as const
 
 it.each<[ReconciliationEvidence, string]>([
   [{}, 'ordinary'],
   [{ effect: 'private' }, 'private only'],
-  [{ ...active, settlement: 'local' }, 'already settled'],
+  [{ ...active, settlement: { ...peer, kind: 'local' } }, 'already settled'],
   [{ ...active, source: original }, 'original present'],
   [{ ...active, target: received }, 'received bytes present'],
   [active, 'absent by sync'],
   [{ ...active, source: local }, 'local content present'],
   [{ ...active, source: original, target: local }, 'both names occupied'],
   [{ ...active, captured: true }, 'captured victim'],
-  [{ ...active, settlement: 'peer', source: original }, 'peer settled'],
+  [{ ...active, settlement: peer, source: original }, 'peer settled'],
   [{ ...active, departed: true, source: original }, 'departed or excluded'],
   [{ ...active, deferred: true }, 'deferred by user'],
   [{ ...active, blocked: 'state unreadable' }, 'blocked'],
   [{ effect: 'cleanup' }, 'cleanup only'],
+  [{ blocked: 'state unreadable' }, 'blocked'],
+  [{ ...active, target: { ...received, fileId: undefined } }, 'local content present'],
+  [{ ...active, target: { ...received, fileId: 'occupant' } }, 'local content present'],
+  [{ ...active, settlement: { ...peer, generation: 'previous' } }, 'absent by sync'],
+  [{ ...active, settlement: peer, departed: true }, 'departed or excluded'],
 ])('classifies %j as %s', (evidence, state) => {
   expect(classifyReconciliation(evidence).state).toBe(state)
 })

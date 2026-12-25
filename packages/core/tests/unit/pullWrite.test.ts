@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { PendingPullWrites } from '../../src/pullWrite.js'
-import { MemoryStateStore, type StateEntry } from '../../src/state.js'
+import { MemoryStateStore, type StateEntry, type StateStore } from '../../src/state.js'
+import { StateTransaction } from '../../src/stateTransaction.js'
 import { MemoryFileSystem } from '../../src/fs.js'
 import { sha256 } from '../../src/hash.js'
 import { SimScheduler } from '../sim/scheduler.js'
@@ -116,9 +117,30 @@ describe('pending pull write authority', () => {
   })
 })
 
+class MeasuredState extends MemoryStateStore {
+  metadataWrites = 0
+
+  override async setMeta(key: string, value: string | null): Promise<void> {
+    await super.setMeta(key, value)
+    this.metadataWrites++
+  }
+
+  override async transaction<T>(work: (tx: StateStore) => Promise<T>): Promise<T> {
+    let count = 0
+    const result = await super.transaction(async (tx) => {
+      const result = await work(tx)
+      if (tx instanceof StateTransaction)
+        count = tx.mutations.filter((mutation) => mutation.kind === 'meta').length
+      return result
+    })
+    this.metadataWrites += count
+    return result
+  }
+}
+
 it('adds zero metadata writes for an unprotected create', async () => {
-  const ordinary = new MemoryStateStore()
-  const enabled = new MemoryStateStore()
+  const ordinary = new MeasuredState()
+  const enabled = new MeasuredState()
   const create = { ...change, op: 'create' as const }
   await new PendingPullWrites(ordinary).prepare(create, null, change.path, null)
   await new PendingPullWrites(enabled).prepare(
@@ -132,6 +154,7 @@ it('adds zero metadata writes for an unprotected create', async () => {
     undefined,
     'connection'
   )
+  expect(enabled.metadataWrites - ordinary.metadataWrites).toBe(0)
   expect(enabled.metadataKeys('')).toEqual(ordinary.metadataKeys(''))
   expect(await enabled.getMeta('pull-write:file')).toEqual(
     await ordinary.getMeta('pull-write:file')
@@ -139,7 +162,7 @@ it('adds zero metadata writes for an unprotected create', async () => {
 })
 
 it('publishes the namespace restriction in the same commit as the intent', async () => {
-  const state = new MemoryStateStore()
+  const state = new MeasuredState()
   await expect(
     state.transaction(async (tx) => {
       await new PendingPullWrites(tx).prepare(
@@ -174,6 +197,7 @@ it('publishes the namespace restriction in the same commit as the intent', async
     'connection'
   )
   expect(state.metadataKeys('')).toHaveLength(4)
+  expect(state.metadataWrites).toBe(4)
   expect(await lookupReconciliation([state], { path: 'new.md' })).toMatchObject({
     status: 'unresolved',
   })
