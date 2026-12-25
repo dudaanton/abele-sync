@@ -1,6 +1,36 @@
 import { expect, it, vi } from 'vitest'
-import { peerEffectQueue, runPeerRecovery } from '../../src/peerEffectQueue.js'
-import type { PeerEffectTurn } from '../../src/peerPublications.js'
+import { peerEffectQueue, runPeerRecovery, runPeerStartup } from '../../src/peerEffectQueue.js'
+import type { PeerEffectTurn, PeerPublicationAccess } from '../../src/peerPublications.js'
+
+it('waits for a peer preparing its connection without holding the effect turn', async () => {
+  const withEffectTurn = peerEffectQueue()
+  const peers: PeerPublicationAccess = {
+    withEffectTurn,
+    lookup: async () => ({ status: 'none' }),
+  }
+  let release!: () => void
+  const connection = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const slowRecovery = vi.fn(async () => {})
+  const scan = vi.fn()
+  const slow = runPeerStartup(peers, async () => {
+    await connection
+    await runPeerRecovery(peers, slowRecovery)
+  })
+  const fast = runPeerStartup(peers, () => runPeerRecovery(peers, async () => {})).then(scan)
+  try {
+    await withEffectTurn(async () => {})
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(slowRecovery).not.toHaveBeenCalled()
+    expect(scan).not.toHaveBeenCalled()
+  } finally {
+    release()
+    await Promise.all([slow, fast])
+  }
+  expect(slowRecovery).toHaveBeenCalledOnce()
+  expect(scan).toHaveBeenCalledOnce()
+})
 
 it.each([false, true])(
   'waits for overlapping startup recovery (custom turn: %s)',

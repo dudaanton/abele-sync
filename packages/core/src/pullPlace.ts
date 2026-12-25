@@ -694,8 +694,8 @@ export class PullPlacer {
       beforeFrom === null &&
       firstTarget !== null
     ) {
-      const object = await this.fs.fileIdentity?.(target)
-      if (object && object !== pending.sourceIdentity) {
+      const object = await this.replacementIdentity(target, pending.sourceIdentity)
+      if (object !== null) {
         // A withdrawn or unreadable version gives no reason to move the obstruction.
         const incoming = await this.bytesOf(sha, fetched, local, change.size ?? undefined)
         if (incoming === null) return false
@@ -779,6 +779,7 @@ export class PullPlacer {
       beforeFrom === null &&
       firstTarget !== null &&
       (!this.fs.fileIdentity ||
+        (!peers && pending.sourceIdentity === undefined) ||
         (pending.sourceIdentity !== undefined &&
           (await this.fs.fileIdentity(target)) === pending.sourceIdentity))
     const movedBaseFingerprint = movedBasePossible ? await this.proof(target, entry!) : null
@@ -1128,6 +1129,15 @@ export class PullPlacer {
     )
   }
 
+  private async replacementIdentity(
+    target: string,
+    sourceIdentity: string | undefined
+  ): Promise<string | null> {
+    if (sourceIdentity === undefined) return null
+    const identity = await this.fs.fileIdentity?.(target)
+    return identity != null && identity !== sourceIdentity ? identity : null
+  }
+
   private async streamPlace(
     change: ChangeItem,
     sha: string,
@@ -1221,6 +1231,13 @@ export class PullPlacer {
         const same = privateStage ? sameIndexedStat : sameStat
         if (
           (peerAuthority && !(await peerAuthority())) ||
+          (pending?.stageId !== undefined &&
+            from !== null &&
+            beforeFrom === null &&
+            beforeTarget !== null &&
+            ((peers !== undefined &&
+              (pending.sourceIdentity === undefined || !this.fs.fileIdentity)) ||
+              (await this.replacementIdentity(target, pending.sourceIdentity)) !== null)) ||
           !same(beforeTarget, await this.fs.stat(target)) ||
           !same(beforeFrom, from === null ? null : await this.fs.stat(from)) ||
           (!privateStage &&

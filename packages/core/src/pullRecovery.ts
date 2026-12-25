@@ -112,14 +112,16 @@ export function decodePullIntent(raw: string, fileId: string): Intent {
 async function undoMove(
   fs: FileSystem,
   { from, target, base, sourceIdentity }: Intent,
-  authorize: () => boolean | Promise<boolean>
+  authorize: () => boolean | Promise<boolean>,
+  allowLegacy: boolean
 ): Promise<boolean> {
   if (from === null || (await fs.stat(from)) !== null || (await fs.stat(target)) === null)
     return true
   if (base === null) return false
   if (fs.fileIdentity) {
-    if (sourceIdentity === undefined) return false
-    if ((await fs.fileIdentity(target)) !== sourceIdentity) return true
+    if (sourceIdentity === undefined && !allowLegacy) return false
+    if (sourceIdentity !== undefined && (await fs.fileIdentity(target)) !== sourceIdentity)
+      return true
   }
   const { sha, size, mtime } = base
   if (!(await authorize())) return false
@@ -342,7 +344,7 @@ export async function recoverPendingPullWrites(
                   report.held.push(change)
                   return
                 }
-                if (!(await undoMove(fs, intent, peerAuthority))) {
+                if (!(await undoMove(fs, intent, peerAuthority, !peers))) {
                   if (!(await peerAuthority())) {
                     report.held.push(change)
                     return

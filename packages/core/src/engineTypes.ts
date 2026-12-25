@@ -74,6 +74,8 @@ export interface EngineOptions {
   placementConcurrency?: number
   /** Share with other connections and host hydration/forwarding to cap active transfers. */
   transferBudget?: import('./streaming.js').TransferBudget
+  /** Maximum bytes a pull may buffer in one run. Zero prefers staged downloads. */
+  prefetchBytes?: number
   client: EngineClient
   fs: FileSystem
   state: StateStore

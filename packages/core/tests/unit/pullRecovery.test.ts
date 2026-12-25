@@ -48,6 +48,61 @@ async function fixture() {
   return { fs, state, intent, base }
 }
 describe('normal-pull recovery before engine activation', () => {
+  it('holds a sealed move stage when an equal replacement occupies its destination', async () => {
+    const fs = new MemoryStreamingFS(new SimScheduler(9))
+    const state = new MemoryStateStore()
+    const old = new Uint8Array([1, 2, 3])
+    const incoming = new Uint8Array([4, 5, 6])
+    const base = {
+      path: 'old.bin',
+      wirePath: 'old.bin',
+      fileId: 'file',
+      versionId: 'old',
+      sha: await sha256(old),
+      size: old.length,
+      mtime: 1,
+    }
+    await state.put(base)
+    await fs.writeAtomic(base.path, old, base.mtime)
+    const sourceIdentity = await fs.fileIdentity(base.path)
+    const target = 'new.bin'
+    const stage = await fs.beginAtomicWrite(target, 2, base)
+    await stage.append(0, incoming)
+    const sha = await sha256(incoming)
+    await stage.seal({ sha, size: incoming.length })
+    await fs.move(base.path, target)
+    await fs.remove(target)
+    await fs.writeAtomic(target, old, base.mtime)
+    const replacement = await fs.fileIdentity(target)
+    expect(replacement).not.toBe(sourceIdentity)
+    await state.setMeta(
+      'pull-write:file',
+      JSON.stringify({
+        fileId: 'file',
+        versionId: 'new',
+        wirePath: target,
+        sha,
+        size: incoming.length,
+        mtime: 2,
+        target,
+        from: base.path,
+        base,
+        sourceIdentity,
+        stageId: stage.id,
+      })
+    )
+    const noDownload = async () => {
+      throw new Error('sealed stage should not download')
+    }
+    const report = await recoverPendingPullWrites(fs, state, ['file'], {
+      getBlob: noDownload,
+      openVersion: noDownload,
+    })
+    expect(report.held).toHaveLength(1)
+    expect(await fs.read(target)).toEqual(old)
+    expect(await fs.fileIdentity(target)).toBe(replacement)
+    expect(await state.byFileId('file')).toEqual(base)
+  })
   it.each(['already moved', 'moved and then edited here', 'not moved yet'] as const)(
     'gives up a move whose version the server no longer has (%s)',
     async (where) => {
@@ -67,7 +122,6 @@ describe('normal-pull recovery before engine activation', () => {
       const at = where === 'not moved yet' ? 'old.bin' : 'new.bin'
       const here = edited ? new Uint8Array([7]) : bytes
       await fs.writeAtomic(base.path, bytes, 1)
-      const sourceIdentity = await fs.fileIdentity(base.path)
       if (at !== base.path) await fs.move(base.path, at)
       if (edited) await fs.writeAtomic(at, here, 5)
       await state.put(base)
@@ -81,7 +135,6 @@ describe('normal-pull recovery before engine activation', () => {
         target: 'new.bin',
         from: 'old.bin',
         base,
-        sourceIdentity,
       }
       await state.setMeta('pull-write:file', JSON.stringify(intent))
       const client = {
@@ -115,7 +168,6 @@ describe('normal-pull recovery before engine activation', () => {
       }
       const here = what === 'edited' ? new Uint8Array([7]) : bytes
       await fs.writeAtomic(base.path, bytes, 1)
-      const sourceIdentity = await fs.fileIdentity(base.path)
       await fs.move(base.path, 'new.bin')
       if (what !== 'its own move') await fs.writeAtomic('new.bin', here, 5)
       await state.put(base)
@@ -133,7 +185,6 @@ describe('normal-pull recovery before engine activation', () => {
           target: 'new.bin',
           from: 'old.bin',
           base,
-          sourceIdentity,
           stageId: stage.id,
         })
       )

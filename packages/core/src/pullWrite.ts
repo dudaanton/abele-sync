@@ -472,6 +472,22 @@ export class PendingPullWrites {
     return (await this.read(fileId)) === null
   }
 
+  private async provenUninstalled(pending: PendingPullWrite): Promise<boolean> {
+    if (pending.receiptId && !pending.stageId)
+      return (
+        !!pending.sha &&
+        (await this.fs?.installedFile?.(pending.receiptId, pending.target, pending.sha)) === false
+      )
+    if (!pending.stageId || pending.receiptId || !this.fs?.reopenStage) return false
+    try {
+      const stage = await this.fs.reopenStage(pending.stageId)
+      return (await stage.installed?.()) === false
+    } catch (error) {
+      if (stageMissing(error)) return false
+      throw error
+    }
+  }
+
   /** A newer peer state can supersede an update whose write never installed. */
   async retireUnwrittenUpdate(
     fileId: string,
@@ -484,21 +500,16 @@ export class PendingPullWrites {
       !pending?.base ||
       pending.from !== null ||
       pending.target !== pending.base.path ||
-      pending.stageId ||
-      !pending.receiptId ||
-      !pending.sha ||
       pending.versionId === versionId ||
       pending.seq === undefined ||
       pending.seq >= seq
     )
       return
-    const { receiptId, target, sha } = pending
     await this.retire(
       pending,
       undefined,
       undefined,
-      async () =>
-        (await this.fs?.installedFile?.(receiptId, target, sha)) === false && (await reverify())
+      async () => (await this.provenUninstalled(pending)) && (await reverify())
     )
   }
 
@@ -525,22 +536,6 @@ export class PendingPullWrites {
         (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
     )
       return
-    if (pending.receiptId && !pending.stageId) {
-      if (
-        !pending.sha ||
-        (await this.fs.installedFile?.(pending.receiptId, pending.target, pending.sha)) !== false
-      )
-        return
-    } else {
-      if (!pending.stageId || pending.receiptId || !this.fs.reopenStage) return
-      try {
-        const stage = await this.fs.reopenStage(pending.stageId)
-        if ((await stage.installed?.()) !== false) return
-      } catch (error) {
-        if (stageMissing(error)) return
-        throw error
-      }
-    }
     const current = await this.fs.stat(entry.path)
     if (
       current === null ||
@@ -549,7 +544,7 @@ export class PendingPullWrites {
       current.ctime !== observed.ctime
     )
       return
-    await this.retire(pending)
+    await this.retire(pending, undefined, undefined, () => this.provenUninstalled(pending))
   }
 
   async superseded(change: ChangeItem, preserveMove = false): Promise<boolean> {

@@ -660,7 +660,11 @@ it('covers crashable saved steps across two overlapping engines', async () => {
   }
 }, 120_000)
 
-async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, seed: number) {
+async function concurrentStory(
+  server: Awaited<ReturnType<typeof simServer>>,
+  seed: number,
+  varyHost = false
+) {
   const scheduler = new SimScheduler(seed)
   const remote = new V2SyncClient(server.token, server.fetch)
   let fs = new MemoryStreamingFS(scheduler)
@@ -672,6 +676,10 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
   let singleCrash = false
   const remoteOnly = seed % 3 === 0
   const crashIndex = seed % count
+  const dimensions = new SimScheduler(seed ^ 0x4abc92)
+  const prefetchBytes = varyHost ? [0, 3, 64][Math.floor(dimensions.random() * 3)] : undefined
+  const withIdentity = !varyHost || dimensions.random() < 0.5
+  const delays = states.map(() => Math.floor(dimensions.random() * 4))
   const create = async (path: string, value: string) => {
     const result = await remote.create(path, value)
     if (result.status !== 'applied') throw new Error('test create failed')
@@ -690,9 +698,12 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
     commit({ op: 'move', file_id: id, base_version_id: (await head(id)).version_id, to_path })
   const makeEngine = (index: number) => {
     const epoch = scheduler.epoch
+    let request = 0
     const transport = new V2EngineClient(server.token, {
       fetch: async (input, init) => {
         expect(active.getStore()).toBeUndefined()
+        if (varyHost && (request++ + index) % 4 === delays[index])
+          await new Promise<void>((resolve) => setImmediate(resolve))
         await scheduler.point(`client.${index}.request`, epoch)
         const reply = await server.fetch(input, init)
         await scheduler.point(`client.${index}.response`, epoch)
@@ -709,10 +720,18 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
       sent.push(...args[0])
       return commitRaw(...args)
     }
+    const observedFs = traceSaves(fs, scheduler, diskSaves, 'disk', () =>
+      expect(active.getStore()).toBe(true)
+    )
     return new SyncEngine({
       client: transport,
-      fs: traceSaves(fs, scheduler, diskSaves, 'disk', () => expect(active.getStore()).toBe(true)),
+      fs: withIdentity
+        ? observedFs
+        : new Proxy(observedFs, {
+            get: (target, key) => (key === 'fileIdentity' ? undefined : Reflect.get(target, key)),
+          }),
       state: traceSaves(states[index]!, scheduler, stateSaves, 'state'),
+      prefetchBytes,
       selective: selectiveDefaults(),
       deleteGuard: false,
       log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
@@ -771,10 +790,11 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
     await create('temp.bin', 'replacement')
 
     if (seed % 2 === 0) {
-      const saved = scheduler.points.filter((point) =>
-        point.startsWith('saved.disk.conditionalFile#')
-      )
-      scheduler.cut = `saved.disk.conditionalFile#${saved.length + 1 + ((seed / 2) % 3)}`
+      const staged = prefetchBytes === 0 || prefetchBytes === 3
+      const effect = staged ? 'stage.commit' : 'conditionalFile'
+      const label = `saved.disk.${effect}#`
+      const saved = scheduler.points.filter((point) => point.startsWith(label))
+      scheduler.cut = `${label}${saved.length + 1 + (staged ? 0 : (seed / 2) % 3)}`
     } else killEngine = true
     const interrupted = await round()
     expect(interrupted.some((result) => result.status === 'rejected')).toBe(true)
@@ -874,6 +894,19 @@ const concurrentShards = Array.from({ length: Math.ceil(concurrentCount / 20) },
   return [start, start + Math.min(concurrentCount - offset, 20) - 1] as const
 })
 
+it.fails(
+  'BUG: a peer delete and replacement settle on a host without file identities (seed 1)',
+  async () => {
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    try {
+      await concurrentStory(server, 1, true)
+    } finally {
+      await server.close()
+    }
+  },
+  120_000
+)
+
 it.each(concurrentShards)(
   'converges concurrent two- and three-engine crash stories (%i–%i)',
   async (start, end) => {
@@ -881,7 +914,7 @@ it.each(concurrentShards)(
     try {
       for (let seed = start; seed <= end; seed++) {
         try {
-          await concurrentStory(server, seed)
+          await concurrentStory(server, seed, process.env.PEER_CONCURRENT_VARY_HOST === '1')
         } catch (error) {
           throw new Error(`concurrent peer story seed ${seed}`, { cause: error })
         }

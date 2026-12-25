@@ -37,7 +37,7 @@ import { scanSnapshot } from './scanSnapshot.js'
 import { readReconciliation } from './reconciliation.js'
 import { recoverPendingPullWrites } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
-import { runPeerRecovery } from './peerEffectQueue.js'
+import { runPeerRecovery, runPeerStartup } from './peerEffectQueue.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
 import { giveUpCopyMoves, recoverCopyMoves } from './conflictCopy.js'
@@ -306,7 +306,6 @@ export class SyncCycle {
       record: peerPort.record?.bind(peerPort),
     }
     const connectionPrepared = !!peerPort && !!client.prepareConnection
-    if (connectionPrepared) await client.prepareConnection?.(scheduling.signal)
     const pendingPullReplays: (() => Promise<void>)[] = []
     const recover = async () => {
       await this.retries.load()
@@ -411,12 +410,16 @@ export class SyncCycle {
       if (!peerPort) await client.settleDirectory?.()
       return { common, goneCopies }
     }
-    const { common, goneCopies } = await runPeerRecovery(peerPort, recover, scheduling.signal)
-    if (peerPort) {
-      for (const replay of pendingPullReplays) await replay()
-      await resumeReceipts(client, fs, state, common)
-      await client.settleDirectory?.()
-    }
+    const { common, goneCopies } = await runPeerStartup(peerPort, async () => {
+      if (connectionPrepared) await client.prepareConnection?.(scheduling.signal)
+      const recovered = await runPeerRecovery(peerPort, recover, scheduling.signal)
+      if (peerPort) {
+        for (const replay of pendingPullReplays) await replay()
+        await resumeReceipts(client, fs, state, recovered.common)
+        await client.settleDirectory?.()
+      }
+      return recovered
+    })
 
     // Read before a rescan winds the cursor back: only a device that has not joined yet joins.
     // A join a process started and did not finish is marked in the state, so a restart after
@@ -1079,6 +1082,7 @@ export class SyncCycle {
   ): Promise<PullReport> {
     const { client, fs, state } = this.ctx.opts
     const report = await pull(client, fs, state, {
+      prefetchBytes: this.ctx.opts.prefetchBytes,
       peerPublications: this.ctx.opts.peerPublications,
       stillHeld: this.ctx.opts.stillHeld,
       placementConcurrency: this.ctx.opts.placementConcurrency,

@@ -3,6 +3,9 @@ import type { ChangeItem } from '@abele/sync-protocol'
 import { PendingPullWrites } from '../../src/pullWrite.js'
 import { MemoryStateStore, type StateEntry } from '../../src/state.js'
 import { MemoryFileSystem } from '../../src/fs.js'
+import { sha256 } from '../../src/hash.js'
+import { SimScheduler } from '../sim/scheduler.js'
+import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 
 const base: StateEntry = {
   path: 'note.md',
@@ -29,6 +32,28 @@ const change: ChangeItem = {
 }
 
 describe('pending pull write authority', () => {
+  it.each(['receipt', 'stage'] as const)(
+    'retires an uninstalled %s when a newer tombstone still verifies',
+    async (mode) => {
+      const state = new MemoryStateStore()
+      const fs = new MemoryStreamingFS(new SimScheduler(9))
+      const stage = mode === 'stage' ? await fs.beginAtomicWrite(base.path, 2, base) : undefined
+      const receipt = mode === 'receipt' ? 'installation' : undefined
+      if (stage) {
+        const bytes = new Uint8Array([1, 2])
+        await stage.append(0, bytes)
+        await stage.seal({ sha: await sha256(bytes), size: bytes.length })
+      }
+      fs.installedFile = async () => false
+      const writes = new PendingPullWrites(state, fs)
+      await writes.prepare(change, base, base.path, null, stage?.id, receipt)
+      await writes.retireUnwrittenUpdate(base.fileId, 'deleted', 3, async () => false)
+      expect(await state.getMeta('pull-write:file')).not.toBeNull()
+      await writes.retireUnwrittenUpdate(base.fileId, 'deleted', 3, async () => true)
+      expect(await state.getMeta('pull-write:file')).toBeNull()
+      expect(fs.stages.size).toBe(0)
+    }
+  )
   it('retires the receipt with its superseded intent and never leaves unowned evidence', async () => {
     const state = new MemoryStateStore(),
       fs = new MemoryFileSystem()

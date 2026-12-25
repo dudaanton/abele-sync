@@ -1,10 +1,15 @@
 import type { PeerEffectTurn, PeerPublicationAccess } from './peerPublications.js'
 
 const recoveryBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
+const startupBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
 
-async function awaitRecoveries<T>(turn: PeerEffectTurn, result: Promise<T>): Promise<T> {
-  const pending = recoveryBatches.get(turn) ?? new Set<Promise<void>>()
-  recoveryBatches.set(turn, pending)
+async function awaitRecoveries<T>(
+  turn: PeerEffectTurn,
+  result: Promise<T>,
+  batches = recoveryBatches
+): Promise<T> {
+  const pending = batches.get(turn) ?? new Set<Promise<void>>()
+  batches.set(turn, pending)
   const finished = result.then(
     () => {},
     () => {}
@@ -16,6 +21,15 @@ async function awaitRecoveries<T>(turn: PeerEffectTurn, result: Promise<T>): Pro
   } finally {
     while (pending.size) await Promise.all(pending)
   }
+}
+
+export function runPeerStartup<T>(
+  peers: PeerPublicationAccess | undefined,
+  work: () => Promise<T>
+): Promise<T> {
+  const turn = peers?.withEffectTurn
+  if (!turn) return work()
+  return awaitRecoveries(turn, Promise.resolve().then(work), startupBatches)
 }
 
 /** Custom host turns can share a barrier by supplying the same callable. */
