@@ -875,13 +875,17 @@ export class SyncCycle {
     }
     // An issued push may have settled after pause. Return its acknowledged
     // report without starting a new retention pass; resume owns that work.
-    if (!this.ctx.signal?.().aborted)
-      await recoverRemovals(fs, state, {
-        ...this.ctx.opts.removalRetention,
-        peerPublications: this.ctx.opts.peerPublications,
-        log,
-        signal: this.ctx.signal?.(),
-      })
+    if (!this.ctx.signal?.().aborted) {
+      const prune = () =>
+        recoverRemovals(fs, state, {
+          ...this.ctx.opts.removalRetention,
+          peerPublications: recoveryPeers,
+          log,
+          signal: this.ctx.signal?.(),
+        })
+      if (peerPort?.withEffectTurn) await peerPort.withEffectTurn(prune, this.ctx.signal?.())
+      else await prune()
+    }
     return {
       pull: before,
       push: pushed,

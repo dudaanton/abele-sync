@@ -3,6 +3,7 @@ import {
   applyStaged,
   EngineError,
   ExpectedWrites,
+  peerEffectQueue,
   sha256,
   type EngineClient,
 } from '../../src/index.js'
@@ -10,6 +11,77 @@ import type { ChangeItem } from '@abele/sync-protocol'
 import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { EpochError, SimScheduler } from './scheduler.js'
+
+it('rolls back a streaming move refused after moving its base in a turn', async () => {
+  const scheduler = new SimScheduler(1)
+  const fs = new MemoryStreamingFS(scheduler)
+  const state = new DurableStateStore(scheduler)
+  const base = new Uint8Array([1])
+  const bytes = new Uint8Array([2])
+  await fs.writeAtomic('from.bin', base, 1)
+  await state.put({
+    path: 'from.bin',
+    wirePath: 'from.bin',
+    fileId: 'f',
+    versionId: 'v1',
+    sha: await sha256(base),
+    size: 1,
+    mtime: 1,
+  })
+  const begin = fs.beginAtomicWrite.bind(fs)
+  fs.beginAtomicWrite = async (...args) => {
+    const stage = await begin(...args)
+    stage.commit = async () => {
+      expect(await fs.stat('from.bin')).toBeNull()
+      throw new EngineError('conflict', 'installation refused')
+    }
+    return stage
+  }
+  const client = {
+    openVersion: async () => ({
+      size: 1,
+      read: async () => bytes,
+      assertUnchanged: async () => {},
+      close: async () => {},
+    }),
+  } as unknown as EngineClient
+  const report = await applyStaged(
+    client,
+    fs,
+    state,
+    [
+      {
+        seq: 2,
+        file_id: 'f',
+        version_id: 'v2',
+        path: 'to.bin',
+        prev_path: 'from.bin',
+        op: 'move',
+        kind: 'attachment',
+        sha: await sha256(bytes),
+        size: 1,
+        mtime: 2,
+        actor: { kind: 'system', id: 's', name: 's' },
+        at: '',
+      },
+    ],
+    {
+      dirty: new Set(),
+      expected: new ExpectedWrites(),
+      filter: { excluded: () => false },
+      prefetchBytes: 0,
+      peerPublications: {
+        lookup: async () => ({ status: 'none' }),
+        withEffectTurn: peerEffectQueue(),
+      },
+    }
+  )
+  expect(report.held).toHaveLength(1)
+  expect(await state.getMeta('pull-write:f')).toBeNull()
+  expect(await fs.read('from.bin')).toEqual(base)
+  expect(await fs.stat('to.bin')).toBeNull()
+  expect(fs.stages.size).toBe(0)
+})
 
 it('retains verified refused bytes and exact intent through every crash and resolves without a download', async () => {
   const bytes = new TextEncoder().encode('incoming'),

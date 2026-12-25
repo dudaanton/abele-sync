@@ -384,12 +384,15 @@ export class PullPlacer {
     await this.settlement()
     if ((await LocalPaths.forFile(this.fs, entry.wirePath, this.state)).blocked(entry.wirePath))
       return false
-    const authorized = async (tx: StateStore) => {
+    const peers = this.opts.peerPublications
+    const ownsTurn = peers?.withEffectTurn !== undefined
+    const authorized = async (tx: StateStore, checkPeer = true) => {
       const current = await tx.byFileId(entry.fileId)
       const peers = this.opts.peerPublications
       return (
         current?.path === entry.path &&
-        (!peers ||
+        (!checkPeer ||
+          !peers ||
           (change !== undefined &&
             (await peerPullAllowed(peers, tx, change, current, entry.path)))) &&
         replayAuthority(
@@ -408,13 +411,19 @@ export class PullPlacer {
     const remove = async () => {
       if (!(await authorized(this.state))) return false
       if (!(await this.clearPath(entry.path, entry, () => authorized(this.state)))) return false
-      if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+      if (!ownsTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
       let recorded = false
       await commitAppliedSettlement(
         this.state,
         async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
         async (tx) => {
-          if (!(await authorized(tx)) || (await this.fs.stat(entry.path)) !== null) return
+          // A save after the conditional capture occupies a fresh object.
+          // Settle the retired identity and leave that object for the scanner.
+          if (
+            !(await authorized(tx, !ownsTurn)) ||
+            (!ownsTurn && (await this.fs.stat(entry.path)) !== null)
+          )
+            return
           await tx.delete(entry.path)
           await commitRemoval(tx, entry, this.fs)
           if (change) {
@@ -427,14 +436,13 @@ export class PullPlacer {
           await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
             entry.fileId
           )
-          if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+          if (!ownsTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
           afterStateCommit(tx, () => this.opts.expected.clear(entry.path))
           recorded = true
         }
       )
       return recorded
     }
-    const peers = this.opts.peerPublications
     const recorded = peers?.withEffectTurn
       ? await peers.withEffectTurn(remove, this.opts.signal)
       : await remove()
@@ -452,14 +460,12 @@ export class PullPlacer {
 
   /** Retire only a source named by a durable conflict verdict, after verifying its copy. */
   async dropCoveredUntracked(change: ChangeItem, path = change.path): Promise<boolean> {
-    return retireConflictResidue(
-      this.fs,
-      this.state,
-      path,
-      change.file_id,
-      this.hash,
-      this.opts.peerPublications
-    )
+    const peers = this.opts.peerPublications
+    const retire = () =>
+      retireConflictResidue(this.fs, this.state, path, change.file_id, this.hash, peers)
+    if (!peers?.withEffectTurn) return retire()
+    await this.settlement()
+    return peers.withEffectTurn(retire, this.opts.signal)
   }
 
   /** `remove`, with something in the way reported rather than thrown. */
@@ -716,20 +722,33 @@ export class PullPlacer {
       // over a copy of the vault it was given. Adopt it rather than write it again, as it
       // lies: its own size and mtime, the stat its bytes were just hashed under, so filing it
       // does not read and hash it a second time.
-      if (from !== null) {
-        if (entry === null || !(await this.clearPath(from, entry))) return false
+      const withTurn = from === null ? undefined : peers?.withEffectTurn?.bind(peers)
+      const adopt = async () => {
+        if (
+          withTurn &&
+          (!(await peerPullAllowed(peers!, this.state, change, entry, target)) ||
+            !sameIndexedStat(state.have, await this.fs.stat(target)))
+        )
+          return false
+        if (from !== null && !(await this.clearPath(from, entry))) return false
+        return this.remember(
+          change,
+          sha,
+          target,
+          state.have,
+          from,
+          entry,
+          null,
+          undefined,
+          state.verified,
+          withTurn !== undefined
+        )
       }
-      return this.remember(
-        change,
-        sha,
-        target,
-        state.have,
-        from,
-        entry,
-        null,
-        undefined,
-        state.verified
-      )
+      if (!withTurn) return adopt()
+      await this.settlement()
+      const remembered = await withTurn(adopt, this.opts.signal)
+      if (remembered) await this.notifyInstalled(change, from)
+      return remembered
     }
 
     // The bytes before anything on the disk moves: a server whose blob is not what it says
@@ -778,11 +797,7 @@ export class PullPlacer {
         })
       else await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
     }
-    const useTurn =
-      peers?.withEffectTurn !== undefined &&
-      change.size !== null &&
-      change.size <= MAX_CHUNK_BYTES &&
-      (entry?.size ?? 0) <= MAX_CHUNK_BYTES
+    const useTurn = peers?.withEffectTurn !== undefined
     if (!useTurn) await prepareBuffered()
     if (bytes === null && bufferVersion) {
       bytes = await this.smallBytes(
@@ -952,7 +967,7 @@ export class PullPlacer {
         null,
         undefined,
         placed,
-        !useTurn
+        useTurn
       )
     }
     if (useTurn) {
@@ -1118,7 +1133,7 @@ export class PullPlacer {
           null,
           stage,
           await this.fs.stat(target),
-          !privateStage
+          privateStage
         )
       if (privateStage) {
         await receiveToStage(source, stage, identity, this.budget, this.opts.signal)
@@ -1130,10 +1145,26 @@ export class PullPlacer {
             await stage.commit()
           } catch (error) {
             if (!this.inTheWay(error)) throw error
-            if (claimed && !moved) {
-              await this.pending.clear(change.file_id)
-              await this.state.setMeta?.(`pull-base:${target}`, null)
-              claimed = false
+            const restored =
+              moved &&
+              from !== null &&
+              entry !== null &&
+              sourceIdentity !== undefined &&
+              (await peerPullAllowed(peers!, this.state, change, entry, target)) &&
+              (await this.fs.conditionalFile?.({
+                path: target,
+                expected: { ...entry, identity: sourceIdentity },
+                effect: { kind: 'move', to: from },
+              }))
+            if (claimed && (!moved || restored)) {
+              claimed = !(await transact(this.state, async (tx) => {
+                const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
+                await writes.clear(change.file_id)
+                if ((await writes.stageId(change)) === stage.id) return false
+                await tx.setMeta?.(`pull-base:${target}`, null)
+                await tx.setMeta?.('pull-private:' + stage.id, '1')
+                return true
+              }))
             }
             this.opts.expected.clear(target)
             this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)
@@ -1408,10 +1439,10 @@ export class PullPlacer {
     freshReplacement: StateEntry | null = null,
     liveStage?: AtomicStage,
     verifiedObservation: FileInfo | null = null,
-    notify = true
+    underTurn = false
   ): Promise<boolean> {
     await this.settlement()
-    if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+    if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
     const have =
       verifiedObservation?.size === wrote.size && verifiedObservation.mtime === wrote.mtime
         ? verifiedObservation
@@ -1425,7 +1456,8 @@ export class PullPlacer {
       async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
       async (tx) => {
         if (
-          (this.opts.peerPublications &&
+          (!underTurn &&
+            this.opts.peerPublications &&
             !(await peerPullAllowed(this.opts.peerPublications, tx, change, base, target))) ||
           !(await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).authorizes(
             change,
@@ -1484,7 +1516,7 @@ export class PullPlacer {
             change.file_id
           )
         else await this.pending.publishCleanup(tx, change)
-        if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
+        if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
         recorded = true
       }
     )
@@ -1494,8 +1526,8 @@ export class PullPlacer {
         if (liveStage?.id === id) await liveStage.discard()
         else await discardPullStage(this.fs, id)
       })
-    if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
-    if (notify) await this.notifyInstalled(change, from)
+    if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
+    if (!underTurn) await this.notifyInstalled(change, from)
     return true
   }
 

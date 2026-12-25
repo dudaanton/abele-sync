@@ -980,104 +980,107 @@ class Pusher {
       const applied: AppliedChange[] = []
       let recorded = 0
       let interrupted = false
-      await transact(this.state, async (tx) => {
-        const recorder = this.recorder.withState(tx)
-        for (const [k, run] of verdicts.runs.entries()) {
-          if (k > 0) {
-            if (this.opts.signal?.aborted) {
-              interrupted = true
-              return
-            }
-            try {
-              await this.planner.fetchRun(run, verdicts, tx)
-            } catch (error) {
-              // Download cancellation must not roll back files already recorded by this batch.
-              if (!this.opts.signal?.aborted) throw error
-              interrupted = true
-              return
-            }
+      const fetchRun = async (tx: StateStore, run: number[]) => {
+        if (this.opts.signal?.aborted) {
+          interrupted = true
+          return
+        }
+        try {
+          await this.planner.fetchRun(run, verdicts, tx)
+        } catch (error) {
+          // Download cancellation must not roll back files already recorded by this batch.
+          if (!this.opts.signal?.aborted) throw error
+          interrupted = true
+          return
+        }
+      }
+      const recordRun = async (
+        tx: StateStore,
+        run: number[],
+        recorder = this.recorder.withState(tx)
+      ) => {
+        for (const at of run) {
+          // Commit completed ledger entries even when the remaining verdicts are cancelled.
+          // Keep the journal: resume replays the same server receipt for the rest.
+          if (recorded > 0 && this.opts.signal?.aborted) {
+            interrupted = true
+            return
           }
-          for (const at of run) {
-            // Commit completed ledger entries even when the remaining verdicts are cancelled.
-            // Keep the journal: resume replays the same server receipt for the rest.
-            if (recorded > 0 && this.opts.signal?.aborted) {
-              interrupted = true
-              return
-            }
-            const op = sending[at]
-            if (op !== undefined) {
-              if (replay) {
-                const result = results[at]!
-                const path =
-                  result.status !== 'rejected' ? result.path : op.op === 'create' ? op.path : ''
-                if (!(await receiptStillCurrent(this.fs, tx, { op, result, path }))) {
-                  await countSuperseded(at, tx)
-                  recorded++
-                  continue
-                }
-              }
-              const previous =
-                this.opts.onApplied === undefined || op.op === 'create'
-                  ? null
-                  : await tx.byFileId(op.file_id)
-              const keptBefore = this.report.kept.length
-              try {
-                if (verdicts.failures?.has(at)) throw verdicts.failures.get(at)
-                await savepoint(tx, (sub) =>
-                  recorder.withState(sub).take(
-                    op,
-                    results[at],
-                    at,
-                    verdicts,
-                    // The first answer is recorded even when a stop comes first, without
-                    // waiting for the file to be read; the rest are left to a replay.
-                    recorded === 0
-                  )
-                )
-              } catch (error) {
-                // The savepoint undid only this receipt. Commit earlier receipts,
-                // preserving the journal so this interrupted proof is retried.
-                if (this.opts.signal?.aborted) {
-                  interrupted = true
-                  return
-                }
-                await this.retainReceipt(op, results[at]!, error, tx)
+          const op = sending[at]
+          if (op !== undefined) {
+            if (replay) {
+              const result = results[at]!
+              const path =
+                result.status !== 'rejected' ? result.path : op.op === 'create' ? op.path : ''
+              if (!(await receiptStillCurrent(this.fs, tx, { op, result, path }))) {
+                await countSuperseded(at, tx)
                 recorded++
                 continue
               }
-              recorded++
-              const result = results[at]!
-              if (
-                this.opts.onApplied !== undefined &&
-                result.status !== 'rejected' &&
-                !verdicts.bad.has(at) &&
-                !verdicts.staged.has(at) &&
-                !verdicts.stale.has(at) &&
-                !touchesDeferred(
-                  this.opts.defer,
-                  result.path,
-                  previous?.wirePath,
-                  result.status === 'conflict' ? result.conflict_path : null
-                ) &&
-                !verdicts.aside.has(at) &&
-                this.report.kept.length === keptBefore
-              ) {
-                applied.push({
-                  path: result.path,
-                  kind:
-                    op.op === 'delete' && result.status === 'applied'
-                      ? 'delete'
-                      : op.op === 'move'
-                        ? 'move'
-                        : 'upsert',
-                  ...(op.op === 'move' && previous !== null ? { from: previous.wirePath } : {}),
-                  origin: 'local',
-                  fileId: result.file_id,
-                })
+            }
+            const previous =
+              this.opts.onApplied === undefined || op.op === 'create'
+                ? null
+                : await tx.byFileId(op.file_id)
+            const keptBefore = this.report.kept.length
+            try {
+              if (verdicts.failures?.has(at)) throw verdicts.failures.get(at)
+              await savepoint(tx, (sub) =>
+                recorder.withState(sub).take(
+                  op,
+                  results[at],
+                  at,
+                  verdicts,
+                  // The first answer is recorded even when a stop comes first, without
+                  // waiting for the file to be read; the rest are left to a replay.
+                  recorded === 0
+                )
+              )
+            } catch (error) {
+              // The savepoint undid only this receipt. Commit earlier receipts,
+              // preserving the journal so this interrupted proof is retried.
+              if (this.opts.signal?.aborted) {
+                interrupted = true
+                return
               }
+              await this.retainReceipt(op, results[at]!, error, tx)
+              recorded++
+              continue
+            }
+            recorded++
+            const result = results[at]!
+            if (
+              this.opts.onApplied !== undefined &&
+              result.status !== 'rejected' &&
+              !verdicts.bad.has(at) &&
+              !verdicts.staged.has(at) &&
+              !verdicts.stale.has(at) &&
+              !touchesDeferred(
+                this.opts.defer,
+                result.path,
+                previous?.wirePath,
+                result.status === 'conflict' ? result.conflict_path : null
+              ) &&
+              !verdicts.aside.has(at) &&
+              this.report.kept.length === keptBefore
+            ) {
+              applied.push({
+                path: result.path,
+                kind:
+                  op.op === 'delete' && result.status === 'applied'
+                    ? 'delete'
+                    : op.op === 'move'
+                      ? 'move'
+                      : 'upsert',
+                ...(op.op === 'move' && previous !== null ? { from: previous.wirePath } : {}),
+                origin: 'local',
+                fileId: result.file_id,
+              })
             }
           }
         }
+      }
+      const finish = async (tx: StateStore) => {
         // Answers nobody planned are still owed: the journal stays for a replay of them.
         if (verdicts.stopped) {
           interrupted = true
@@ -1085,7 +1088,32 @@ class Pusher {
         }
         await this.opts.onCommitted?.(sending, tx)
         await tx.setJournal(null)
-      })
+      }
+      const peers = this.opts.peerPublications
+      if (peers?.withEffectTurn) {
+        for (const [k, run] of verdicts.runs.entries()) {
+          if (k > 0) await fetchRun(this.state, run)
+          for (const at of run) {
+            if (interrupted) break
+            // The server accepted this journal already. A stop may preclude a
+            // disk change, but its first result still needs ledger settlement.
+            await peers.withEffectTurn(() => transact(this.state, (tx) => recordRun(tx, [at])))
+          }
+          if (interrupted) break
+        }
+        if (!interrupted) await transact(this.state, finish)
+      } else {
+        await transact(this.state, async (tx) => {
+          const recorder = this.recorder.withState(tx)
+          for (const [k, run] of verdicts.runs.entries()) {
+            if (k > 0) await fetchRun(tx, run)
+            if (interrupted) return
+            await recordRun(tx, run, recorder)
+            if (interrupted) return
+          }
+          await finish(tx)
+        })
+      }
       for (const change of applied) await notifyApplied(this.opts, change)
       if (interrupted) checkCancellation(this.opts.signal)
     } finally {

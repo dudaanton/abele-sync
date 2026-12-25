@@ -65,78 +65,85 @@ it('rechecks authority in the turn after preparing a conflict copy', async () =>
   expect(files).toEqual([path])
 })
 
-it('holds one turn from large removal capture through publication', async () => {
-  const fs = new MemoryFileSystem()
-  const state = new MemoryStateStore()
-  const bytes = new Uint8Array(MAX_CHUNK_BYTES + 1)
-  const base = {
-    path: 'victim.bin',
-    wirePath: 'victim.bin',
-    fileId: 'old',
-    versionId: 'v1',
-    sha: await sha256(bytes),
-    size: bytes.length,
-    mtime: 1,
-  }
-  await fs.writeAtomic(base.path, bytes, 1)
-  await state.put(base)
-  const queue = peerEffectQueue()
-  let inTurn = false
-  const conditional = fs.conditionalFile.bind(fs)
-  fs.conditionalFile = (op) => {
-    expect(inTurn).toBe(true)
-    return conditional(op)
-  }
-  const placer = new PullPlacer(
-    {
-      getBlob: async () => {
-        throw new Error('unexpected download')
-      },
-    },
-    fs,
-    state,
-    {
-      expected: new ExpectedWrites(),
-      dirty: new Set(),
-      filter: { excluded: () => false },
-      peerPublications: {
-        lookup: async () => ({ status: 'none' }),
-        withEffectTurn: (work, signal) =>
-          queue(async () => {
-            inTurn = true
-            try {
-              return await work()
-            } finally {
-              inTurn = false
-            }
-          }, signal),
-        async record(tx, publication) {
-          expect(inTurn).toBe(true)
-          expect(publication.status).toBe('removed')
-          expect(await tx.byFileId(base.fileId)).toBeNull()
+it.each([false, true])(
+  'holds one turn through large removal publication (recreated: %s)',
+  async (recreated) => {
+    const fs = new MemoryFileSystem()
+    const state = new MemoryStateStore()
+    const bytes = new Uint8Array(MAX_CHUNK_BYTES + 1)
+    const base = {
+      path: 'victim.bin',
+      wirePath: 'victim.bin',
+      fileId: 'old',
+      versionId: 'v1',
+      sha: await sha256(bytes),
+      size: bytes.length,
+      mtime: 1,
+    }
+    await fs.writeAtomic(base.path, bytes, 1)
+    await state.put(base)
+    const queue = peerEffectQueue()
+    let inTurn = false
+    const conditional = fs.conditionalFile.bind(fs)
+    const saved = new Uint8Array([19])
+    fs.conditionalFile = async (op) => {
+      expect(inTurn).toBe(true)
+      const applied = await conditional(op)
+      if (recreated && applied && op.path === base.path) await fs.writeAtomic(base.path, saved, 2)
+      return applied
+    }
+    const placer = new PullPlacer(
+      {
+        getBlob: async () => {
+          throw new Error('unexpected download')
         },
       },
-    },
-    sha256
-  )
-  expect(
-    await placer.drop(base, {
-      seq: 2,
-      file_id: base.fileId,
-      version_id: 'v2',
-      op: 'delete',
-      path: base.path,
-      prev_path: null,
-      sha: null,
-      size: null,
-      mtime: null,
-      kind: 'attachment',
-      actor: { kind: 'system', id: 'test', name: 'test' },
-      at: '',
-    })
-  ).toBe(true)
-  expect(await fs.stat(base.path)).toBeNull()
-})
+      fs,
+      state,
+      {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        peerPublications: {
+          lookup: async () => ({ status: 'none' }),
+          withEffectTurn: (work, signal) =>
+            queue(async () => {
+              inTurn = true
+              try {
+                return await work()
+              } finally {
+                inTurn = false
+              }
+            }, signal),
+          async record(tx, publication) {
+            expect(inTurn).toBe(true)
+            expect(publication.status).toBe('removed')
+            expect(await tx.byFileId(base.fileId)).toBeNull()
+          },
+        },
+      },
+      sha256
+    )
+    expect(
+      await placer.drop(base, {
+        seq: 2,
+        file_id: base.fileId,
+        version_id: 'v2',
+        op: 'delete',
+        path: base.path,
+        prev_path: null,
+        sha: null,
+        size: null,
+        mtime: null,
+        kind: 'attachment',
+        actor: { kind: 'system', id: 'test', name: 'test' },
+        at: '',
+      })
+    ).toBe(true)
+    if (recreated) expect(await fs.read(base.path)).toEqual(saved)
+    else expect(await fs.stat(base.path)).toBeNull()
+  }
+)
 
 it('holds a push verdict move when its old name now belongs to a peer replacement', async () => {
   const fs = new MemoryFileSystem()
