@@ -1457,6 +1457,11 @@ it(
   () => recoveryMutationStory(19),
   120_000
 )
+it(
+  'preserves a case-only replacement before departure (seed 12)',
+  () => recoveryMutationStory(12),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
