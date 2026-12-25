@@ -432,7 +432,7 @@ export class Puller {
         await this.stageAll([{ change: goneFrom(entry, this.reached), base: entry.versionId }])
         continue
       }
-      if (await this.placer.drop(entry)) {
+      if (await this.placer.drop(entry, gone)) {
         this.report.applied++
         this.opts.log?.(
           `pull: ${entry.path} was deleted elsewhere while this device did not sync it`
