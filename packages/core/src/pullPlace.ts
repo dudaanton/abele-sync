@@ -1210,7 +1210,8 @@ export class PullPlacer {
           undefined,
           undefined,
           sourceIdentity,
-          pending?.moveCompleted
+          pending?.moveCompleted,
+          peers?.reconciliationOwner
         )
     }
     const recordStage = (id: string) =>
@@ -1224,7 +1225,8 @@ export class PullPlacer {
             id,
             undefined,
             sourceIdentity,
-            pending?.moveCompleted
+            pending?.moveCompleted,
+            peers?.reconciliationOwner
           )
     const allocate = () =>
       this.fs.beginAtomicWrite!(target, change.mtime ?? 0, base, async (id) => {

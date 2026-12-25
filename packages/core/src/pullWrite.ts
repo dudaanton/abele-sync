@@ -140,7 +140,11 @@ export class PendingPullWrites {
   ): Promise<void> {
     if (await this.refused(change.file_id, [change.path, change.prev_path, target, from], base))
       return
-    if (this.state.getMeta === undefined || this.state.setMeta === undefined) return
+    if (this.state.getMeta === undefined || this.state.setMeta === undefined) {
+      if (connection && base !== null)
+        throw new EngineError('io', 'reconciliation storage unavailable')
+      return
+    }
     const owner = this.state.effectOwner?.()
     const pending: PendingPullWrite = {
       ...(sourceIdentity === undefined ? {} : { sourceIdentity }),

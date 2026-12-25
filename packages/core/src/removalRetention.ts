@@ -758,6 +758,8 @@ export async function captureRemoval(
   base = { ...base }
   expected = { ...expected }
   if (!fs.conditionalFile) return false
+  if (peers?.reconciliationOwner && (!state.getMeta || !state.setMeta))
+    throw new EngineError('io', 'reconciliation storage unavailable')
   const preparedId = cohort?.owner({ ...expected, path: base.path })
   if (preparedId) {
     checkCancellation(signal)
@@ -880,6 +882,12 @@ export async function prepareCaptureCohort(
   policy: RemovalRetentionPolicy = {}
 ): Promise<RemovalCohort> {
   const options = { ...scanScheduling(state), ...policy }
+  if (
+    bases.length &&
+    options.peerPublications?.reconciliationOwner &&
+    (!state.getMeta || !state.setMeta)
+  )
+    throw new EngineError('io', 'reconciliation storage unavailable')
   if (bases.length) {
     const work = new ScanWork(options)
     await recoverRemovals(

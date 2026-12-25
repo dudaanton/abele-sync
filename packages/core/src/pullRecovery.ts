@@ -248,6 +248,8 @@ export async function recoverPendingPullWrites(
         replay: { peers, pending },
         peerPublications: {
           lookup: peers.lookup.bind(peers),
+          lookupReconciliation: peers.lookupReconciliation?.bind(peers),
+          reconciliationOwner: peers.reconciliationOwner,
           record: peers.record?.bind(peers),
         },
       })

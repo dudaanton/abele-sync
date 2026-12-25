@@ -1,3 +1,9 @@
+import {
+  currentHeadOwners,
+  reconciliationById,
+  releaseReconciliation,
+  saveCurrentHeadOwners,
+} from './pullReconciliation.js'
 import { PeerBaselines, peerPullAllowed, publishPeerSettlement } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 import { prepareCaptureCohort } from './removalRetention.js'
@@ -258,6 +264,11 @@ export class Puller {
   private followedCheckpoint = false
   private latestSnapshot = false
   private currentHeadPlacement = false
+  private recoveryOwners = new Map<string, string>()
+
+  private wantsCurrentHead(id: string): boolean {
+    return this.recoveryOwners.has(id) || this.opts.testCurrentHeadPlacement?.has(id) === true
+  }
   private stagedReplay = false
   private lastCompleted: ChangeItem | null = null
   private feedCache: {
@@ -308,6 +319,7 @@ export class Puller {
     await this.dispatchDepartures()
     await importLegacyPullHolds(this.state, this.client)
     this.reached = this.report.cursor
+    this.recoveryOwners = await currentHeadOwners(this.state)
     this.inventoryComplete = this.report.cursor > 0
     await this.holds.load()
     await this.refused.load()
@@ -367,8 +379,11 @@ export class Puller {
     }
     if (this.opts.protectMissing && (await this.state.getMeta?.('pull-rewind-frontier')) != null)
       await this.state.setMeta?.('pull-rewind-frontier', null)
-    if (this.opts.testCurrentHeadPlacement?.size)
-      await this.placeCurrentHead(this.opts.testCurrentHeadPlacement)
+    const selected = new Set([
+      ...this.recoveryOwners.keys(),
+      ...(this.opts.testCurrentHeadPlacement ?? []),
+    ])
+    if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
   }
@@ -405,20 +420,60 @@ export class Puller {
     this.report.currentHeadAbsent = [...ids].filter((id) => !selected.has(id))
     const items = [...selected.values()]
     const changes = items.map(asCreate)
+    let clearedAbsentHold = false
     for (const id of this.report.currentHeadAbsent) {
       const entry = await this.state.byFileId(id)
       // A completed scoped inventory can retire a missing baseline. A public
       // occupant still needs the ordinary departure or preservation decision.
       if (entry && (await this.fs.stat(entry.path)) === null) changes.push(goneFrom(entry, head))
+      else if (!entry) {
+        const held = this.holds.records.get(id)
+        if (held && held.change.seq <= head) {
+          this.holds.resolve(held.change)
+          clearedAbsentHold = true
+        }
+      }
     }
-    if (!changes.length) return
     if (items.length) await this.client.rememberManifest?.(items)
     this.currentHeadPlacement = true
     try {
-      await this.page(changes)
-      await this.save()
+      if (changes.length) await this.page(changes)
+      await this.finishCurrentHeadOwners(selected, generation)
+      if (changes.length || clearedAbsentHold) await this.save()
     } finally {
       this.currentHeadPlacement = false
+    }
+  }
+
+  private async finishCurrentHeadOwners(
+    selected: Map<string, ManifestItem>,
+    generation: string | null
+  ) {
+    for (const [id, revision] of this.recoveryOwners) {
+      const finish = () =>
+        transact(this.state, async (tx) => {
+          if ((await generationOf(tx)) !== generation) return
+          const owners = await currentHeadOwners(tx)
+          if (owners.get(id) !== revision || this.heldFiles.has(id)) return
+          const record = await reconciliationById(tx, id)
+          if (record && record.revision !== revision) return
+          const row = selected.get(id)
+          const entry = await tx.byFileId(id)
+          if (row ? entry?.versionId !== row.version_id : entry !== null) return
+          if (
+            row &&
+            (!entry || entry.wirePath !== row.path || (await this.fs.stat(entry.path)) === null)
+          )
+            return
+          for (const path of record?.paths ?? [])
+            if (path !== entry?.path && (await this.fs.stat(path)) !== null) return
+          if (record) await releaseReconciliation(tx, id, revision)
+          owners.delete(id)
+          await saveCurrentHeadOwners(tx, owners)
+        })
+      const turn = this.opts.peerPublications?.withEffectTurn
+      if (turn) await turn(finish, this.opts.signal)
+      else await finish()
     }
   }
 
@@ -468,7 +523,7 @@ export class Puller {
   private async recheck(): Promise<void> {
     for (const fileId of this.confirm) {
       checkCancellation(this.opts.signal)
-      if (this.seen.has(fileId)) continue
+      if (this.seen.has(fileId) || this.wantsCurrentHead(fileId)) continue
       const entry = await this.state.byFileId(fileId)
       if (entry === null) continue
       if (isEngineOwn(entry.wirePath) || this.opts.filter.excluded(entry.wirePath, entry.size)) {
@@ -1000,10 +1055,17 @@ export class Puller {
     history: ChangeItem[] = []
   ): Promise<void> {
     this.lastCompleted = null
-    if (!this.currentHeadPlacement && this.opts.testCurrentHeadPlacement?.size) {
-      const current = this.opts.testCurrentHeadPlacement
-      changes = changes.filter((change) => !current.has(change.file_id))
-      history = history.filter((change) => !current.has(change.file_id))
+    if (
+      !this.currentHeadPlacement &&
+      (this.recoveryOwners.size || this.opts.testCurrentHeadPlacement?.size)
+    ) {
+      for (const change of changes) {
+        if (!this.wantsCurrentHead(change.file_id) || changeProblem(change) !== null) continue
+        this.seen.add(change.file_id)
+        this.hold(change)
+      }
+      changes = changes.filter((change) => !this.wantsCurrentHead(change.file_id))
+      history = history.filter((change) => !this.wantsCurrentHead(change.file_id))
     }
     const peers = this.opts.peerPublications
       ? new PeerBaselines(

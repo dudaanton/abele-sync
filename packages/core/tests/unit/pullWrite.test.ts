@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { captureRemoval } from '../../src/removalRetention.js'
 import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { PendingPullWrites } from '../../src/pullWrite.js'
@@ -203,4 +204,49 @@ it('publishes the namespace restriction in the same commit as the intent', async
   })
   await writes.clear(base.fileId, true)
   expect(state.metadataKeys('')).toEqual([])
+})
+
+it('refuses protected preparation when durable metadata is unavailable', async () => {
+  const store = new MemoryStateStore()
+  Object.defineProperty(store, 'setMeta', { value: undefined })
+  await expect(
+    new PendingPullWrites(store).prepare(
+      change,
+      base,
+      'new.md',
+      base.path,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'owner'
+    )
+  ).rejects.toThrow('reconciliation storage unavailable')
+})
+
+it('refuses protected capture before changing the filesystem without durable metadata', async () => {
+  const store = new MemoryStateStore()
+  Object.defineProperty(store, 'setMeta', { value: undefined })
+  const fs = new MemoryFileSystem()
+  const bytes = new Uint8Array([1, 2])
+  const entry = { ...base, sha: await sha256(bytes) }
+  await fs.writeAtomic(entry.path, bytes, entry.mtime)
+  await expect(
+    captureRemoval(
+      fs,
+      store,
+      entry,
+      async () => true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        lookup: async () => ({ status: 'none' }),
+        reconciliationOwner: 'owner',
+      }
+    )
+  ).rejects.toThrow('reconciliation storage unavailable')
+  expect(await fs.read(entry.path)).toEqual(bytes)
 })

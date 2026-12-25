@@ -1,3 +1,4 @@
+import { transferGenerationRestrictions } from './pullReconciliation.js'
 import { transact } from './stateTransaction.js'
 import type { StateEntry, StateStore } from './state.js'
 import { readReconciliation, requestReconciliation } from './reconciliation.js'
@@ -104,6 +105,10 @@ export async function reconcileGeneration(
           journal: await tx.getJournal(),
           metadata,
         })
+      )
+      await transferGenerationRestrictions(
+        tx,
+        entries.map((entry) => entry.fileId)
       )
       for (const entry of entries) {
         await work.step()

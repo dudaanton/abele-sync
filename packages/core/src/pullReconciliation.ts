@@ -190,3 +190,26 @@ export async function releaseReconciliation(
   if ((await reconciliationById(tx, id))?.revision === revision)
     await writeReconciliation(tx, id, null)
 }
+
+/** Identities handed off from obsolete placement authority to a current manifest. */
+export const CURRENT_HEAD_OWNERS = 'reconciliation-current-head'
+
+export async function currentHeadOwners(state: StateStore): Promise<Map<string, string>> {
+  return new Map(JSON.parse((await state.getMeta?.(CURRENT_HEAD_OWNERS)) ?? '[]'))
+}
+
+export async function saveCurrentHeadOwners(tx: StateStore, owners: Map<string, string>) {
+  await tx.setMeta?.(CURRENT_HEAD_OWNERS, owners.size ? JSON.stringify([...owners]) : null)
+}
+
+export async function transferGenerationRestrictions(tx: StateStore, ids: Iterable<string>) {
+  const owners = await currentHeadOwners(tx)
+  const keys = await tx.metadataKeys?.(prefix + 'file:')
+  if (keys)
+    ids = [...keys.map((key) => decodeURIComponent(key.slice((prefix + 'file:').length))), ...ids]
+  for (const id of new Set(ids)) {
+    const record = await reconciliationById(tx, id)
+    if (record) owners.set(id, record.revision)
+  }
+  if (owners.size) await saveCurrentHeadOwners(tx, owners)
+}

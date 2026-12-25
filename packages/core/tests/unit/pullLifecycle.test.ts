@@ -1,4 +1,10 @@
 import { expect, it } from 'vitest'
+import { GENERATION_KEY, reconcileGeneration } from '../../src/restoreGeneration.js'
+import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
+import { SimScheduler } from '../sim/scheduler.js'
+import { PendingPullWrites } from '../../src/pullWrite.js'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
+import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
 import { MemoryStateStore } from '../../src/state.js'
@@ -310,4 +316,182 @@ it('does not place a version from a manifest whose last page changed heads', asy
   expect(report.currentHeadAbsent).toBeUndefined()
   expect(await f.fs.stat(f.change.path)).toBeNull()
   expect(downloads).toBe(0)
+})
+
+it.each([0, 5])(
+  'keeps selected feed work recoverable at cursor %i if the manifest changes',
+  async (cursor) => {
+    const f = await fixture()
+    await f.state.setCursor(cursor)
+    await f.state.put({
+      path: f.change.path,
+      wirePath: f.change.path,
+      fileId: f.change.file_id,
+      versionId: 'original',
+      sha: f.sha,
+      size: 1,
+      mtime: 1,
+    })
+    await f.fs.writeAtomic(f.change.path, f.bytes, 1)
+    Object.assign(f.client, {
+      changes: async (since: number) => ({
+        items: since < 6 ? [{ ...f.change, seq: 6 }] : [],
+        next_since: 6,
+        head_seq: 6,
+      }),
+      getBlob: async () => f.bytes,
+      state: async () => ({ head_seq: 7 }),
+      manifest: async () => ({ items: [], next: null, head_seq: 5 }),
+    })
+    const options = {
+      filter: { excluded: () => false },
+      expected: new ExpectedWrites(),
+      dirty: new Set<string>(),
+      protectMissing: true,
+      prefetchBytes: 0,
+    }
+    const interrupted = await pull(f.client, f.fs, f.state, {
+      ...options,
+      testCurrentHeadPlacement: new Set([f.change.file_id]),
+    })
+    expect(interrupted.currentHeadUnavailable).toBe(true)
+    expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+    await pull(f.client, f.fs, f.state, options)
+    expect(await f.state.byFileId(f.change.file_id)).toMatchObject({
+      versionId: f.change.version_id,
+    })
+  }
+)
+
+it.each(['buffered update', 'staged move'] as const)(
+  'releases the protected %s through direct recovery',
+  async (kind) => {
+    const f = await fixture()
+    const fs = new MemoryStreamingFS(new SimScheduler(1))
+    const old = new Uint8Array([1])
+    const base = {
+      fileId: f.change.file_id,
+      versionId: 'old',
+      path: 'old.bin',
+      wirePath: 'old.bin',
+      sha: await sha256(old),
+      size: 1,
+      mtime: 1,
+    }
+    await f.state.put(base)
+    const moved = kind === 'staged move'
+    const path = moved ? f.change.path : base.path
+    if (!moved) await fs.writeAtomic(path, old, base.mtime)
+    const change = {
+      ...f.change,
+      path,
+      op: moved ? ('move' as const) : ('modify' as const),
+      prev_path: moved ? base.path : null,
+    }
+    await new PendingPullWrites(f.state, fs).prepare(
+      change,
+      base,
+      path,
+      change.prev_path,
+      moved ? 'lost-stage' : undefined,
+      moved ? undefined : 'receipt',
+      undefined,
+      moved ? true : undefined,
+      'owner'
+    )
+    let lookups = 0
+    const options = {
+      filter: { excluded: () => false },
+      expected: new ExpectedWrites(),
+      peerPublications: {
+        lookup: async () => ({ status: 'none' as const }),
+        lookupReconciliation: async () => {
+          lookups++
+          return { status: 'none' as const }
+        },
+        withEffectTurn: peerEffectQueue(),
+        reconciliationOwner: 'owner',
+      },
+    }
+    await recoverPendingPullWrites(
+      fs,
+      f.state,
+      [base.fileId],
+      {
+        openVersion: f.client.openVersion,
+        getBlob: async () => f.bytes,
+      },
+      options
+    )
+    expect(lookups).toBeGreaterThan(0)
+    expect(await f.state.getMeta('pull-write:file')).toBeNull()
+    expect(await lookupReconciliation([f.state], { fileId: base.fileId })).toEqual({
+      status: 'none',
+    })
+  }
+)
+
+it('hands an interrupted update to the new generation until current absence is confirmed', async () => {
+  const f = await fixture()
+  await f.state.setMeta(GENERATION_KEY, 'old-generation')
+  const base = {
+    fileId: f.change.file_id,
+    versionId: 'old',
+    path: f.change.path,
+    wirePath: f.change.path,
+    sha: f.sha,
+    size: 1,
+    mtime: 1,
+  }
+  await f.state.put(base)
+  await new PendingPullWrites(f.state).prepare(
+    f.change,
+    base,
+    base.path,
+    null,
+    undefined,
+    'receipt',
+    undefined,
+    undefined,
+    'owner'
+  )
+  await reconcileGeneration(f.state, 'new-generation')
+  expect(await f.state.getMeta('pull-write:file')).toBeNull()
+  expect(await lookupReconciliation([f.state], { fileId: base.fileId })).toMatchObject({
+    status: 'unresolved',
+  })
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+    state: async () => ({ head_seq: 5 }),
+    manifest: async () => ({ items: [], next: null, head_seq: 5 }),
+  })
+  await pull(f.client, f.fs, f.state, {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+  })
+  expect(await lookupReconciliation([f.state], { fileId: base.fileId })).toEqual({ status: 'none' })
+})
+
+it('settles a selected feed hold when the complete head confirms an untracked identity is gone', async () => {
+  const f = await fixture()
+  await f.state.setCursor(5)
+  Object.assign(f.client, {
+    changes: async (cursor: number) => ({
+      items: cursor < 6 ? [{ ...f.change, seq: 6 }] : [],
+      next_since: 7,
+      head_seq: 7,
+    }),
+    manifest: async () => ({ items: [], next: null, head_seq: 7 }),
+    state: async () => ({ head_seq: 7 }),
+  })
+  const report = await pull(f.client, f.fs, f.state, {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+    testCurrentHeadPlacement: new Set([f.change.file_id]),
+  })
+  expect(report.currentHeadAbsent).toEqual([f.change.file_id])
+  expect(report.held).toEqual([])
+  expect(await f.state.getCursor()).toBe(7)
 })
