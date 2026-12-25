@@ -179,6 +179,7 @@ const peerCuts = {
   rename: ['before move', 'after move'],
   move: ['before move', 'after move', 'before install', 'after install'],
   removal: ['before capture', 'after capture'],
+  eviction: ['before capture', 'after capture'],
 } as const
 const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
   (Object.keys(peerCuts) as Array<keyof typeof peerCuts>).flatMap((intent) =>
@@ -332,7 +333,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
         // At this cut the stopped ledger owns a public absence. B can read its
         // restriction without reopening A or treating the absence as a delete.
-        ...(peer && intent === 'removal' && peer.cut === 'after capture'
+        ...(peer && (intent === 'removal' || intent === 'eviction') && peer.cut === 'after capture'
           ? {
               reconciliationOwner: connection,
               lookupReconciliation: (key) => lookupReconciliation([other()], key),
@@ -595,7 +596,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
               peerPublications,
             })
           ).rejects.toThrow(/interrupted before install|abandoned epoch/)
-        } else if (intent === 'eviction') {
+        } else if (intent === 'eviction' && !peer) {
           // Place the replacement directly while its predecessor is still tracked.
           const placer = new PullPlacer(
             { getBlob: async () => bytes(pending) },
@@ -705,10 +706,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           if (peer.action === 'protect capture') {
             await syncPeer()
             expect(sent.filter((op) => !verifiedNoOps.has(op))).toEqual([])
-            const restriction = await lookupReconciliation([state], { fileId: id })
+            const capturedId = intent === 'eviction' ? original.file_id : id
+            const restriction = await lookupReconciliation([state], { fileId: capturedId })
             expect(restriction).toMatchObject({
               status: 'unresolved',
-              records: [{ connection: 'A', fileId: id, paths: [target] }],
+              records: [{ connection: 'A', fileId: capturedId, paths: [target] }],
             })
             expect(
               [...fs.snapshot()]

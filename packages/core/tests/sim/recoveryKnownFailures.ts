@@ -1,5 +1,22 @@
 // Baseline of individually reproduced recovery failures, indexed by generated cell name.
 export const v2Failures = new Map<string, string>()
+for (const mode of ['buffered', 'streamed']) {
+  for (const cut of ['before capture', 'after capture']) {
+    for (const action of ['complete', 'update'])
+      v2Failures.set(
+        `peer recovery ${mode} eviction ${cut} / ${action}`,
+        'running peer did not adopt the same-path replacement'
+      )
+  }
+  v2Failures.set(
+    `peer recovery ${mode} eviction before capture / depart`,
+    'predecessor remains in the running peer ledger after departure'
+  )
+  v2Failures.set(
+    `peer recovery ${mode} eviction after capture / move on`,
+    'running peer did not adopt the moved replacement'
+  )
+}
 for (const cell of `peer recovery buffered move after install / complete
 peer recovery buffered move after install / move on
 peer recovery buffered move after install / update
