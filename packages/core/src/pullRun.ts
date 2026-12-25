@@ -278,6 +278,7 @@ export class Puller {
     revision: string
     target: string
     replacing: boolean
+    beforeCapture: boolean
   } | null = null
   private recoveryOwners = new Map<string, string>()
 
@@ -322,6 +323,8 @@ export class Puller {
               this.peerCapturePlacement?.fileId === record.fileId &&
               this.peerCapturePlacement.revision === record.revision &&
               record.generation === (await generationOf(this.state)) &&
+              (!this.peerCapturePlacement.beforeCapture ||
+                (await this.captureHasNoVictim(record.revision))) &&
               (!this.peerCapturePlacement.replacing ||
                 !(await this.state.byFileId(record.fileId))) &&
               (this.peerCapturePlacement.replacing ||
@@ -477,7 +480,7 @@ export class Puller {
       !record.artifacts.some((artifact) => artifact.kind === 'capture')
     )
       return null
-    if (change.op === 'delete') return record.paths[0] === change.path ? record.revision : null
+    if (change.op === 'delete' && record.paths[0] !== change.path) return null
     const entry = await this.state.byFileId(change.file_id)
     if (
       !entry ||
@@ -485,6 +488,13 @@ export class Puller {
     )
       return record.revision
     return null
+  }
+
+  private async captureHasNoVictim(revision: string): Promise<boolean> {
+    return (
+      /^[a-f0-9-]{36}$/i.test(revision) &&
+      (await this.fs.stat(`.abele-sync/retained-removals/${revision}/victim`)) === null
+    )
   }
 
   private async settlePeerCapture(change: ChangeItem, generation: string | null): Promise<boolean> {
@@ -562,6 +572,19 @@ export class Puller {
         continue
       }
       const entry = await this.state.byFileId(id)
+      // The sequenced deletion can finish an empty peer allocation through
+      // ordinary conditional capture. Process it before any replacement.
+      if (entry && held?.change.op === 'delete' && held.change.seq > 0 && held.change.seq <= head) {
+        const revision = await this.peerCaptureRevision(held.change, generation)
+        if (
+          revision &&
+          entry.path === held.change.path &&
+          (await this.captureHasNoVictim(revision))
+        ) {
+          captures.unshift({ change: held.change, fileId: id, revision })
+          continue
+        }
+      }
       if (
         held &&
         (held.change.op === 'delete' || this.passedOver(held.change)) &&
@@ -617,6 +640,7 @@ export class Puller {
           revision,
           target: change.path,
           replacing: fileId !== change.file_id,
+          beforeCapture: fileId === change.file_id && change.op === 'delete',
         }
         try {
           await this.page([change])

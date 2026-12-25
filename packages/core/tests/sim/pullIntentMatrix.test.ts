@@ -331,9 +331,9 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       let peerState = new DurableStateStore(scheduler)
       const withEffectTurn = peerEffectQueue()
       const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
-        // At this cut the stopped ledger owns a public absence. B can read its
-        // restriction without reopening A or treating the absence as a delete.
-        ...(peer && (intent === 'removal' || intent === 'eviction') && peer.cut === 'after capture'
+        // B can read A's capture claim before or after bytes enter retention.
+        ...(peer &&
+        (intent === 'eviction' || (intent === 'removal' && peer.cut === 'after capture'))
           ? {
               reconciliationOwner: connection,
               lookupReconciliation: (key) => lookupReconciliation([other()], key),
