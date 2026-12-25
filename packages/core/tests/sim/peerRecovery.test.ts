@@ -25,6 +25,58 @@ const row = async () => ({
   mtime: 1,
 })
 
+it('adopts a complete swap only while all of its paths remain unrestricted', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const state = new MemoryStateStore()
+  const first = await row()
+  const second = { ...first, fileId: 'g', path: 'y.bin', wirePath: 'y.bin' }
+  await state.put(first)
+  await state.put(second)
+  const publications = await Promise.all(
+    [
+      [first, second],
+      [second, first],
+    ].map(async ([entry, destination]) => {
+      const path = destination!.path
+      await fs.writeAtomic(path, bytes, 2)
+      return {
+        status: 'published' as const,
+        entry: { ...entry!, path, wirePath: path, versionId: 'v2', mtime: 2 },
+        observed: (await fs.stat(path))!,
+        seq: 2,
+        generation: null,
+        revision: path,
+      }
+    })
+  )
+  let checks = 0
+  let stable = false
+  const { PeerBaselines } = await import('../../src/peerPublications.js')
+  const reconcile = () =>
+    new PeerBaselines(
+      {
+        lookup: async (key) =>
+          publications.find(({ entry }) =>
+            'path' in key ? entry.path === key.path : entry.fileId === key.fileId
+          ) ?? { status: 'none' },
+        lookupReconciliation: async (key) =>
+          !stable && 'path' in key && key.path === second.path && ++checks > 1
+            ? { status: 'unavailable' }
+            : { status: 'none' },
+      },
+      fs,
+      state,
+      { excluded: () => false }
+    ).reconcile({ fileId: first.fileId })
+
+  await reconcile()
+  expect(await state.byFileId(first.fileId)).toEqual(first)
+  expect(await state.byFileId(second.fileId)).toEqual(second)
+  stable = true
+  await reconcile()
+  for (const { entry } of publications) expect(await state.byFileId(entry.fileId)).toEqual(entry)
+})
+
 it('defers recovery when the source ownership is unavailable', async () => {
   const fs = new MemoryStreamingFS(new SimScheduler(1))
   const state = new MemoryStateStore()

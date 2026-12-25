@@ -300,6 +300,17 @@ export class PeerBaselines {
     const pending = new PendingPullWrites(this.state, this.fs, true, undefined, this.signal)
     const reverify = async () => {
       for (const { key, revision, status } of checked) {
+        if (
+          this.port.lookupReconciliation &&
+          (await this.port.lookupReconciliation(key)).status !== 'none'
+        )
+          return false
+        if (
+          this.scanLocalRestrictions &&
+          this.port.reconciliationOwner &&
+          (await lookupReconciliation([this.state], key)).status !== 'none'
+        )
+          return false
         const current = await this.port.lookup(key)
         if (
           current.status !== status ||
