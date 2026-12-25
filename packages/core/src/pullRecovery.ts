@@ -8,7 +8,6 @@ import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
 import { checkCancellation } from './cancellation.js'
 import { discardPullStage, stageMissing } from './pullStages.js'
-import { MAX_CHUNK_BYTES } from './streaming.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { peerPullAllowed, type PeerPublications } from './peerPublications.js'
@@ -150,6 +149,20 @@ export async function recoverPendingPullWrites(
     log?: (message: string) => void
   } = {}
 ): Promise<{ held: ChangeItem[] }> {
+  const peers = opts.peerPublications
+  if (peers?.withEffectTurn) {
+    const recover = () =>
+      recoverPendingPullWrites(fs, state, fileIds, client, {
+        ...opts,
+        peerPublications: {
+          lookup: peers.lookup.bind(peers),
+          record: peers.record?.bind(peers),
+        },
+      })
+    return peers.withEffectTurn.recover
+      ? peers.withEffectTurn.recover(recover, opts.signal)
+      : peers.withEffectTurn(recover, opts.signal)
+  }
   const report: { held: ChangeItem[] } = { held: [] }
   const cleanup = new PendingPullWrites(state, fs, true, client, opts.signal)
   await cleanup.recoverCleanup()
@@ -213,12 +226,7 @@ export async function recoverPendingPullWrites(
         await placer.pending.recoverRetirement(fileId, raw)
         continue
       }
-      const peers = opts.peerPublications
-      const localTurn = <T>(work: () => Promise<T>) =>
-        peers?.withEffectTurn && intent.size !== null && intent.size <= MAX_CHUNK_BYTES
-          ? peers.withEffectTurn(work, opts.signal)
-          : work()
-      if (peers && (await localTurn(() => placer.pending.retireUnwrittenCreate(fileId)))) {
+      if (peers && (await placer.pending.retireUnwrittenCreate(fileId))) {
         await opts.retries?.succeeded(path, 'recovery')
         await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
         continue
@@ -255,12 +263,11 @@ export async function recoverPendingPullWrites(
       }
       if ((await placer.pending.matching(change, entry)) === null)
         throw new ExternalStateError('recovery-required')
-      await localTurn(async () => {
-        if (!(await peerAuthority())) return
+      if (await peerAuthority()) {
         await placer.adopt(change, entry)
         // Retire the acknowledged alias before deciding whether to replay.
         await placer.pending.flushCleanup()
-      })
+      }
       if (
         (intent.stageId !== undefined || (intent.from !== null && client !== undefined)) &&
         (await state.getMeta?.(`pull-write:${fileId}`)) != null
