@@ -8,6 +8,7 @@ import { checkCancellation } from './cancellation.js'
 import { ScanWork, type ScanScheduling } from './scanWork.js'
 import { sourceRecreationKey } from './sourceRecreation.js'
 import { transact } from './stateTransaction.js'
+import { PendingPullWrites } from './pullWrite.js'
 
 export type PeerPublicationKey = { path: string } | { fileId: string }
 
@@ -152,16 +153,21 @@ export class PeerBaselines {
     if (!this.state.getMeta || !this.state.setMeta || (await this.state.getJournal()))
       return reject()
     const destinations = new Set<string>()
+    const pending = new PendingPullWrites(this.state, this.fs, true, undefined, this.signal)
     for (const [id, proof] of proofs) {
       const row = rows.get(id)
       if (
         (await olderPull(this.state, { file_id: id, seq: proof.seq }, row ?? null)) ||
-        (await this.state.getMeta?.('pull-write:' + id)) != null ||
         (await this.state.getMeta?.('pull-cleanup:' + id)) != null ||
         (await this.state.getMeta?.('pull-evict:' + id)) != null ||
         (await this.state.getMeta?.(sourceRecreationKey(id))) != null
       )
         return reject()
+      if ((await this.state.getMeta?.('pull-write:' + id)) != null) {
+        if (proof.status === 'published' && proof.observed.path === proof.entry.path)
+          await pending.retirePeerStage(proof.entry, proof.observed)
+        if ((await this.state.getMeta?.('pull-write:' + id)) != null) return reject()
+      }
       if (proof.status === 'removed') continue
       const occupant = await pathOccupant(this.fs, this.state, proof.entry.path, id)
       if (occupant && !proofs.has(occupant.fileId)) return reject()

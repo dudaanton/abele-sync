@@ -7,8 +7,8 @@ import { EngineError } from './errors.js'
 import type { StateEntry, StateStore } from './state.js'
 import { replayAuthority } from './replayAuthority.js'
 import { pathOccupant } from './pathOccupant.js'
-import type { FileSystem } from './fs.js'
-import { discardPullStage } from './pullStages.js'
+import type { FileInfo, FileSystem } from './fs.js'
+import { discardPullStage, stageMissing } from './pullStages.js'
 import { DEFERRED_KEY, parse, type Filed } from './deferredFile.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { afterStateCommit } from './stateTransaction.js'
@@ -435,6 +435,46 @@ export class PendingPullWrites {
     const pending = await this.read(fileId)
     if (pending?.retiring && JSON.stringify(pending) === image)
       await this.retire(pending, undefined, image)
+  }
+
+  /** A verified peer owns the exact target. Release only a held private download. */
+  async retirePeerStage(entry: StateEntry, observed: FileInfo): Promise<void> {
+    const pending = await this.read(entry.fileId)
+    if (
+      !this.fs?.reopenStage ||
+      !pending?.stageId ||
+      pending.heldOrder === undefined ||
+      pending.receiptId !== undefined ||
+      pending.versionId !== entry.versionId ||
+      pending.target !== entry.path ||
+      pending.sha !== entry.sha ||
+      pending.size !== entry.size
+    )
+      return
+    // A move may already have relocated its source before the stage published.
+    // Keep that recovery authority unless the original object is still there.
+    if (
+      pending.from !== null &&
+      (!pending.sourceIdentity ||
+        (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
+    )
+      return
+    try {
+      const stage = await this.fs.reopenStage(pending.stageId)
+      if (stage.offset !== pending.size || (await stage.installed?.())) return
+    } catch (error) {
+      if (stageMissing(error)) return
+      throw error
+    }
+    const current = await this.fs.stat(entry.path)
+    if (
+      current === null ||
+      current.size !== observed.size ||
+      current.mtime !== observed.mtime ||
+      current.ctime !== observed.ctime
+    )
+      return
+    await this.retire(pending)
   }
 
   async superseded(change: ChangeItem): Promise<void> {
