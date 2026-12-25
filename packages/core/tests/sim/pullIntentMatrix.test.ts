@@ -239,12 +239,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
-  // The 60 ordinary create cells and 20 superseded update cells exercise
-  // current-head placement through V2.
-  const recoverFromHead =
-    !peer &&
-    !extra &&
-    (intent === 'create' || (intent === 'update' && (event === 'update' || event === 'withdrawal')))
+  // The 120 ordinary create and update cells exercise current-head placement through V2.
+  const recoverFromHead = !peer && !extra && (intent === 'create' || intent === 'update')
   const run = known ? it.fails : it
   run(
     known ? `${cell} [BUG: ${known}]` : cell,

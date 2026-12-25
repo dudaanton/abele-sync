@@ -512,9 +512,18 @@ export class Puller {
         continue
       }
       const entry = await this.state.byFileId(id)
-      // A completed scoped inventory can retire a missing baseline. A public
-      // occupant still needs the ordinary departure or preservation decision.
-      if (entry && (await this.fs.stat(entry.path)) === null) changes.push(goneFrom(entry, head))
+      // An absent head confirms a held tombstone. Without a tombstone the
+      // inventory alone can only retire a baseline whose path is missing.
+      if (
+        entry &&
+        this.recoveryOwners.has(id) &&
+        held?.change.op === 'delete' &&
+        held.change.seq > 0 &&
+        held.change.seq <= head
+      )
+        changes.push(held.change)
+      else if (entry && (await this.fs.stat(entry.path)) === null)
+        changes.push(goneFrom(entry, head))
       else if (!entry) {
         const held = this.holds.records.get(id)
         if (held && held.change.seq <= head) {
@@ -705,9 +714,9 @@ export class Puller {
               !record?.preservedCopies?.includes(path) &&
               (await this.fs.stat(path)) !== null
             ) {
-              // A create never owned a previous baseline at this name. A
-              // separately published identity can own it after a move or deletion.
-              if (record?.baseline !== null || record.interruptedMove) return
+              // A separately published identity can own this path after the
+              // original in-place intent settles at the current head.
+              if (!record || record.interruptedMove) return
               const occupant = await tx.get(path)
               if (!occupant || occupant.fileId === id) return
             }
