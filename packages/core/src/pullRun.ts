@@ -956,12 +956,20 @@ export class Puller {
           this.opts.log?.(`pull: retained obsolete moved bytes from ${path}`)
           continue
         }
-        if (!row || (row.sha === proof.sha && row.size === proof.size)) continue
+        if (!row) continue
+        const recreatedSource =
+          path === record.baseline?.path &&
+          record.movedObject &&
+          caseKey(path) !== caseKey(record.movedObject.target) &&
+          identity !== undefined &&
+          identity !== record.movedObject.identity
+        if (!recreatedSource && row.sha === proof.sha && row.size === proof.size) continue
         // A recreated destination can match an old version byte for byte
         // without belonging to the ledger. Preserve it when placing the head
         // would otherwise overwrite that untracked object.
         const occupiesHead = caseKey(path) === caseKey(row.path) && base?.path !== path
         if (
+          !recreatedSource &&
           !occupiesHead &&
           [record.baseline, record.incoming].some(
             (item) => item?.sha === proof.sha && item.size === proof.size

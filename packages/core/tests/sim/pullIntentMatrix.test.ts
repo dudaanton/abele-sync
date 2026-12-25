@@ -25,6 +25,18 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
+const recreatedSourceCells = (['buffered', 'streamed'] as const).map(
+  (mode) =>
+    ({
+      intent: 'rename',
+      mode,
+      event: 'unchanged',
+      local: 'recreate source equal',
+      checkpoint: 'install',
+      large: false,
+      extra: null,
+    }) as const
+)
 const installationCells = (
   ['update', 'move', 'create', 'removal', 'rename', 'installed update', 'eviction'] as const
 ).flatMap((intent) =>
@@ -142,6 +154,7 @@ const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
 )
 
 const cells = [
+  ...recreatedSourceCells,
   ...installationCells,
   ...[
     ...moveCheckpoints,
@@ -1046,6 +1059,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           }
         }
         // A tombstone must be restored before it can be updated, moved or deleted again.
+        if (local === 'recreate source equal') {
+          await fs.writeAtomic(path, bytes(base), 1)
+          expect(await fs.fileIdentity(path)).not.toBe(await fs.fileIdentity(target))
+        }
         const needsLiveHead = intent === 'removal' && event !== 'replacement' && event !== 'restore'
         const version = needsLiveHead
           ? (await commit({ op: 'restore', file_id: id, version_id: original.version_id }))
@@ -1246,6 +1263,13 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             sent.filter((op) => op.op === 'delete' && (local !== 'delete' || op.file_id !== id))
           ).toEqual([])
           if (local === 'nothing') expect(sent).toEqual([])
+          if (local === 'recreate source equal') {
+            expect(manifest.items).toHaveLength(2)
+            expect(await fs.read(target)).toEqual(bytes(base))
+            const recreated = manifest.items.find((row) => row.file_id !== id)
+            expect(recreated).toBeDefined()
+            expect(await fs.read(recreated!.path)).toEqual(bytes(base))
+          }
           if (
             movesSource &&
             local === 'recreate equal' &&
