@@ -205,7 +205,7 @@ export class PeerBaselines {
         return reject()
       if ((await this.state.getMeta?.('pull-write:' + id)) != null) {
         if (proof.status === 'published' && proof.observed.path === proof.entry.path)
-          await pending.retirePeerStage(proof.entry, proof.observed)
+          await pending.retirePeerStage(proof.entry, proof.observed, proof.seq)
         if ((await this.state.getMeta?.('pull-write:' + id)) != null) return reject()
       }
       if (proof.status === 'removed') continue

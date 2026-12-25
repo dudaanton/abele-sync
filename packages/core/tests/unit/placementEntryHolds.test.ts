@@ -156,7 +156,8 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   retirePeerStage: async (f) =>
     f.pending.retirePeerStage(
       { ...f.entry, versionId: f.change.version_id },
-      (await f.fs.stat(f.entry.path))!
+      (await f.fs.stat(f.entry.path))!,
+      f.change.seq
     ),
   retain: (f) => f.pending.retain('f', { count: 0, bytes: 0 }),
   publishCleanup: (f) => f.pending.publishCleanup(f.state, f.change),

@@ -437,26 +437,35 @@ export class PendingPullWrites {
       await this.retire(pending, undefined, image)
   }
 
-  /** A verified peer owns the exact target. Release only a held private download. */
-  async retirePeerStage(entry: StateEntry, observed: FileInfo): Promise<void> {
+  /** A verified peer owns the same target. Release only a superseded private download. */
+  async retirePeerStage(entry: StateEntry, observed: FileInfo, seq: number): Promise<void> {
     const pending = await this.read(entry.fileId)
     if (
       !this.fs?.reopenStage ||
       !pending?.stageId ||
-      pending.heldOrder === undefined ||
       pending.receiptId !== undefined ||
-      pending.versionId !== entry.versionId ||
       pending.target !== entry.path ||
-      pending.sha !== entry.sha ||
-      pending.size !== entry.size ||
       (await this.refused(entry.fileId, [entry.path]))
     )
       return
-    // The peer proves the same version at the same target, including when
-    // the peer already relocated the source. Never undo either placement here.
+    const sameVersion = pending.versionId === entry.versionId
+    if (sameVersion) {
+      if (pending.sha !== entry.sha || pending.size !== entry.size) return
+    } else {
+      if (pending.seq === undefined || pending.seq >= seq) return
+      // A newer target does not resolve a possibly half-completed source move.
+      if (
+        pending.from !== null &&
+        (!pending.sourceIdentity ||
+          (await this.fs.fileIdentity?.(pending.from)) !== pending.sourceIdentity)
+      )
+        return
+    }
     try {
       const stage = await this.fs.reopenStage(pending.stageId)
-      if (stage.offset !== pending.size || (await stage.installed?.())) return
+      // The exact current peer placement, together with the stage's own
+      // installation check, supersedes even a download interrupted before hold.
+      if ((await stage.installed?.()) !== false) return
     } catch (error) {
       if (stageMissing(error)) return
       throw error

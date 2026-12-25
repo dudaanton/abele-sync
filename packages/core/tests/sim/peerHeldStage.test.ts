@@ -20,70 +20,75 @@ const row = async () => ({
   mtime: 1,
 })
 
-it.each(['create', 'move'])('retires a held %s download superseded by a peer', async (op) => {
-  const scheduler = new SimScheduler(1)
-  const fs = new MemoryStreamingFS(scheduler)
-  const state = new DurableStateStore(scheduler)
-  let publisher = new DurableStateStore(scheduler)
-  const entry = { ...(await row()), versionId: 'v2' }
-  const base =
-    op === 'move' ? { ...entry, path: 'old.bin', wirePath: 'old.bin', versionId: 'v1' } : null
-  if (base) await state.put(base)
-  const stage = await fs.beginAtomicWrite('x.bin', 1, null)
-  await stage.append(0, bytes)
-  await stage.seal(entry)
-  await state.setMeta(
-    'pull-write:f',
-    JSON.stringify({
-      fileId: 'f',
-      seq: 2,
-      versionId: 'v2',
-      target: 'x.bin',
-      wirePath: 'x.bin',
-      from: base?.path ?? null,
-      base,
-      sha: entry.sha,
-      size: 1,
-      mtime: 1,
-      stageId: stage.id,
-      heldOrder: 1,
-    })
-  )
-  await fs.writeAtomic('x.bin', bytes, 1)
-  await publisher.transaction(async (tx) => {
-    await tx.put(entry)
-    await tx.setMeta!(
-      'host-publication:f',
+it.each(['create', 'move', 'interrupted', 'newer'])(
+  'retires a held %s download superseded by a peer',
+  async (op) => {
+    const scheduler = new SimScheduler(1)
+    const fs = new MemoryStreamingFS(scheduler)
+    const state = new DurableStateStore(scheduler)
+    let publisher = new DurableStateStore(scheduler)
+    const entry = { ...(await row()), versionId: op === 'newer' ? 'v3' : 'v2' }
+    const base =
+      op === 'move' ? { ...entry, path: 'old.bin', wirePath: 'old.bin', versionId: 'v1' } : null
+    if (base) await state.put(base)
+    const stage = await fs.beginAtomicWrite('x.bin', 1, null)
+    if (op !== 'interrupted') {
+      await stage.append(0, bytes)
+      await stage.seal(entry)
+    }
+    await state.setMeta(
+      'pull-write:f',
       JSON.stringify({
-        status: 'published',
-        entry,
+        fileId: 'f',
         seq: 2,
-        generation: null,
-        object: await fs.fileIdentity('x.bin'),
+        versionId: 'v2',
+        target: 'x.bin',
+        wirePath: 'x.bin',
+        from: base?.path ?? null,
+        base,
+        sha: entry.sha,
+        size: 1,
+        mtime: 1,
+        stageId: stage.id,
+        heldOrder: op === 'interrupted' ? undefined : 1,
       })
     )
-  })
-  scheduler.crash()
-  publisher = publisher.reopen()
-  const reopened = fs.reopen()
-  const ledger = state.reopen()
-  const port: PeerPublications = {
-    async lookup(key) {
-      const saved = JSON.parse((await publisher.getMeta('host-publication:f'))!) as Extract<
-        PeerPublicationRecord,
-        { status: 'published' }
-      > & { object: string }
-      if ('path' in key ? key.path !== saved.entry.path : key.fileId !== saved.entry.fileId)
-        return { status: 'none' }
-      if (saved.object !== (await reopened.fileIdentity(saved.entry.path)))
-        return { status: 'unavailable' }
-      return { ...saved, observed: (await reopened.stat(saved.entry.path))!, revision: 'v2' }
-    },
+    await fs.writeAtomic('x.bin', bytes, 1)
+    await publisher.transaction(async (tx) => {
+      await tx.put(entry)
+      await tx.setMeta!(
+        'host-publication:f',
+        JSON.stringify({
+          status: 'published',
+          entry,
+          seq: op === 'newer' ? 3 : 2,
+          generation: null,
+          object: await fs.fileIdentity('x.bin'),
+        })
+      )
+    })
+    scheduler.crash()
+    publisher = publisher.reopen()
+    const reopened = fs.reopen()
+    const ledger = state.reopen()
+    const port: PeerPublications = {
+      async lookup(key) {
+        const saved = JSON.parse((await publisher.getMeta('host-publication:f'))!) as Extract<
+          PeerPublicationRecord,
+          { status: 'published' }
+        > & { object: string }
+        if ('path' in key ? key.path !== saved.entry.path : key.fileId !== saved.entry.fileId)
+          return { status: 'none' }
+        if (saved.object !== (await reopened.fileIdentity(saved.entry.path)))
+          return { status: 'unavailable' }
+        return { ...saved, observed: (await reopened.stat(saved.entry.path))!, revision: 'v2' }
+      },
+    }
+    await new PeerBaselines(port, reopened, ledger, { excluded: () => false }).reconcile({
+      fileId: 'f',
+    })
+    expect(await ledger.byFileId('f')).toMatchObject(entry)
+    expect(await ledger.getMeta('pull-write:f')).toBeNull()
+    expect(reopened.stages.has(stage.id)).toBe(false)
   }
-  await new PeerBaselines(port, reopened, ledger, { excluded: () => false }).reconcile({
-    fileId: 'f',
-  })
-  expect(await ledger.byFileId('f')).toMatchObject(entry)
-  expect(await ledger.getMeta('pull-write:f')).toBeNull()
-  expect(reopened.stages.has(stage.id)).toBe(false)
-})
+)
