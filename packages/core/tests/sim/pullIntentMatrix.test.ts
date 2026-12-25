@@ -159,7 +159,8 @@ const cells = [
   ...installationCells
     .filter(
       ({ intent, event, local }) =>
-        (intent === 'update' || intent === 'move') && event === 'move' && local === 'nothing'
+        ((intent === 'update' || intent === 'move') && event === 'move' && local === 'nothing') ||
+        (intent === 'update' && event === 'update' && local === 'edit')
     )
     .map((cell) => ({ ...cell, extra: 'coordinated recovery' as const })),
   ...sourceRecoveryCells,
@@ -1385,6 +1386,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             expect(bodies).toContainEqual(bytes(edited))
             if (
               (recoverFromHead && movesSource) ||
+              extra === 'coordinated recovery' ||
               checkpoint === 'move' ||
               (intent === 'rename' && local === 'recreate different')
             ) {

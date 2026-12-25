@@ -758,7 +758,8 @@ export class Puller {
         const predecessor = await this.replacementCapture(change, generation)
         if (predecessor && ids.has(predecessor.fileId) && !selected.has(predecessor.fileId))
           captures.push({ change, fileId: predecessor.fileId, revision: predecessor.revision })
-        else if (await this.preserveMoveEdits(row.file_id, row, generation)) changes.push(change)
+        else if (await this.preserveRecoveryEdits(row.file_id, row, generation))
+          changes.push(change)
         else this.hold(change)
       }
     }
@@ -814,11 +815,11 @@ export class Puller {
         held.change.seq > 0 &&
         held.change.seq <= head
       ) {
-        if (await this.preserveMoveEdits(id, null, generation)) changes.push(held.change)
+        if (await this.preserveRecoveryEdits(id, null, generation)) changes.push(held.change)
       } else if (entry && (await this.fs.stat(entry.path)) === null)
         changes.push(goneFrom(entry, head))
       else if (!entry) {
-        if (!(await this.preserveMoveEdits(id, null, generation))) continue
+        if (!(await this.preserveRecoveryEdits(id, null, generation))) continue
         const held = this.holds.records.get(id)
         if (held && held.change.seq <= head) {
           this.holds.resolve(held.change)
@@ -863,7 +864,7 @@ export class Puller {
   }
 
   /** Preserve distinct bytes under the same restriction that protects the move. */
-  private async preserveMoveEdits(
+  private async preserveRecoveryEdits(
     id: string,
     row: ManifestItem | null,
     generation: string | null
@@ -873,7 +874,7 @@ export class Puller {
     const peers = this.opts.peerPublications
     const preserve = async () => {
       const record = await reconciliationById(this.state, id)
-      if (!record?.interruptedMove) return true
+      if (!record || (!record.interruptedMove && (!row || !peers?.reconciliationOwner))) return true
       if (record.revision !== revision || (await generationOf(this.state)) !== generation)
         return false
       if (
@@ -971,7 +972,7 @@ export class Puller {
         if (
           !recreatedSource &&
           !occupiesHead &&
-          [record.baseline, record.incoming].some(
+          [record.baseline, record.interruptedMove ? record.incoming : null].some(
             (item) => item?.sha === proof.sha && item.size === proof.size
           )
         )
@@ -1000,7 +1001,7 @@ export class Puller {
                     caseKey(path) === caseKey(name) && !current.preservedCopies?.includes(path)
                 )
               )
-                throw new ConflictCopyError('move recovery changed during preservation')
+                throw new ConflictCopyError('pull recovery changed during preservation')
               await writeReconciliation(tx, id, {
                 ...current,
                 paths: [...new Set([...current.paths, name])],
