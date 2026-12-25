@@ -15,6 +15,36 @@ import {
 
 const DAY = 86400000
 
+it('uses one manifest snapshot for multiple interrupted standalone removals', async () => {
+  const { fs, state, base, bytes } = await fixture()
+  const entries = [
+    base,
+    ...['second', 'third'].map((fileId) => ({
+      ...base,
+      fileId,
+      path: fileId + '.bin',
+      wirePath: fileId + '.bin',
+    })),
+  ]
+  for (const entry of entries) {
+    await fs.writeAtomic(entry.path, bytes, entry.mtime)
+    await state.put(entry)
+    expect(await captureRemoval(fs, state, entry, async () => true)).toBe(true)
+  }
+  const manifest = vi.fn(async () => ({ head_seq: 2, items: [], next: null }))
+  await recoverRemovals(fs, state, {
+    currentHead: { state: async () => ({ head_seq: 2 }), manifest },
+  })
+  expect(manifest).toHaveBeenCalledTimes(1)
+  expect(await state.metadataKeys('removal-decision:')).toEqual([])
+  for (const entry of entries) expect(await state.byFileId(entry.fileId)).toBeNull()
+  expect((await retentionSnapshot(fs)).map((row) => row.phase)).toEqual([
+    'committed',
+    'committed',
+    'committed',
+  ])
+})
+
 it('keeps the captured baseline private when the current head confirms deletion', async () => {
   const { fs, state, base, bytes } = await fixture()
   expect(await captureRemoval(fs, state, base, async () => true)).toBe(true)

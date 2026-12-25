@@ -66,7 +66,14 @@ export async function prepareRemovalHeads(
   const generation = await generationOf(state)
   const decisions = new Map<string, string>()
   const ids = new Set<string>()
-  for (const key of (await state.metadataKeys?.('removal-decision:')) ?? []) {
+  const keys = new Set((await state.metadataKeys?.('removal-decision:')) ?? [])
+  if (!state.metadataKeys && state.getMeta)
+    for await (const base of state.all()) {
+      checkCancellation(signal)
+      const owner = await state.getMeta(pointerKey(base))
+      if (owner) keys.add(decisionKey(owner))
+    }
+  for (const key of keys) {
     checkCancellation(signal)
     const raw = await state.getMeta?.(key)
     if (!raw) continue
@@ -1095,6 +1102,11 @@ export async function recoverRemovals(
   onlyPath?: string | ReadonlySet<string>
 ): Promise<void> {
   fs = stoppableFileEffects(fs, () => policy.signal)
+  const preparedHead =
+    policy.preparedHead ??
+    (state && policy.currentHead
+      ? await prepareRemovalHeads(state, policy.currentHead, policy.signal)
+      : undefined)
   await exclusive(async () => {
     checkCancellation(policy.signal)
     const selected = typeof onlyPath === 'string' ? new Set([onlyPath]) : onlyPath
@@ -1179,7 +1191,8 @@ export async function recoverRemovals(
       // A replacement at the public path belongs to the next inventory.
       if (
         state &&
-        (policy.currentHead || policy.preparedHead?.decisions.get(row.decision ?? '') === raw) &&
+        preparedHead &&
+        preparedHead.decisions.get(row.decision ?? '') === raw &&
         decision &&
         !decision.committed &&
         (row.phase === 'held' || row.phase === 'prepared') &&
@@ -1190,19 +1203,7 @@ export async function recoverRemovals(
       ) {
         const base = decision.base
         const generation = await generationOf(state)
-        const client = policy.currentHead
-        const heads = client
-          ? await readCurrentHeads(
-              client,
-              new Set([base.fileId]),
-              (await client.state()).head_seq,
-              policy.signal,
-              undefined,
-              { skipDirectoryEffects: true }
-            )
-          : policy.preparedHead?.generation === generation
-            ? policy.preparedHead.heads
-            : null
+        const heads = preparedHead.generation === generation ? preparedHead.heads : null
         if (!heads) continue
         if (!heads.has(base.fileId)) {
           const settled = await transact(state, async (tx) => {
