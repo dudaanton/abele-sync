@@ -1,0 +1,351 @@
+import { AbeleError, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
+import { expect, it } from 'vitest'
+import {
+  recoverPendingPullWrites,
+  selectiveDefaults,
+  sha256,
+  SyncEngine,
+  type EngineClient,
+} from '../../src/index.js'
+import { PendingPullWrites } from '../../src/pullWrite.js'
+import { captureRemoval, recoverRemovals } from '../../src/removalRetention.js'
+import { FileRetries } from '../../src/fileRetry.js'
+import { DurableStateStore } from './durableState.js'
+import { EpochError, SimScheduler } from './scheduler.js'
+import { MemoryStreamingFS } from './streamingMemoryFs.js'
+
+const starts = {
+  create: ['prepared', 'installed'],
+  update: ['prepared', 'installed'],
+  rename: ['prepared', 'moved'],
+  'move with content': ['prepared', 'moved', 'installed'],
+  'withdrawn move': ['moved'],
+  delete: ['prepared', 'captured'],
+} as const
+const modes = ['buffered', 'staged'] as const
+const actions = ['remove', 'replace', 'edit'] as const
+const locations = ['source', 'destination'] as const
+type Kind = keyof typeof starts
+type Start = (typeof starts)[Kind][number]
+type Mode = (typeof modes)[number]
+type Mutation = {
+  point: string
+  action: (typeof actions)[number]
+  location: (typeof locations)[number]
+}
+
+const source = 'source.bin'
+const original = new Uint8Array([1, 2, 3])
+const incoming = new Uint8Array([4, 5, 6])
+const local = new Uint8Array([7, 8, 9])
+
+/** Rebuild the interrupted image for each interleaving. The server model accepts
+ * the same operations the real-transport matrix checks, and retains its feed. */
+async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) {
+  const schedule = new SimScheduler(1)
+  let fs = new MemoryStreamingFS(schedule)
+  let state = new DurableStateStore(schedule)
+  const oldSha = await sha256(original)
+  const localSha = await sha256(local)
+  const move = kind === 'rename' || kind === 'move with content' || kind === 'withdrawn move'
+  const target = move ? 'destination.bin' : source
+  const base = {
+    fileId: 'file',
+    versionId: 'base',
+    path: source,
+    wirePath: source,
+    sha: oldSha,
+    size: original.length,
+    mtime: 1,
+  }
+  const body = kind === 'rename' ? original : incoming
+  const change: ChangeItem = {
+    seq: 2,
+    file_id: base.fileId,
+    version_id: 'incoming',
+    path: target,
+    prev_path: move ? source : null,
+    op: kind === 'delete' ? 'delete' : move ? 'move' : kind === 'create' ? 'create' : 'modify',
+    sha: kind === 'delete' ? null : await sha256(body),
+    size: kind === 'delete' ? null : body.length,
+    mtime: kind === 'delete' ? null : 2,
+    kind: 'attachment',
+    actor: { kind: 'system', id: 'matrix', name: 'matrix' },
+    at: '',
+  }
+  const current =
+    kind === 'withdrawn move'
+      ? {
+          ...change,
+          seq: 3,
+          version_id: 'current',
+          sha: await sha256(new Uint8Array([10])),
+          size: 1,
+          mtime: 3,
+        }
+      : change
+  const feed = current === change ? [change] : [change, current]
+  const heads = new Map(change.op === 'delete' ? [] : [[change.file_id, current]])
+  const blobs = new Map([
+    [oldSha, original],
+    [localSha, local],
+  ])
+  if (kind === 'withdrawn move') blobs.set(current.sha!, new Uint8Array([10]))
+  else if (change.sha) blobs.set(change.sha, body)
+  const commits: CommitOp[] = []
+  let head = current.seq
+  const client = {
+    state: async () => ({ head_seq: head, settings: { max_file_bytes: 4096, quota_bytes: null } }),
+    manifest: async () => ({ items: [...heads.values()], next: null, head_seq: head }),
+    changes: async (cursor: number) => ({
+      items: feed.filter((event) => cursor < event.seq),
+      next_since: head,
+      head_seq: head,
+    }),
+    getBlob: async (hash: string) => {
+      await schedule.point('remote.blob')
+      const bytes = blobs.get(hash)
+      if (!bytes) throw new AbeleError('not_found', 'blob is unavailable')
+      return bytes
+    },
+    versions: async () =>
+      [
+        { ...change, seq: 1, version_id: base.versionId, sha: oldSha, path: source, mtime: 1 },
+        ...feed.filter((event) => event.file_id === base.fileId),
+      ].reverse(),
+    versionBytes: async (_id: string, version: string) => {
+      await schedule.point('remote.versionBytes')
+      if (version === base.versionId) return original
+      const event = feed.find((event) => event.version_id === version)
+      const bytes = event?.sha ? blobs.get(event.sha) : undefined
+      if (!bytes) throw new AbeleError('not_found', 'version is unavailable')
+      return bytes
+    },
+    openVersion: async (_id: string, version: string, expected: { sha: string }) => {
+      await schedule.point('remote.version')
+      const body = blobs.get(expected.sha)
+      if (!body) throw new AbeleError('not_found', `version ${version} is unavailable`)
+      return {
+        size: body.length,
+        read: async (offset: number, length: number) => {
+          await schedule.point('remote.read')
+          return body.slice(offset, offset + length)
+        },
+        assertUnchanged: () => schedule.point('remote.assertUnchanged'),
+        close: () => schedule.point('remote.close'),
+      }
+    },
+    hasBlob: async (hash: string) => blobs.has(hash),
+    subscribe: () => () => {},
+    commitRaw: async (ops: CommitOp[]) => {
+      commits.push(...ops)
+      const results = ops.map((op) => {
+        // Any namespace operation beyond the mutation's own delete is forbidden
+        // by the oracle below. Refuse it here rather than authorizing new bytes.
+        if (op.op !== 'create' && op.op !== 'modify' && op.op !== 'delete')
+          throw new Error(`unexpected commit: ${op.op}`)
+        const previous =
+          op.op === 'create'
+            ? [...heads.values()].find((row) => row.path === op.path)
+            : heads.get(op.file_id)
+        const event: ChangeItem = {
+          ...change,
+          seq: ++head,
+          file_id: op.op === 'create' ? (previous?.file_id ?? `local-${head}`) : op.file_id,
+          version_id: `commit-${head}`,
+          path: op.op === 'create' ? op.path : (previous?.path ?? source),
+          prev_path: null,
+          op: op.op === 'create' && previous ? 'modify' : op.op,
+          sha: op.op === 'delete' ? null : op.sha,
+          size: op.op === 'delete' ? null : op.size,
+          mtime: op.op === 'delete' ? null : op.mtime,
+        }
+        feed.push(event)
+        if (event.op === 'delete') heads.delete(event.file_id)
+        else heads.set(event.file_id, event)
+        return { ...event, status: 'applied' }
+      })
+      return { replayed: false, body: { head_seq: head, results } }
+    },
+  } as unknown as EngineClient
+
+  await state.setCursor(1)
+  if (kind !== 'create') {
+    await fs.writeAtomic(source, original, base.mtime)
+    await state.put(base)
+  }
+  if (kind === 'delete') {
+    if (start === 'prepared') {
+      fs.conditionalFile = async () => {
+        schedule.crash()
+        throw new EpochError()
+      }
+      await expect(captureRemoval(fs, state, base, async () => true)).rejects.toThrow(EpochError)
+      fs = fs.reopen()
+      state = state.reopen()
+    } else {
+      expect(await captureRemoval(fs, state, base, async () => true)).toBe(true)
+    }
+  } else {
+    const identity = move ? (await fs.fileIdentity(source))! : undefined
+    const stage =
+      mode === 'staged' && kind !== 'rename'
+        ? await fs.beginAtomicWrite(target, 2, kind === 'create' ? null : base)
+        : undefined
+    const pending = new PendingPullWrites(state, fs)
+    await pending.prepare(
+      change,
+      kind === 'create' ? null : base,
+      target,
+      move ? source : null,
+      stage?.id,
+      stage || kind === 'rename' ? undefined : 'receipt',
+      identity,
+      move && start !== 'prepared' ? true : undefined
+    )
+    if (stage && start !== 'prepared') {
+      await stage.append(0, body)
+      await stage.seal({ sha: change.sha!, size: body.length })
+    }
+    if (move && start !== 'prepared') await fs.move(source, target)
+    if (start === 'installed') {
+      if (stage) await stage.commit()
+      else
+        expect(
+          await fs.conditionalFile({
+            path: target,
+            expected: kind === 'create' ? null : base,
+            effect: { kind: 'write', bytes: body, mtime: 2, receipt: 'receipt' },
+          })
+        ).toBe(true)
+    }
+  }
+
+  // These simulator methods ordinarily return a memory result directly.
+  // Expose their await boundaries without changing other crash suites' traces.
+  const installed = fs.installedFile.bind(fs)
+  fs.installedFile = async (...args) => {
+    await schedule.point('fs.installedFile')
+    return installed(...args)
+  }
+  const discard = fs.discardInstallation.bind(fs)
+  fs.discardInstallation = async (id) => {
+    await schedule.point('fs.discardInstallation')
+    await discard(id)
+  }
+  const reopen = fs.reopenStage.bind(fs)
+  fs.reopenStage = async (id) => {
+    const stage = await reopen(id)
+    const installed = stage.installed!
+    stage.installed = async () => {
+      await schedule.point('fs.stage.installed')
+      return installed()
+    }
+    return stage
+  }
+  const points: string[] = []
+  let fired = false
+  let edited = false
+  let authorizedDelete = false
+  schedule.hook = async (point) => {
+    points.push(point)
+    if (fired || point !== mutation?.point) return
+    fired = true
+    const name = mutation.location === 'source' ? source : target
+    if (mutation.action === 'remove') {
+      const before = fs.snapshot().get(name)
+      const row = await state.get(name)
+      authorizedDelete = !!before && !!row && row.sha === (await sha256(before))
+      await fs.remove(name)
+    } else if (mutation.action === 'replace') {
+      edited = true
+      await fs.writeAtomic(name, local, schedule.now())
+    } else if (fs.snapshot().has(name)) {
+      edited = true
+      await fs.editInPlace(name, local, schedule.now())
+    }
+  }
+  try {
+    if (kind === 'delete') await recoverRemovals(fs, state)
+    else {
+      const retries = new FileRetries(state, schedule.now, () => {})
+      await recoverPendingPullWrites(fs, state, [base.fileId], client, { retries })
+    }
+  } finally {
+    schedule.hook = undefined
+  }
+  if (!mutation) return points
+
+  expect(fired).toBe(true)
+  const engine = new SyncEngine({
+    client,
+    state,
+    fs,
+    prefetchBytes: mode === 'staged' ? 0 : 64,
+    now: schedule.now,
+    selective: selectiveDefaults(),
+    deleteGuard: false,
+  })
+  try {
+    let held = 0
+    for (let round = 0; round < 4; round++) {
+      const report = await engine.sync()
+      held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+      schedule.time += 300_001
+    }
+    for (const op of commits) {
+      if (op.op === 'delete') expect(authorizedDelete && op.file_id === base.fileId).toBe(true)
+      else if (op.op === 'create' || op.op === 'modify') expect(op.sha).toBe(localSha)
+      else throw new Error(`unexpected commit: ${op.op}`)
+    }
+    if (edited) expect([...fs.snapshot().values()]).toContainEqual(local)
+    expect(held).toBe(0)
+    expect(await state.metadataKeys('pull-write:')).toEqual([])
+    expect(await state.metadataKeys('removal-decision:')).toEqual([])
+    expect(fs.stages.size).toBe(0)
+    expect(engine.status.waitingFiles ?? []).toEqual([])
+    for (const row of heads.values()) {
+      expect(await state.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
+      expect(await fs.read(row.path)).toEqual(blobs.get(row.sha!))
+    }
+  } finally {
+    await engine.stop()
+  }
+  return points
+}
+
+const pointsPerShard = 16
+const shardCount = 32
+for (const kind of Object.keys(starts) as Kind[]) {
+  for (const mode of modes) {
+    if (kind === 'withdrawn move' && mode === 'staged') continue
+    for (const start of starts[kind]) {
+      let baseline: Promise<string[]> | undefined
+      for (let shard = 0; shard < shardCount; shard++) {
+        it(`recovery awaits ${kind} ${mode} ${start} shard ${shard + 1}`, async ({ skip }) => {
+          baseline ??= trial(kind, mode, start)
+          const points = await baseline
+          expect(points.length).toBeLessThanOrEqual(pointsPerShard * shardCount)
+          const batch = points.slice(shard * pointsPerShard, (shard + 1) * pointsPerShard)
+          if (!batch.length) return skip()
+          const failures: string[] = []
+          for (const point of batch) {
+            for (const location of locations) {
+              for (const action of actions) {
+                try {
+                  await trial(kind, mode, start, { point, location, action })
+                } catch (error) {
+                  failures.push(`${point} ${location} ${action}: ${String(error)}`)
+                }
+              }
+            }
+          }
+          const total = batch.length * locations.length * actions.length
+          if (process.env.PULL_RECOVERY_MATRIX_COUNTS === '1')
+            console.info(`recovery cells: ${total}; failing: ${failures.length}`)
+          expect(failures, `${failures.length} failing of ${total} cells`).toEqual([])
+        }, 120_000)
+      }
+    }
+  }
+}

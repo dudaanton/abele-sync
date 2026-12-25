@@ -162,18 +162,78 @@ const cells = [
   })),
 ]
 
-for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
+const peerActions = ['nothing', 'complete', 'update', 'move on', 'delete', 'depart'] as const
+const peerCuts = {
+  create: ['before install', 'after install'],
+  update: ['before install', 'after install'],
+  rename: ['before move', 'after move'],
+  move: ['before move', 'after move', 'before install', 'after install'],
+  removal: ['before capture', 'after capture'],
+} as const
+const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
+  (Object.keys(peerCuts) as Array<keyof typeof peerCuts>).flatMap((intent) =>
+    [
+      ...peerCuts[intent],
+      ...(mode === 'streamed' && (intent === 'create' || intent === 'update' || intent === 'move')
+        ? (['after allocation', 'after append'] as const)
+        : []),
+    ].flatMap((cut) => peerActions.map((action) => ({ mode, intent, cut, action })))
+  )
+)
+const rollbackCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
+  (['absence check', 'rollback effect'] as const).flatMap((boundary) =>
+    (['source', 'destination'] as const).flatMap((location) =>
+      (['remove', 'replace', 'edit'] as const).map((action) => ({
+        mode,
+        boundary,
+        location,
+        action,
+      }))
+    )
+  )
+)
+
+for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollback } of [
+  ...cells.map((one) => ({ ...one, peer: null, rollback: null })),
+  ...peerCells.map((peer) => ({
+    intent: peer.intent,
+    mode: peer.mode,
+    checkpoint: 'install' as const,
+    event: 'update' as const,
+    local: 'nothing' as const,
+    large: false,
+    extra: null,
+    peer,
+    rollback: null,
+  })),
+  ...rollbackCells.map((rollback) => ({
+    intent: 'move' as const,
+    mode: rollback.mode,
+    checkpoint: 'move' as const,
+    event: 'withdrawal' as const,
+    local: 'nothing' as const,
+    large: false,
+    extra: null,
+    peer: null,
+    rollback,
+  })),
+]) {
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}${checkpoint === 'move' ? ' at the move boundary' : ''}${large ? ' above the eager read limit' : ''}${extra ? ` (${extra})` : ''}`
   it(
-    name,
+    peer
+      ? `peer recovery ${mode} ${intent} ${peer.cut} / ${peer.action}`
+      : rollback
+        ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
+        : name,
     async () => {
       const scheduler = new SimScheduler(1)
       const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
       const remote = new V2SyncClient(server.token, server.fetch)
-      const path = 'file.bin'
+      const directory = peer?.action === 'depart' ? 'Shared/' : ''
+      const path = directory + 'file.bin'
       const beforeMove = local === 'recreate before move'
       const movesSource = intent === 'move' || intent === 'rename'
-      const target = movesSource ? 'target.bin' : path
+      const target = movesSource ? directory + 'target.bin' : path
       const moved = 'moved.bin'
       const bytes = (text: string) => new TextEncoder().encode(text)
       const base = intent === 'create' ? 'interrupted' : 'original'
@@ -182,14 +242,19 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
       let fs = new MemoryStreamingFS(scheduler)
       let state = new DurableStateStore(scheduler)
       let withdrawn: string | undefined
+      let withdrawalObserved = false
+      let peerToken = server.token
       const sent: CommitOp[] = []
-      const makeClient = () => {
-        const client = new V2EngineClient(server.token, { fetch: server.fetch })
+      const makeClient = (token = server.token) => {
+        const client = new V2EngineClient(token, { fetch: server.fetch })
         const send = client.commitRaw.bind(client)
         const download = client.openVersion.bind(client)
         const versionBytes = client.versionBytes.bind(client)
         const checkVersion = (version: string) => {
-          if (version === withdrawn) throw new AbeleError('not_found', 'version withdrawn')
+          if (version === withdrawn) {
+            withdrawalObserved = true
+            throw new AbeleError('not_found', 'version withdrawn')
+          }
         }
         client.openVersion = async (...args) => {
           checkVersion(args[1])
@@ -209,7 +274,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
       const withEffectTurn = peerEffectQueue()
       const port = (other: () => DurableStateStore): PeerPublications => ({
         withEffectTurn,
-        lookup: (key) => lookupPublication(fs, other(), key),
+        lookup: (key) => lookupPublication(fs, other(), key, peer !== null),
         record: (tx, publication) => savePublication(fs, tx, publication),
       })
       const peerPublications: PeerPublications | undefined =
@@ -219,13 +284,13 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
               lookup: async () => ({ status: 'none' }),
               record: (tx, publication) => savePublication(fs, tx, publication),
             }
-          : extra?.includes('peer')
+          : peer || extra?.includes('peer')
             ? port(() => peerState)
             : undefined
       const syncPeer = async () => {
         if (!peerPublications) return
         const peer = new SyncEngine({
-          client: makeClient(),
+          client: makeClient(peerToken),
           fs,
           state: peerState,
           selective: selectiveDefaults(),
@@ -238,7 +303,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           await peer.stop()
         }
       }
-      const open = (client = makeClient()) =>
+      const open = (client = makeClient(peerToken)) =>
         new SyncEngine({
           client,
           fs,
@@ -251,13 +316,20 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           deleteGuard: false,
           peerPublications,
         })
-      const initialClient = makeClient()
+      let initialClient = makeClient()
       let engine = open(initialClient)
       try {
-        const commit = async (op: CommitOp) => {
+        const commit = async (op: Parameters<V2SyncClient['commit']>[0][number]) => {
           const result = (await remote.commit([op])).results[0]
           if (result?.status !== 'applied') throw new Error(`remote ${op.op} failed`)
           return result
+        }
+        if (directory) {
+          const scope = await commit({ op: 'mkdir', path: 'Shared' })
+          peerToken = (await remote.share(scope.file_id)).token
+          await engine.stop()
+          initialClient = makeClient(peerToken)
+          engine = open(initialClient)
         }
         if (intent === 'create') await engine.sync()
         const original = await commit({
@@ -276,7 +348,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
             mtime: scheduler.now(),
           })
         if (intent !== 'create') await engine.sync()
-        await syncPeer()
+        if (!peer || intent !== 'create') await syncPeer()
         const capturedIdentity =
           intent === 'removal' || intent === 'rename' || intent === 'eviction'
             ? await fs.fileIdentity(path)
@@ -326,6 +398,23 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           const bufferedInstall =
             mode === 'buffered' && op.path === target && op.effect.kind === 'write'
           const moving = op.path === path && op.effect.kind === 'move' && op.effect.to === target
+          if (peer) {
+            const capture =
+              op.path === target &&
+              op.effect.kind === 'move' &&
+              op.effect.to.startsWith('.abele-sync/retained-removals/')
+            const effect = moving
+              ? 'move'
+              : capture
+                ? 'capture'
+                : bufferedInstall
+                  ? 'install'
+                  : null
+            if (effect && peer.cut === `before ${effect}`) crash()
+            const applied = await conditional(op)
+            if (applied && effect && peer.cut === `after ${effect}`) crash()
+            return applied
+          }
           if (moving && beforeMove) crash()
           if (
             bufferedInstall &&
@@ -335,7 +424,14 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           )
             crash()
           const applied = await conditional(op)
-          if (applied && moving && checkpoint === 'move' && !extra?.startsWith('delete')) crash()
+          if (
+            applied &&
+            moving &&
+            checkpoint === 'move' &&
+            !rollback &&
+            !extra?.startsWith('delete')
+          )
+            crash()
           if (
             bufferedInstall &&
             applied &&
@@ -364,6 +460,25 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
         const begin = fs.beginAtomicWrite.bind(fs)
         fs.beginAtomicWrite = async (...args) => {
           const stage = await begin(...args)
+          if (peer) {
+            if (mode === 'streamed') {
+              if (peer.cut === 'after allocation') crash()
+              if (peer.cut === 'after append') {
+                const append = stage.append
+                stage.append = async (offset, chunk, signal) => {
+                  await append(offset, chunk.subarray(0, 1), signal)
+                  crash()
+                }
+              }
+              const install = stage.commit
+              stage.commit = async (signal) => {
+                if (peer.cut === 'before install') crash()
+                await install(signal)
+                if (peer.cut === 'after install') crash()
+              }
+            }
+            return stage
+          }
           if (
             mode === 'streamed' &&
             (intent === 'installed update' || extra?.includes('recreate source'))
@@ -387,7 +502,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           } else if (mode === 'streamed') stage.commit = async () => crash()
           return stage
         }
-        if (checkpoint === 'move') {
+        if (checkpoint === 'move' || (peer && movesSource)) {
           await expect(
             pull(initialClient, fs, state, {
               expected: new ExpectedWrites(),
@@ -433,6 +548,133 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
         fs = fs.reopen()
         state = state.reopen()
         const key = `pull-write:${id}`
+        if (rollback) {
+          expect(await fs.stat(path)).toBeNull()
+          expect(await fs.read(target)).toEqual(bytes(base))
+          await update(interrupted.version_id, 'latest')
+          // A sealed stage replays without opening the withdrawn version. Exercise
+          // its conditional installation, and exercise undo on the buffered path.
+          if (mode === 'buffered') withdrawn = interrupted.version_id
+          const changed = rollback.location === 'source' ? path : target
+          let fired = false
+          let saved = false
+          const alter = async () => {
+            fired = true
+            if (rollback.action === 'remove') await fs.remove(changed)
+            if (rollback.action === 'replace') {
+              await fs.writeAtomic(changed, bytes(edited), scheduler.now())
+              saved = true
+            }
+            if (rollback.action === 'edit' && fs.snapshot().has(changed)) {
+              await fs.editInPlace(changed, bytes(edited), scheduler.now())
+              saved = true
+            }
+          }
+          const stat = fs.stat.bind(fs)
+          fs.stat = async (name) => {
+            const observed = await stat(name)
+            if (
+              rollback.boundary === 'absence check' &&
+              (mode === 'streamed' || withdrawalObserved) &&
+              !fired &&
+              name === target
+            )
+              await alter()
+            return observed
+          }
+          const effect = fs.conditionalFile.bind(fs)
+          fs.conditionalFile = async (op) => {
+            if (
+              rollback.boundary === 'rollback effect' &&
+              withdrawalObserved &&
+              !fired &&
+              op.path === target &&
+              op.effect.kind === 'move' &&
+              op.effect.to === path
+            )
+              await alter()
+            return effect(op)
+          }
+          const reopen = fs.reopenStage.bind(fs)
+          fs.reopenStage = async (id) => {
+            const stage = await reopen(id)
+            const commit = stage.commit
+            stage.commit = async (signal) => {
+              if (mode === 'streamed' && rollback.boundary === 'rollback effect' && !fired)
+                await alter()
+              await commit(signal)
+            }
+            return stage
+          }
+          engine = open()
+          let held = 0
+          for (let round = 0; round < 4; round++) {
+            const report = await engine.sync()
+            held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+          }
+          expect(fired).toBe(true)
+          const localSha = await sha256(bytes(edited))
+          for (const op of sent) {
+            expect(op.op === 'create' || op.op === 'modify').toBe(true)
+            if (op.op === 'create' || op.op === 'modify') expect(op.sha).toBe(localSha)
+          }
+          if (saved) expect([...fs.snapshot().values()]).toContainEqual(bytes(edited))
+          expect(await state.getMeta(key)).toBeNull()
+          expect(fs.stages.size).toBe(0)
+          expect(held).toBe(0)
+          expect(engine.status.waitingFiles ?? []).toEqual([])
+          expect([...fs.snapshot().values()]).toContainEqual(bytes('latest'))
+          return
+        }
+        if (peer) {
+          peerState = peerState.reopen()
+          const scoped = new V2SyncClient(peerToken, server.fetch)
+          if (peer.action !== 'nothing') {
+            await syncPeer()
+            if (peer.action !== 'complete') {
+              const version =
+                intent === 'removal' && peer.action !== 'delete'
+                  ? (await commit({ op: 'restore', file_id: id, version_id: original.version_id }))
+                      .version_id
+                  : interrupted.version_id
+              if (peer.action === 'update') await update(version, 'latest')
+              if (peer.action === 'move on' || peer.action === 'depart')
+                await commit({ op: 'move', file_id: id, base_version_id: version, to_path: moved })
+              if (peer.action === 'delete' && intent !== 'removal')
+                await commit({ op: 'delete', file_id: id, base_version_id: version })
+              await syncPeer()
+            }
+            const head = (await scoped.manifest()).items.find((row) => row.file_id === id)
+            const observed = await peerState.byFileId(id)
+            if (head) {
+              expect.soft(observed, 'peer installed the chosen head before restart').toMatchObject({
+                versionId: head.version_id,
+                wirePath: head.path,
+              })
+            } else {
+              expect.soft(observed, 'peer settled the removal before restart').toBeNull()
+            }
+          }
+          engine = open()
+          let held = 0
+          for (let round = 0; round < 4; round++) {
+            const report = await engine.sync()
+            held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+          }
+          expect(sent).toEqual([])
+          expect(await state.getMeta(key)).toBeNull()
+          expect(await state.metadataKeys('removal-decision:')).toEqual([])
+          expect(fs.stages.size).toBe(0)
+          expect(held).toBe(0)
+          expect(engine.status.waitingFiles ?? []).toEqual([])
+          const head = (await scoped.manifest()).items.find((row) => row.file_id === id)
+          const ledger = await state.byFileId(id)
+          if (head) {
+            expect(ledger).toMatchObject({ versionId: head.version_id, wirePath: head.path })
+            expect(await fs.read(ledger!.path)).toEqual(new Uint8Array(await remote.content(id)))
+          } else expect(ledger).toBeNull()
+          return
+        }
         if (intent === 'removal' || intent === 'eviction') {
           expect(await state.metadataKeys('removal-decision:')).toHaveLength(1)
           expect(await state.byFileId(original.file_id)).toMatchObject({
