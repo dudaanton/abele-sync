@@ -239,8 +239,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
-  // Current-head recovery covers 180 create/update cells and 72 move/rename
-  // installation cells without an intermediate legacy hold.
+  // Current-head recovery covers 180 create/update and 120 move/rename installation cells.
   const recoverFromHead =
     !peer &&
     !extra &&
@@ -248,9 +247,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
     (intent === 'create' ||
       intent === 'update' ||
       intent === 'installed update' ||
-      ((intent === 'move' || intent === 'rename') &&
-        local !== 'edit' &&
-        local !== 'recreate different'))
+      intent === 'move' ||
+      intent === 'rename')
   const run = known ? it.fails : it
   run(
     known ? `${cell} [BUG: ${known}]` : cell,
@@ -1069,6 +1067,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
         else if (local === 'edit' || local === 'recreate different' || beforeMove)
           await fs.writeAtomic(target, bytes(edited), scheduler.now())
         if (
+          !recoverFromHead &&
           movesSource &&
           (local === 'recreate different' ||
             beforeMove ||
@@ -1209,7 +1208,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
                 bodies.push(body)
             }
             expect(bodies).toContainEqual(bytes(edited))
-            if (checkpoint === 'move' || (intent === 'rename' && local === 'recreate different')) {
+            if (
+              (recoverFromHead && movesSource) ||
+              checkpoint === 'move' ||
+              (intent === 'rename' && local === 'recreate different')
+            ) {
               const published = await Promise.all(
                 manifest.items.map(async (row) => new Uint8Array(await remote.content(row.file_id)))
               )
