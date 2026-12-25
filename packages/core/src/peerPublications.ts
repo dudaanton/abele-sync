@@ -156,8 +156,17 @@ export class PeerBaselines {
         revision: 'revision' in result ? result.revision : undefined,
       })
       if (result.status === 'unavailable') blocked = true
-      if (!('revision' in result) || result.generation !== generation || result.seq <= cursor)
-        continue
+      if (!('revision' in result) || result.generation !== generation) continue
+      if (result.seq <= cursor) {
+        if (result.status === 'removed') continue
+        const base = await this.state.byFileId(result.entry.fileId)
+        if (
+          base?.path === result.entry.path &&
+          (base.versionId === result.entry.versionId ||
+            (await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base)))
+        )
+          continue
+      }
       const id = identity(result)
       const name = physical(result)
       if (
@@ -294,6 +303,36 @@ export async function peerScanFilter(
   }
 }
 
+/** Current physical ownership is independent of the consumer's feed position.
+ * A removal record only retires a logical identity. It makes no claim to a
+ * later occupant at the same path. */
+export async function peerOwnershipAllowed(
+  port: PeerPublications | undefined,
+  state: StateStore,
+  keys: readonly PeerPublicationKey[],
+  base?: { row: StateEntry | null; version?: string }
+): Promise<boolean> {
+  if (!port) return true
+  const generation = await generationOf(state)
+  const cursor = await state.getCursor()
+  for (const key of keys) {
+    const proof = await port.lookup(key)
+    if (proof.status === 'unavailable') return false
+    if (!('revision' in proof) || proof.generation !== generation) continue
+    const id = identity(proof)
+    const row = base ? base.row : await state.byFileId(id)
+    if (proof.status === 'removed') {
+      if (proof.seq > cursor && row?.fileId === id) return false
+      continue
+    }
+    if (row?.fileId !== id || row.path !== proof.entry.path) return false
+    if (base?.version !== undefined && row.versionId !== base.version) return false
+    if (row.versionId === proof.entry.versionId) continue
+    if (!(await olderPull(state, { file_id: id, seq: proof.seq }, row))) return false
+  }
+  return true
+}
+
 /** Queued work has the authority of the ledger row it was scanned against. */
 export async function peerPushAllowed(
   port: PeerPublications,
@@ -306,49 +345,22 @@ export async function peerPushAllowed(
   if (row) keys.push({ path: row.path })
   if ('file_id' in op) keys.push({ fileId: op.file_id })
   if (destination !== undefined) keys.push({ path: destination })
-  const generation = await generationOf(state)
-  const cursor = await state.getCursor()
-  for (const key of keys) {
-    const proof = await port.lookup(key)
-    if (proof.status === 'unavailable') return false
-    if (!('revision' in proof) || proof.generation !== generation) continue
-    const baseAligned =
-      proof.status === 'published' &&
-      row?.versionId === proof.entry.versionId &&
-      row.path === proof.entry.path &&
-      row.fileId === proof.entry.fileId
-    if (baseAligned && 'base_version_id' in op && row.versionId !== op.base_version_id) return false
-    if (proof.seq <= cursor) continue
-    if (!baseAligned) return false
-  }
-  return true
+  return peerOwnershipAllowed(port, state, keys, {
+    row,
+    version: 'base_version_id' in op ? op.base_version_id : undefined,
+  })
 }
 
 /** A placement prepared earlier in a page may have become stale during prefetch. */
 export async function peerPullAllowed(
   port: PeerPublications,
   state: StateStore,
-  change: ChangeItem,
+  change: Pick<ChangeItem, 'file_id' | 'path' | 'prev_path'>,
   entry: StateEntry | null,
   target = change.path
 ): Promise<boolean> {
   const keys: PeerPublicationKey[] = [{ fileId: change.file_id }, { path: target }]
   if (entry && entry.path !== target) keys.push({ path: entry.path })
   if (change.prev_path && change.prev_path !== entry?.path) keys.push({ path: change.prev_path })
-  const generation = await generationOf(state)
-  const cursor = await state.getCursor()
-  for (const key of keys) {
-    const proof = await port.lookup(key)
-    if (proof.status === 'unavailable') return false
-    if (!('revision' in proof) || proof.generation !== generation || proof.seq <= cursor) continue
-    const row = await state.byFileId(identity(proof))
-    if (await olderPull(state, { file_id: identity(proof), seq: proof.seq }, row)) continue
-    if (
-      proof.status === 'removed'
-        ? row !== null
-        : row?.versionId !== proof.entry.versionId || row.path !== proof.entry.path
-    )
-      return false
-  }
-  return true
+  return peerOwnershipAllowed(port, state, keys)
 }

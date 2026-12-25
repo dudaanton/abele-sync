@@ -1,4 +1,4 @@
-import { peerPullAllowed } from './peerPublications.js'
+import { peerOwnershipAllowed, peerPullAllowed } from './peerPublications.js'
 import { hostPathRefusal, assertHostPath } from './pathAdmission.js'
 import { captureRemoval, commitRemoval, type RemovalCohort } from './removalRetention.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -488,7 +488,11 @@ export class PullPlacer {
         this.fs,
         this.state,
         base,
-        authorize,
+        async () =>
+          (await authorize()) &&
+          (await peerOwnershipAllowed(this.opts.peerPublications, this.state, [{ path }], {
+            row: base,
+          })),
         undefined,
         undefined,
         base,
