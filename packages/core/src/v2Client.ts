@@ -607,6 +607,52 @@ export class V2EngineClient implements EngineClient {
         throw new Error('invalid departure supersession proof')
       return async (_tx: StateStore) => true
     }
+    if (
+      peers &&
+      base &&
+      !this.onRemoval &&
+      !this.onRemovalCohort &&
+      !this.authoredDepartures.has(event.path)
+    ) {
+      const completedByPeer = async (tx: StateStore) => {
+        if ([event.path, base.path, base.wirePath].some((path) => this.departureExcluded(path)))
+          return null
+        if (
+          await new PendingPullWrites(tx, fs, true, this).refused(event.file_id, [event.path], base)
+        )
+          return null
+        const proof = await peers.lookup({ fileId: event.file_id })
+        if (
+          proof.status !== 'removed' ||
+          proof.generation !== row.generation ||
+          proof.seq < event.cursor ||
+          proof.fileId !== base.fileId ||
+          proof.path !== base.path ||
+          proof.wirePath !== base.wirePath
+        )
+          return null
+        const current = await tx.byFileId(event.file_id)
+        if (current && (current.path !== base.path || current.versionId !== base.versionId))
+          return null
+        return { proof, current }
+      }
+      const completed = await completedByPeer(state)
+      if (completed) {
+        return async (tx: StateStore) => {
+          signal?.throwIfAborted()
+          const confirmed = await completedByPeer(tx)
+          if (!confirmed || confirmed.proof.revision !== completed.proof.revision) return false
+          if (confirmed.current) await tx.delete(confirmed.current.path)
+          await commitRemoval(tx, base, fs)
+          await writeDepartureMark(tx, DEPARTURE_MARK, event.path, true)
+          afterStateCommit(tx, () => {
+            this.departed.add(event.path)
+            this.files.delete(event.path)
+          })
+          return true
+        }
+      }
+    }
     // Standalone departure dispatch also replays after crashes, outside Cycle.
     // Reconcile its previous reversible capture before acquiring a fresh owner.
     if (base && !this.departureCohort?.owner(base))
