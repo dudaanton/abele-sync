@@ -1021,11 +1021,17 @@ it.each([1, 2, 3, 4, 5, 6])(
 )
 const concurrentStart = Number(process.env.PEER_CONCURRENT_START ?? 1)
 const concurrentCount = Number(process.env.PEER_CONCURRENT_COUNT ?? 4)
-const concurrentShards = Array.from({ length: Math.ceil(concurrentCount / 20) }, (_, index) => {
-  const offset = index * 20
-  const start = concurrentStart + offset
-  return [start, start + Math.min(concurrentCount - offset, 20) - 1] as const
-})
+const concurrentShardSize = Number(process.env.PEER_CONCURRENT_SHARD_SIZE ?? 20)
+if (!Number.isSafeInteger(concurrentShardSize) || concurrentShardSize < 1)
+  throw new Error('PEER_CONCURRENT_SHARD_SIZE must be a positive integer')
+const concurrentShards = Array.from(
+  { length: Math.ceil(concurrentCount / concurrentShardSize) },
+  (_, index) => {
+    const offset = index * concurrentShardSize
+    const start = concurrentStart + offset
+    return [start, start + Math.min(concurrentCount - offset, concurrentShardSize) - 1] as const
+  }
+)
 
 it('a peer delete and replacement settle on a host without file identities (seed 1)', async () => {
   const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
