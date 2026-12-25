@@ -12,12 +12,20 @@ import { DurableStateStore } from './durableState.js'
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { EpochError, SimScheduler } from './scheduler.js'
 
-it('rolls back a streaming move refused after moving its base in a turn', async () => {
+it.each([
+  ['streaming', 'none'],
+  ['streaming', 'source'],
+  ['streaming', 'target'],
+  ['buffered', 'none'],
+  ['buffered', 'source'],
+  ['buffered', 'target'],
+] as const)('settles a refused %s move (editor save: %s)', async (mode, save) => {
   const scheduler = new SimScheduler(1)
   const fs = new MemoryStreamingFS(scheduler)
   const state = new DurableStateStore(scheduler)
   const base = new Uint8Array([1])
   const bytes = new Uint8Array([2])
+  const saved = new Uint8Array([3])
   await fs.writeAtomic('from.bin', base, 1)
   await state.put({
     path: 'from.bin',
@@ -28,14 +36,29 @@ it('rolls back a streaming move refused after moving its base in a turn', async 
     size: 1,
     mtime: 1,
   })
+  const refuse = async () => {
+    expect(await fs.stat('from.bin')).toBeNull()
+    if (save === 'source') await fs.writeAtomic('from.bin', saved, 3)
+    if (save === 'target') await fs.writeAtomic('to.bin', saved, 3)
+  }
   const begin = fs.beginAtomicWrite.bind(fs)
   fs.beginAtomicWrite = async (...args) => {
     const stage = await begin(...args)
     stage.commit = async () => {
-      expect(await fs.stat('from.bin')).toBeNull()
+      await refuse()
       throw new EngineError('conflict', 'installation refused')
     }
     return stage
+  }
+  if (mode === 'buffered') {
+    const effect = fs.conditionalFile.bind(fs)
+    fs.conditionalFile = async (operation) => {
+      if (operation.path === 'to.bin' && operation.effect.kind === 'write') {
+        await refuse()
+        return false
+      }
+      return effect(operation)
+    }
   }
   const client = {
     openVersion: async () => ({
@@ -69,7 +92,7 @@ it('rolls back a streaming move refused after moving its base in a turn', async 
       dirty: new Set(),
       expected: new ExpectedWrites(),
       filter: { excluded: () => false },
-      prefetchBytes: 0,
+      prefetchBytes: mode === 'streaming' ? 0 : 1,
       peerPublications: {
         lookup: async () => ({ status: 'none' }),
         withEffectTurn: peerEffectQueue(),
@@ -78,8 +101,17 @@ it('rolls back a streaming move refused after moving its base in a turn', async 
   )
   expect(report.held).toHaveLength(1)
   expect(await state.getMeta('pull-write:f')).toBeNull()
-  expect(await fs.read('from.bin')).toEqual(base)
-  expect(await fs.stat('to.bin')).toBeNull()
+  if (save === 'source') {
+    expect(await fs.read('from.bin')).toEqual(saved)
+    expect(await fs.read('to.bin')).toEqual(base)
+    expect(await state.getMeta('pull-source-recreated:f')).not.toBeNull()
+  } else if (save === 'target') {
+    expect(await fs.stat('from.bin')).toBeNull()
+    expect(await fs.read('to.bin')).toEqual(saved)
+  } else {
+    expect(await fs.read('from.bin')).toEqual(base)
+    expect(await fs.stat('to.bin')).toBeNull()
+  }
   expect(fs.stages.size).toBe(0)
 })
 

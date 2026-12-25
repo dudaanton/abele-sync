@@ -845,10 +845,27 @@ export class PullPlacer {
       let wrote: { size: number; mtime: number }
       let placed: FileInfo | null = null
       let moved = false
+      let sourceIdentity: string | undefined
+      const refuse = async (): Promise<false> => {
+        if (
+          useTurn &&
+          moved &&
+          entry !== null &&
+          from !== null &&
+          sourceIdentity !== undefined &&
+          (await this.restoreOrFindRecreatedSource(change, entry, from, target, sourceIdentity))
+        )
+          await this.state.setMeta?.(
+            sourceRecreationKey(change.file_id),
+            JSON.stringify({ base: entry, target })
+          )
+        await this.pending.clear(change.file_id)
+        return false
+      }
       checkCancellation(this.opts.signal)
       try {
         if (from !== null && (await this.fs.stat(from)) !== null) {
-          const sourceIdentity =
+          sourceIdentity =
             this.opts.peerPublications && (useTurn || entry?.sha === sha)
               ? ((await this.fs.fileIdentity?.(from)) ?? undefined)
               : undefined
@@ -891,10 +908,7 @@ export class PullPlacer {
         }
         // A host move can yield while an editor saves at the destination, including
         // when the remote version carries the old bytes and no replacement is planned.
-        if (entry !== null && (await this.edited(entry, target))) {
-          if (!useTurn || !moved) await this.pending.clear(change.file_id)
-          return false
-        }
+        if (entry !== null && (await this.edited(entry, target))) return refuse()
         const have = await this.fs.stat(target)
         const current =
           entry !== null &&
@@ -906,11 +920,8 @@ export class PullPlacer {
           wrote = { size: entry.size, mtime: entry.mtime }
           placed = movedBaseVerified
         } else {
-          if (moveOnly) return false
-          if (useTurn && bytes === null) {
-            if (!moved) await this.pending.clear(change.file_id)
-            return false
-          }
+          if (moveOnly) return useTurn ? refuse() : false
+          if (useTurn && bytes === null) return refuse()
           bytes ??= await this.bytesOf(sha, fetched, local)
           if (bytes === null) return false
           // The fallback above can await a download too, after a move. A newly
@@ -919,13 +930,19 @@ export class PullPlacer {
           if (
             !sameStat(have, await this.fs.stat(target)) ||
             (entry !== null && (await this.edited(entry, target)))
-          ) {
-            await this.pending.clear(change.file_id)
-            return false
-          }
+          )
+            return refuse()
           await this.recheckTarget(change.path, target)
           if (from !== null)
-            await this.pending.prepare(change, entry, target, from, undefined, receipt)
+            await this.pending.prepare(
+              change,
+              entry,
+              target,
+              from,
+              undefined,
+              receipt,
+              useTurn ? sourceIdentity : undefined
+            )
           this.opts.expected.expect(target, sha)
           if (
             !(await this.effect(
@@ -942,8 +959,7 @@ export class PullPlacer {
             ))
           ) {
             this.opts.expected.clear(target)
-            if (useTurn && !moved) await this.pending.clear(change.file_id)
-            return false
+            return useTurn ? refuse() : false
           }
           wrote = { size: bytes.length, mtime: change.mtime ?? 0 }
           placed = await this.fs.stat(target)
@@ -953,9 +969,8 @@ export class PullPlacer {
         // barrier). Preserve intent/evidence until recovery establishes the outcome.
         this.opts.expected.clear(target)
         if (!this.inTheWay(error)) throw error
-        await this.pending.clear(change.file_id)
         this.opts.log?.(`pull: ${target} cannot be written: ${(error as Error).message}`)
-        return false
+        return refuse()
       }
       return this.remember(
         change,
@@ -978,6 +993,34 @@ export class PullPlacer {
       return installed
     }
     return install()
+  }
+
+  /** Restore the old name after an installation refusal. A recreated source
+   * blocks rollback, so hand the unchanged move and the new save to the scanner. */
+  private async restoreOrFindRecreatedSource(
+    change: ChangeItem,
+    entry: StateEntry,
+    from: string,
+    target: string,
+    identity: string
+  ): Promise<boolean> {
+    const peers = this.opts.peerPublications
+    if (!peers || !(await peerPullAllowed(peers, this.state, change, entry, target))) return false
+    if (
+      await this.fs.conditionalFile?.({
+        path: target,
+        expected: { ...entry, identity },
+        effect: { kind: 'move', to: from },
+      })
+    )
+      return false
+    return (
+      (await this.fs.stat(from)) !== null &&
+      (await this.fs.fileIdentity?.(from)) !== identity &&
+      (await this.fs.fileIdentity?.(target)) === identity &&
+      (await this.proof(target, entry))?.sha === entry.sha &&
+      (await this.fs.fileIdentity?.(target)) === identity
+    )
   }
 
   private async streamPlace(
@@ -1145,22 +1188,22 @@ export class PullPlacer {
             await stage.commit()
           } catch (error) {
             if (!this.inTheWay(error)) throw error
-            const restored =
+            const recreated =
               moved &&
               from !== null &&
               entry !== null &&
               sourceIdentity !== undefined &&
-              (await peerPullAllowed(peers!, this.state, change, entry, target)) &&
-              (await this.fs.conditionalFile?.({
-                path: target,
-                expected: { ...entry, identity: sourceIdentity },
-                effect: { kind: 'move', to: from },
-              }))
-            if (claimed && (!moved || restored)) {
+              (await this.restoreOrFindRecreatedSource(change, entry, from, target, sourceIdentity))
+            if (claimed) {
               claimed = !(await transact(this.state, async (tx) => {
                 const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
                 await writes.clear(change.file_id)
                 if ((await writes.stageId(change)) === stage.id) return false
+                if (recreated)
+                  await tx.setMeta?.(
+                    sourceRecreationKey(change.file_id),
+                    JSON.stringify({ base: entry, target })
+                  )
                 await tx.setMeta?.(`pull-base:${target}`, null)
                 await tx.setMeta?.('pull-private:' + stage.id, '1')
                 return true
