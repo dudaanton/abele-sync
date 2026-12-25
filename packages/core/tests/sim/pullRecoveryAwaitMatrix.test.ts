@@ -2,6 +2,8 @@ import { modelFailures } from './recoveryKnownFailures.js'
 import { AbeleError, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import { expect, it } from 'vitest'
 import {
+  ExpectedWrites,
+  pull,
   recoverPendingPullWrites,
   selectiveDefaults,
   sha256,
@@ -42,7 +44,13 @@ const local = new Uint8Array([7, 8, 9])
 
 /** Rebuild the interrupted image for each interleaving. The server model accepts
  * the same operations the real-transport matrix checks, and retains its feed. */
-async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) {
+async function trial(
+  kind: Kind,
+  mode: Mode,
+  start: Start,
+  mutation?: Mutation,
+  currentHead = false
+) {
   const schedule = new SimScheduler(1)
   let fs = new MemoryStreamingFS(schedule)
   let state = new DurableStateStore(schedule)
@@ -100,13 +108,22 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) 
   let mutationEvidence: unknown
   let head = current.seq
   const client = {
-    state: async () => ({ head_seq: head, settings: { max_file_bytes: 4096, quota_bytes: null } }),
-    manifest: async () => ({ items: [...heads.values()], next: null, head_seq: head }),
-    changes: async (cursor: number) => ({
-      items: feed.filter((event) => cursor < event.seq),
-      next_since: head,
-      head_seq: head,
-    }),
+    state: async () => {
+      if (currentHead) await schedule.point('remote.state')
+      return { head_seq: head, settings: { max_file_bytes: 4096, quota_bytes: null } }
+    },
+    manifest: async () => {
+      if (currentHead) await schedule.point('remote.manifest')
+      return { items: [...heads.values()], next: null, head_seq: head }
+    },
+    changes: async (cursor: number) => {
+      if (currentHead) await schedule.point('remote.changes')
+      return {
+        items: feed.filter((event) => cursor < event.seq),
+        next_since: head,
+        head_seq: head,
+      }
+    },
     getBlob: async (hash: string) => {
       await schedule.point('remote.blob')
       const bytes = blobs.get(hash)
@@ -302,10 +319,32 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation) 
     if (kind === 'delete') await recoverRemovals(fs, state)
     else {
       const retries = new FileRetries(state, schedule.now, () => {})
-      await recoverPendingPullWrites(fs, state, [base.fileId], client, { retries })
+      await recoverPendingPullWrites(fs, state, [base.fileId], client, {
+        retries,
+        ...(currentHead ? { currentHeadConnection: 'A', currentHeadMoves: true } : {}),
+      })
+      if (currentHead) {
+        const report = await pull(client, fs, state, {
+          expected: new ExpectedWrites(),
+          filter: { excluded: () => false },
+          dirty: new Set(),
+        })
+        expect(report.currentHeadUnavailable).toBeUndefined()
+        expect(openedVersions).toEqual([current.version_id])
+      }
     }
   } finally {
     schedule.hook = undefined
+  }
+  if (currentHead && !mutation) {
+    expect(await state.byFileId(current.file_id)).toMatchObject({
+      versionId: current.version_id,
+      path: current.path,
+    })
+    expect(await fs.read(current.path)).toEqual(blobs.get(current.sha!))
+    expect(await state.metadataKeys('pull-write:')).toEqual([])
+    expect(fs.stages.size).toBe(0)
+    expect(commits).toEqual([])
   }
   if (!mutation) return points
 
@@ -361,6 +400,12 @@ ${JSON.stringify({ mutationEvidence, requests, openedVersions, disk, head, heads
 }
 
 const pointsPerShard = 16
+it('discovers current-head cuts for an interrupted withdrawn move', async () => {
+  const points = await trial('withdrawn move', 'buffered', 'moved', undefined, true)
+  expect(points).toContain('remote.manifest#1')
+  expect(points).toContain('state.commit#1')
+  expect(points).toContain('remote.version#1')
+})
 const shardCount = 32
 for (const kind of Object.keys(starts) as Kind[]) {
   for (const mode of modes) {
