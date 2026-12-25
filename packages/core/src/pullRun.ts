@@ -1061,6 +1061,16 @@ export class Puller {
             if (path === entry?.path || record?.preservedCopies?.includes(path)) continue
             const info = await this.fs.stat(path)
             if (!info) continue
+            // The former spelling can still resolve to the installed file.
+            if (row && !settledExclusion && entry && caseKey(path) === caseKey(entry.path)) {
+              if (this.fs.pathKey) {
+                if (this.fs.pathKey(path) === this.fs.pathKey(entry.path)) continue
+              } else {
+                const identity = await this.fs.fileIdentity?.(path)
+                if (identity != null && identity === (await this.fs.fileIdentity?.(entry.path)))
+                  continue
+              }
+            }
             // A completed departure leaves excluded public bytes in place.
             if (
               (!row || excludedHead) &&
