@@ -10,6 +10,7 @@ import { ScanWork, type ScanScheduling } from './scanWork.js'
 import { sourceRecreationKey } from './sourceRecreation.js'
 import { transact } from './stateTransaction.js'
 import { PendingPullWrites } from './pullWrite.js'
+import { commitRemoval } from './removalRetention.js'
 
 export type PeerPublicationKey = { path: string } | { fileId: string }
 
@@ -362,9 +363,14 @@ export class PeerBaselines {
           return false
       }
       checkCancellation(this.signal)
-      for (const id of proofs.keys()) {
+      for (const [id, proof] of proofs) {
         const row = rows.get(id)
-        if (row) await tx.delete(row.path)
+        if (row) {
+          // Retiring the baseline also hands its captured bytes to retention.
+          if (proof.status === 'removed' && proof.path === row.path)
+            await commitRemoval(tx, row, this.fs)
+          await tx.delete(row.path)
+        }
       }
       for (const proof of proofs.values()) {
         if (proof.status === 'published') await tx.put(proof.entry)

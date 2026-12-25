@@ -1,3 +1,4 @@
+import { PeerBaselines } from '../../src/peerPublications.js'
 import { expect, it, vi } from 'vitest'
 import { MemoryFileSystem, MemoryStateStore, sha256 } from '../../src/index.js'
 import type { StateStore } from '../../src/state.js'
@@ -124,6 +125,36 @@ it('restores a capture when an equal-byte ledger replacement prevents decision c
   expect(await fs.read(base.path)).toEqual(bytes)
   expect((await state.get(base.path))?.fileId).toBe('replacement')
   expect(await retentionSnapshot(fs)).toEqual([])
+})
+
+it('retains a captured victim when a peer removal retires its baseline', async () => {
+  const { fs, state, base, bytes } = await fixture()
+  expect(await captureRemoval(fs, state, base, async () => true, 0)).toBe(true)
+  const peers = new PeerBaselines(
+    {
+      lookup: async () => ({
+        status: 'removed',
+        fileId: base.fileId,
+        path: base.path,
+        wirePath: base.wirePath,
+        versionId: 'removed',
+        seq: 2,
+        generation: null,
+        revision: 'peer',
+      }),
+    },
+    fs,
+    state,
+    { excluded: () => false }
+  )
+  await peers.reconcile({ fileId: base.fileId })
+  expect(await state.byFileId(base.fileId)).toBeNull()
+  await recoverRemovals(fs, state, { now: () => 1 })
+  expect(await fs.stat(base.path)).toBeNull()
+  expect(await state.metadataKeys('removal-decision:')).toEqual([])
+  const [retained] = await retentionSnapshot(fs)
+  expect(retained?.phase).toBe('committed')
+  expect(await fs.read(retained!.victim)).toEqual(bytes)
 })
 
 it('keeps committed bytes for 24 hours even over quota, then reclaims only eligible bytes', async () => {
