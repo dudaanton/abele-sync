@@ -9,7 +9,7 @@ import { MemoryStreamingFS } from './streamingMemoryFs.js'
 
 const remoteEvents = ['update', 'move', 'delete', 'restore', 'replacement', 'withdrawal'] as const
 const localEvents = ['nothing', 'edit', 'recreate equal', 'recreate different', 'delete'] as const
-const cells = (['update', 'move', 'create'] as const).flatMap((intent) =>
+const cells = (['update', 'move', 'create', 'removal'] as const).flatMap((intent) =>
   (['buffered', 'streamed'] as const).flatMap((mode) =>
     remoteEvents.flatMap((remote) => localEvents.map((local) => ({ intent, mode, remote, local })))
   )
@@ -21,6 +21,7 @@ const losesEqualRecreation = {
   streamed: ['update', 'move', 'delete', 'replacement', 'withdrawal'],
 }
 const createLosesEqualRecreation = ['update', 'replacement', 'withdrawal']
+const removalLosesEqualRecreation = ['update', 'withdrawal']
 const moveFailures = {
   buffered: {
     'recreate equal': ['update', 'replacement', 'withdrawal'],
@@ -39,7 +40,9 @@ for (const { intent, mode, remote: event, local } of cells) {
       ? local === 'recreate equal' && losesEqualRecreation[mode].includes(event)
       : intent === 'create'
         ? local === 'recreate equal' && createLosesEqualRecreation.includes(event)
-        : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
+        : intent === 'removal'
+          ? local === 'recreate equal' && removalLosesEqualRecreation.includes(event)
+          : local !== 'nothing' && local !== 'delete' && moveFailures[mode][local].includes(event)
   const test = known ? it.fails : it
   const name = `settles an interrupted ${mode} ${intent} after remote ${event} and local ${local}`
   test(
@@ -112,6 +115,7 @@ for (const { intent, mode, remote: event, local } of cells) {
             mtime: scheduler.now(),
           })
         if (intent !== 'create') await engine.sync()
+        const capturedIdentity = intent === 'removal' ? await fs.fileIdentity(path) : undefined
         const beforeUpdate =
           intent === 'move'
             ? await commit({
@@ -122,16 +126,35 @@ for (const { intent, mode, remote: event, local } of cells) {
               })
             : original
         const interrupted =
-          intent === 'create' ? original : await update(beforeUpdate.version_id, pending)
+          intent === 'create'
+            ? original
+            : intent === 'removal'
+              ? await commit({ op: 'delete', file_id: id, base_version_id: original.version_id })
+              : await update(beforeUpdate.version_id, pending)
         const crash = () => {
           scheduler.crash()
           throw new Error('interrupted before install')
         }
         const conditional = fs.conditionalFile.bind(fs)
-        fs.conditionalFile = (op) =>
-          mode === 'buffered' && op.path === target && op.effect.kind === 'write'
-            ? crash()
-            : conditional(op)
+        fs.conditionalFile = async (op) => {
+          if (
+            intent !== 'removal' &&
+            mode === 'buffered' &&
+            op.path === target &&
+            op.effect.kind === 'write'
+          )
+            crash()
+          const applied = await conditional(op)
+          if (
+            intent === 'removal' &&
+            applied &&
+            op.path === target &&
+            op.effect.kind === 'move' &&
+            op.effect.to.startsWith('.abele-sync/retained-removals/')
+          )
+            crash()
+          return applied
+        }
         const begin = fs.beginAtomicWrite.bind(fs)
         fs.beginAtomicWrite = async (...args) => {
           const stage = await begin(...args)
@@ -150,25 +173,42 @@ for (const { intent, mode, remote: event, local } of cells) {
         fs = fs.reopen()
         state = state.reopen()
         const key = `pull-write:${id}`
-        expect(await state.metadataKeys('pull-write:')).toEqual([key])
-        const recorded = decodePullIntent((await state.getMeta(key))!, id)
-        expect(recorded).toMatchObject({
-          from: intent === 'move' ? path : null,
-          target,
-          versionId: interrupted.version_id,
-        })
-        expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
-        if (intent === 'create') {
-          expect(recorded.base).toBeNull()
+        if (intent === 'removal') {
+          expect(await state.metadataKeys('removal-decision:')).toHaveLength(1)
+          expect(await state.byFileId(id)).toMatchObject({ versionId: original.version_id })
           expect(await fs.stat(target)).toBeNull()
-        } else expect(await fs.read(target)).toEqual(bytes(base))
-        if (intent === 'move') expect(await fs.stat(path)).toBeNull()
-        const version = interrupted.version_id
+          expect(
+            [...fs.snapshot()].filter(([name]) => name.endsWith('/victim')).map(([, body]) => body)
+          ).toEqual([bytes(base)])
+        } else {
+          expect(await state.metadataKeys('pull-write:')).toEqual([key])
+          const recorded = decodePullIntent((await state.getMeta(key))!, id)
+          expect(recorded).toMatchObject({
+            from: intent === 'move' ? path : null,
+            target,
+            versionId: interrupted.version_id,
+          })
+          expect(fs.stages.size).toBe(mode === 'streamed' ? 1 : 0)
+          if (intent === 'create') {
+            expect(recorded.base).toBeNull()
+            expect(await fs.stat(target)).toBeNull()
+          } else expect(await fs.read(target)).toEqual(bytes(base))
+          if (intent === 'move') expect(await fs.stat(path)).toBeNull()
+        }
+        // A tombstone must be restored before it can be updated, moved or deleted again.
+        const needsLiveHead = intent === 'removal' && event !== 'replacement' && event !== 'restore'
+        const version = needsLiveHead
+          ? (await commit({ op: 'restore', file_id: id, version_id: original.version_id }))
+              .version_id
+          : interrupted.version_id
         if (event === 'update' || event === 'withdrawal') await update(version, 'latest')
-        if (event === 'withdrawal') withdrawn = version
+        if (event === 'withdrawal') withdrawn = intent === 'removal' ? original.version_id : version
         if (event === 'move')
           await commit({ op: 'move', file_id: id, base_version_id: version, to_path: moved })
-        if (event === 'delete' || event === 'replacement' || event === 'restore')
+        if (
+          event === 'delete' ||
+          (intent !== 'removal' && (event === 'replacement' || event === 'restore'))
+        )
           await commit({ op: 'delete', file_id: id, base_version_id: version })
         if (event === 'replacement')
           await commit({
@@ -179,9 +219,12 @@ for (const { intent, mode, remote: event, local } of cells) {
           })
         if (event === 'restore')
           await commit({ op: 'restore', file_id: id, version_id: original.version_id })
-        // A pre-install create has no public file. A local deletion or recreation
-        // starts by putting bytes there independently of the interrupted write.
-        if (intent === 'create' && (local === 'delete' || local.startsWith('recreate')))
+        // A pre-install create or captured removal leaves no public file.
+        // Start a local deletion or recreation by putting independent bytes there.
+        if (
+          (intent === 'create' || intent === 'removal') &&
+          (local === 'delete' || local.startsWith('recreate'))
+        )
           await fs.writeAtomic(target, bytes(base), 1)
         if (local === 'delete' || local.startsWith('recreate')) await fs.remove(target)
         if (local === 'edit' || local === 'recreate different')
@@ -201,10 +244,19 @@ for (const { intent, mode, remote: event, local } of cells) {
         if (local === 'nothing') expect(sent).toEqual([])
         if (local === 'edit' || local.startsWith('recreate')) {
           const expected = bytes(local === 'recreate equal' ? base : edited)
-          expect([...fs.snapshot().values()]).toContainEqual(expected)
+          const bodies = []
+          for (const [name, body] of fs.snapshot()) {
+            if (
+              capturedIdentity === undefined ||
+              (await fs.fileIdentity(name)) !== capturedIdentity
+            )
+              bodies.push(body)
+          }
+          expect(bodies).toContainEqual(expected)
         }
         expect(held).toBe(0)
         expect(await state.metadataKeys('pull-write:')).toEqual([])
+        if (intent === 'removal') expect(await state.metadataKeys('removal-decision:')).toEqual([])
         expect(fs.stages.size).toBe(0)
         const live = [...fs.snapshot().keys()].filter((name) => !name.startsWith('.abele-sync/'))
         const expectedPaths = manifest.items.map((row) => row.path).sort()
