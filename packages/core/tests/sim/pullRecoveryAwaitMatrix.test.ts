@@ -356,7 +356,7 @@ async function trial(
   }
   if (crashAt) expect(schedule.epoch).toBe(1)
   if (currentHead && !mutation) {
-    if (!crashAt) expect(openedVersions).toEqual([current.version_id])
+    if (!crashAt) expect(openedVersions).toEqual(start === 'installed' ? [] : [current.version_id])
     expect(openedVersions.every((version) => version === current.version_id)).toBe(true)
     expect(await state.byFileId(current.file_id)).toMatchObject({
       versionId: current.version_id,
@@ -433,6 +433,8 @@ const shardCount = 32
 // receipt retirement and conditional publication of the current body.
 // Prepared staged create: 196 observed cuts (1,176 cells), including
 // private stage cleanup and streamed publication.
+// Installed create: 89 buffered cuts (534 cells) and 91 staged cuts
+// (546 cells), verifying installation evidence and finishing the ledger commit.
 // Prepared update: 231 buffered cuts (1,386 cells) and 223 staged cuts
 // (1,338 cells), from baseline checks through publication and artifact cleanup.
 // The historical replay matrix still runs below.
@@ -440,6 +442,8 @@ for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
   ['create', 'buffered', 'prepared'],
   ['create', 'staged', 'prepared'],
+  ['create', 'buffered', 'installed'],
+  ['create', 'staged', 'installed'],
   ['update', 'buffered', 'prepared'],
   ['update', 'staged', 'prepared'],
 ] as const) {
@@ -448,9 +452,13 @@ for (const [kind, mode, start] of [
   const trace = () => (baseline ??= trial(kind, mode, start, undefined, true))
   it(`discovers current-head cuts for ${scenario}`, async () => {
     const points = await trace()
-    expect(points).toContain('remote.manifest#1')
     expect(points).toContain('state.commit#1')
-    expect(points).toContain('remote.version#1')
+    if (start !== 'installed') {
+      expect(points).toContain('remote.manifest#1')
+      expect(points).toContain('remote.version#1')
+    } else {
+      expect(points.some((point) => point.startsWith('remote.blob#'))).toBe(false)
+    }
     for (const point of points) {
       try {
         await trial(kind, mode, start, undefined, true, point)
