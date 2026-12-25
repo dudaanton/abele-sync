@@ -517,18 +517,29 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
   try {
     const a = await create('a.bin', 'aaa')
     const b = await create('b.bin', 'bbb')
+    const obsolete = await create('renewed.bin', 'obsolete')
     const baseline = await round()
     for (const result of baseline) if (result.status === 'rejected') throw result.reason
+    await commit({
+      op: 'delete',
+      file_id: obsolete,
+      base_version_id: (await head(obsolete)).version_id,
+    })
+    await create('renewed.bin', 'renewed')
+    const edit = async () =>
+      commit({
+        op: 'modify',
+        file_id: a,
+        base_version_id: (await head(a)).version_id,
+        ...(await remote.upload(Buffer.from('edited'))),
+        mtime: 2000,
+      })
+    if (seed % 3 === 0) await edit()
     await move(a, 'temp.bin')
     await move(b, 'a.bin')
-    await commit({
-      op: 'modify',
-      file_id: a,
-      base_version_id: (await head(a)).version_id,
-      ...(await remote.upload(Buffer.from('edited'))),
-      mtime: 2000,
-    })
+    if (seed % 3 === 1) await edit()
     await move(a, 'b.bin')
+    if (seed % 3 === 2) await edit()
     await create('temp.bin', 'replacement')
 
     if (seed % 2 === 0) {
@@ -592,7 +603,7 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
               row.versionId === manifest.items[i]!.version_id
           )
         ) &&
-        manifest.items.length === (remoteOnly ? 3 : 4)
+        manifest.items.length === (remoteOnly ? 4 : 5)
       ) {
         synced = true
         const published = new Set(manifest.items.map((row) => row.path))
@@ -614,6 +625,7 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
     expect(await fs.read('a.bin')).toEqual(new Uint8Array(Buffer.from('bbb')))
     expect(await fs.read('b.bin')).toEqual(new Uint8Array(Buffer.from('edited')))
     expect(await fs.read('temp.bin')).toEqual(new Uint8Array(Buffer.from('replacement')))
+    expect(await fs.read('renewed.bin')).toEqual(new Uint8Array(Buffer.from('renewed')))
     if (remoteOnly) expect(sent).toEqual([])
     else {
       expect(await fs.read('personal.bin')).toEqual(new Uint8Array(Buffer.from('local bytes')))
@@ -626,19 +638,29 @@ async function concurrentStory(server: Awaited<ReturnType<typeof simServer>>, se
   }
 }
 
-it('converges concurrent two- and three-engine crash stories', async () => {
-  const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
-  try {
-    const start = Number(process.env.PEER_CONCURRENT_START ?? 1)
-    const count = Number(process.env.PEER_CONCURRENT_COUNT ?? 4)
-    for (let seed = start; seed < start + count; seed++) {
-      try {
-        await concurrentStory(server, seed)
-      } catch (error) {
-        throw new Error(`concurrent peer story seed ${seed}`, { cause: error })
+const concurrentStart = Number(process.env.PEER_CONCURRENT_START ?? 1)
+const concurrentCount = Number(process.env.PEER_CONCURRENT_COUNT ?? 4)
+const concurrentShards = Array.from({ length: Math.ceil(concurrentCount / 20) }, (_, index) => {
+  const offset = index * 20
+  const start = concurrentStart + offset
+  return [start, start + Math.min(concurrentCount - offset, 20) - 1] as const
+})
+
+it.each(concurrentShards)(
+  'converges concurrent two- and three-engine crash stories (%i–%i)',
+  async (start, end) => {
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    try {
+      for (let seed = start; seed <= end; seed++) {
+        try {
+          await concurrentStory(server, seed)
+        } catch (error) {
+          throw new Error(`concurrent peer story seed ${seed}`, { cause: error })
+        }
       }
+    } finally {
+      await server.close()
     }
-  } finally {
-    await server.close()
-  }
-}, 120_000)
+  },
+  120_000
+)
