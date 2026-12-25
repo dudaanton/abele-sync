@@ -1569,7 +1569,28 @@ export class PullPlacer {
     local: Map<string, StateEntry>,
     size?: number
   ): Promise<ChunkSource | null> {
-    return localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal)
+    const source = await localContentSource(this.fs, sha, local, this.hash, size, this.opts.signal)
+    if (!source) return null
+    const readLocal = async <T>(read: () => Promise<T>): Promise<T> => {
+      try {
+        return await read()
+      } catch (error) {
+        checkCancellation(this.opts.signal)
+        if (
+          (error instanceof EngineError && error.code === 'io') ||
+          (error as { code?: string } | null)?.code === 'ENOENT'
+        )
+          throw new EngineError('conflict', 'local source became unavailable while streaming')
+        throw error
+      }
+    }
+    return {
+      size: source.size,
+      stamp: source.stamp,
+      read: (...args) => readLocal(() => source.read(...args)),
+      assertUnchanged: () => readLocal(() => source.assertUnchanged()),
+      close: () => source.close(),
+    }
   }
 
   private async recheckTarget(wire: string, target: string): Promise<void> {

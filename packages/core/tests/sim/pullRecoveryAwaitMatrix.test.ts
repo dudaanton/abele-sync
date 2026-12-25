@@ -356,7 +356,10 @@ async function trial(
   }
   if (crashAt) expect(schedule.epoch).toBe(1)
   if (currentHead && !mutation) {
-    if (!crashAt) expect(openedVersions).toEqual(start === 'installed' ? [] : [current.version_id])
+    if (!crashAt)
+      expect(openedVersions).toEqual(
+        start === 'installed' || kind === 'rename' ? [] : [current.version_id]
+      )
     expect(openedVersions.every((version) => version === current.version_id)).toBe(true)
     expect(await state.byFileId(current.file_id)).toMatchObject({
       versionId: current.version_id,
@@ -445,6 +448,10 @@ const shardCount = 32
 // and 260 staged cuts (1,560 cells), including retention of the moved object.
 // Installed move with content: 92 buffered cuts (552 cells) and 94 staged
 // cuts (564 cells), including adoption and cleanup after public placement.
+// Prepared rename: 232 buffered cuts (1,392 cells) and 248 staged cuts
+// (1,488 cells), including local reuse and the conditional move.
+// Moved rename: 173 cuts (1,038 cells) per mode, including adoption of the
+// bytes at the destination and cleanup of the interrupted intent.
 // The historical replay matrix still runs below.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
@@ -462,6 +469,10 @@ for (const [kind, mode, start] of [
   ['move with content', 'staged', 'moved'],
   ['move with content', 'buffered', 'installed'],
   ['move with content', 'staged', 'installed'],
+  ['rename', 'buffered', 'prepared'],
+  ['rename', 'staged', 'prepared'],
+  ['rename', 'buffered', 'moved'],
+  ['rename', 'staged', 'moved'],
 ] as const) {
   const scenario = `${kind} ${mode} ${start}`
   let baseline: Promise<string[]> | undefined
@@ -469,7 +480,7 @@ for (const [kind, mode, start] of [
   it(`discovers current-head cuts for ${scenario}`, async () => {
     const points = await trace()
     expect(points).toContain('state.commit#1')
-    if (start !== 'installed') {
+    if (start !== 'installed' && kind !== 'rename') {
       expect(points).toContain('remote.manifest#1')
       expect(points).toContain('remote.version#1')
     } else {

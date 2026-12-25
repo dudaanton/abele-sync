@@ -223,7 +223,7 @@ export class MemoryStreamingFS {
       seal: async (expected) => {
         await this.point('stage.seal')
         if (stage.bytes.length !== expected.size || (await sha256(stage.bytes)) !== expected.sha)
-          throw new Error('stage integrity')
+          throw new EngineError('conflict', 'stage size or digest mismatch')
         this.scheduler.fence(this.epoch)
         stage.sealed = true
       },
