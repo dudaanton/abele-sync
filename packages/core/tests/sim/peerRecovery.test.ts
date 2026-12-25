@@ -127,3 +127,43 @@ it('retains a moved source and its intent when the host cannot prove the relocat
   expect(await fs.read('temporary.bin')).toEqual(bytes)
   expect(await fs.stat('destination.bin')).toBeNull()
 })
+
+it.each([1, 2])('keeps a recreated source with byte %s after a completed move', async (byte) => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const state = new MemoryStateStore()
+  const base = await row()
+  await fs.writeAtomic(base.path, bytes, 1)
+  await state.put(base)
+  const sourceIdentity = await fs.fileIdentity(base.path)
+  await state.setMeta(
+    'pull-write:f',
+    JSON.stringify({
+      fileId: base.fileId,
+      seq: 2,
+      versionId: 'v2',
+      wirePath: 'y.bin',
+      target: 'y.bin',
+      from: base.path,
+      base,
+      sha: base.sha,
+      size: 1,
+      mtime: 1,
+      sourceIdentity,
+    })
+  )
+  await fs.move(base.path, 'y.bin')
+  const recreated = new Uint8Array([byte])
+  await fs.writeAtomic(base.path, recreated, 1)
+  await recoverPendingPullWrites(
+    fs,
+    state,
+    ['f'],
+    { getBlob: async () => bytes },
+    {
+      peerPublications: { lookup: async () => ({ status: 'none' }) },
+    }
+  )
+  expect(await fs.read(base.path)).toEqual(recreated)
+  expect(await fs.read('y.bin')).toEqual(bytes)
+  expect(await state.byFileId('f')).toMatchObject({ path: 'y.bin', versionId: 'v2' })
+})

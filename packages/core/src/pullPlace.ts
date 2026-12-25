@@ -201,8 +201,13 @@ export class PullPlacer {
     if (normalisePath(pending.target) !== change.path) return notWritten()
     const occupant = await pathOccupant(this.fs, this.state, pending.target, change.file_id)
     if (!replayAuthority(change.file_id, pending.base, entry, occupant)) return false
+    const moved =
+      peerMove &&
+      pending.sourceIdentity !== undefined &&
+      (await this.fs.fileIdentity?.(pending.target)) === pending.sourceIdentity
     // A moved source recreated since the crash belongs to the user; do not remove it.
-    if (pending.from !== null && (await this.fs.stat(pending.from)) !== null) return notWritten()
+    if (!moved && pending.from !== null && (await this.fs.stat(pending.from)) !== null)
+      return notWritten()
     const have = await this.fs.stat(pending.target)
     if (have === null) return notWritten()
     let installed = false
@@ -229,10 +234,6 @@ export class PullPlacer {
     if (sha !== change.sha && pending.from !== null && pending.base?.sha === sha) return false
     if (sha !== change.sha || fingerprint.size !== have.size || have.size !== change.size)
       return notWritten()
-    const moved =
-      peerMove &&
-      pending.sourceIdentity !== undefined &&
-      (await this.fs.fileIdentity?.(pending.target)) === pending.sourceIdentity
     if (!installed && !moved) return notWritten()
     const after = await this.fs.stat(pending.target)
     if (!sameStat(have, after)) return notWritten()
@@ -603,7 +604,11 @@ export class PullPlacer {
       if (!replayAuthority(change.file_id, pending.base, entry, occupant)) return false
       // Only adoption can settle an interrupted same-content rename whose
       // source is gone. Keep its exact intent while ownership is uncertain.
-      if (beforeFrom === null && this.opts.peerPublications && isUnreceiptedMove(pending))
+      if (
+        this.opts.peerPublications &&
+        isUnreceiptedMove(pending) &&
+        (beforeFrom === null || firstTarget !== null)
+      )
         return false
     }
     if (pending?.stageId) {
