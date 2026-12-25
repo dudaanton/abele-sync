@@ -11,6 +11,7 @@ import { discardPullStage, stageMissing } from './pullStages.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { peerPullAllowed, type PeerPublications } from './peerPublications.js'
+import { runPeerRecovery } from './peerEffectQueue.js'
 
 interface Intent {
   sourceIdentity?: string
@@ -159,9 +160,7 @@ export async function recoverPendingPullWrites(
           record: peers.record?.bind(peers),
         },
       })
-    return peers.withEffectTurn.recover
-      ? peers.withEffectTurn.recover(recover, opts.signal)
-      : peers.withEffectTurn(recover, opts.signal)
+    return runPeerRecovery(peers, recover, opts.signal)
   }
   const report: { held: ChangeItem[] } = { held: [] }
   const cleanup = new PendingPullWrites(state, fs, true, client, opts.signal)

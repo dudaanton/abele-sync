@@ -37,6 +37,7 @@ import { scanSnapshot } from './scanSnapshot.js'
 import { readReconciliation } from './reconciliation.js'
 import { recoverPendingPullWrites } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
+import { runPeerRecovery } from './peerEffectQueue.js'
 import { recoverPullEvictions } from './pullEvictions.js'
 import { FileRetries, retryAttempt } from './fileRetry.js'
 import { giveUpCopyMoves, recoverCopyMoves } from './conflictCopy.js'
@@ -410,11 +411,7 @@ export class SyncCycle {
       await client.settleDirectory?.()
       return { common, goneCopies }
     }
-    const { common, goneCopies } = withTurn?.recover
-      ? await withTurn.recover(recover, scheduling.signal)
-      : peerPort?.withEffectTurn
-        ? await peerPort.withEffectTurn(recover, scheduling.signal)
-        : await recover()
+    const { common, goneCopies } = await runPeerRecovery(peerPort, recover, scheduling.signal)
 
     // Read before a rescan winds the cursor back: only a device that has not joined yet joins.
     // A join a process started and did not finish is marked in the state, so a restart after

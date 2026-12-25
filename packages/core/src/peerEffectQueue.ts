@@ -1,9 +1,38 @@
-import type { PeerEffectTurn } from './peerPublications.js'
+import type { PeerEffectTurn, PeerPublications } from './peerPublications.js'
+
+const recoveryBatches = new WeakMap<PeerEffectTurn, Set<Promise<void>>>()
+
+async function awaitRecoveries<T>(turn: PeerEffectTurn, result: Promise<T>): Promise<T> {
+  const pending = recoveryBatches.get(turn) ?? new Set<Promise<void>>()
+  recoveryBatches.set(turn, pending)
+  const finished = result.then(
+    () => {},
+    () => {}
+  )
+  pending.add(finished)
+  void finished.then(() => pending.delete(finished))
+  try {
+    return await result
+  } finally {
+    while (pending.size) await Promise.all(pending)
+  }
+}
+
+/** Custom host turns can share a barrier by supplying the same callable. */
+export function runPeerRecovery<T>(
+  peers: PeerPublications | undefined,
+  work: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  if (!peers?.withEffectTurn) return work()
+  const turn = peers.withEffectTurn
+  if (turn.recover) return turn.recover(work, signal)
+  return awaitRecoveries(turn, peers.withEffectTurn(work, signal))
+}
 
 /** Create one queue per server and vault. Share it across the host's peer ports. */
 export function peerEffectQueue(): PeerEffectTurn & { recover: PeerEffectTurn } {
   let tail = Promise.resolve()
-  const pending = new Set<Promise<void>>()
   const turn: PeerEffectTurn = <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       if (signal?.aborted) {
@@ -25,19 +54,7 @@ export function peerEffectQueue(): PeerEffectTurn & { recover: PeerEffectTurn } 
         }
       })
     })
-  const recover = async <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
-    const result = turn(work, signal)
-    const finished = result.then(
-      () => {},
-      () => {}
-    )
-    pending.add(finished)
-    void finished.then(() => pending.delete(finished))
-    try {
-      return await result
-    } finally {
-      while (pending.size) await Promise.all(pending)
-    }
-  }
+  const recover = <T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
+    awaitRecoveries(turn, turn(work, signal))
   return Object.assign(turn, { recover })
 }
