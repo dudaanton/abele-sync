@@ -21,7 +21,6 @@ import { replayAuthority } from './replayAuthority.js'
 import { isFileFailure } from './fileRetry.js'
 import {
   AbeleError,
-  caseKey,
   type ChangeItem,
   type ManifestItem,
   type ManifestResponse,
@@ -841,10 +840,6 @@ export class Puller {
     )
     const departures = moves.filter((move) => move.seq < (finals.get(move.file_id)?.seq ?? 0))
     if (departures.length === 0) return
-    const pathKey = (path: string) => this.fs.pathKey?.(path) ?? caseKey(path)
-    const destinations = new Set(
-      changes.filter((change) => change.op !== 'delete').map((change) => pathKey(change.path))
-    )
     const next = new Map<string, string>()
     for (const [id, change] of finals) {
       if (peers.blocks(change) || !this.acceptable(change) || this.passedOver(change)) continue
@@ -878,13 +873,7 @@ export class Puller {
       } while (member !== start)
     }
     for (const move of departures) {
-      if (
-        !cyclic.has(move.file_id) ||
-        peers.blocks(move) ||
-        destinations.has(pathKey(move.path)) ||
-        !this.acceptable(move)
-      )
-        continue
+      if (!cyclic.has(move.file_id) || peers.blocks(move) || !this.acceptable(move)) continue
       const base = await this.state.byFileId(move.file_id)
       if (
         base === null ||

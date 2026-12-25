@@ -38,6 +38,7 @@ it.each([
   'batch-replacement',
   'batch-onward',
   'batch-edit',
+  'batch-reuse',
   'equal-content',
   'cycle',
   'random',
@@ -191,9 +192,10 @@ it.each([
           },
         ])
       }
+      if (story === 'batch-reuse') await create('c.bin', 'unrelated replacement')
       await first.sync()
       if (batch) {
-        if (story !== 'batch-edit') {
+        if (!['batch-edit', 'batch-reuse'].includes(story)) {
           expect(firstDownload).not.toHaveBeenCalled()
           expect(firstBlob).not.toHaveBeenCalled()
         }
