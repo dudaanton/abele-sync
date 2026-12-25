@@ -15,6 +15,16 @@ import { saveCurrentHeadOwners, writeReconciliation } from '../../src/pullReconc
 /** A filter that lets everything through: the scanner's own guards still apply. */
 const ALL: ScanFilter = { excluded: () => false }
 
+it('does not enumerate retired pull recheck metadata', async () => {
+  const state = new MemoryStateStore()
+  const keys = state.metadataKeys.bind(state)
+  state.metadataKeys = (prefix) => {
+    expect(prefix).not.toBe('pull-recheck:')
+    return keys(prefix)
+  }
+  await scan(new MemoryFileSystem(), state, ALL)
+})
+
 it('holds both names of a durable move handoff in a standalone scan', async () => {
   const fs = new MemoryFileSystem()
   const state = new MemoryStateStore()

@@ -31,27 +31,32 @@ export async function recoverOrphanStages(
     return
   }
   const live = new Set<string>()
-  let ownersValid = true
-  for (const prefix of ['pull-write:', 'pull-cleanup:']) {
-    for (const key of await state.metadataKeys(prefix)) {
-      await work.step()
-      const raw = await state.getMeta(key)
-      if (!raw) continue
-      try {
-        const value = JSON.parse(raw) as { stageId?: unknown; pending?: { stageId?: unknown } }
-        const id = prefix === 'pull-write:' ? value.stageId : value.pending?.stageId
-        if (id !== undefined) {
-          if (typeof id !== 'string' || !id) throw new Error('invalid stage owner')
-          live.add(id)
+  const readOwners = async () => {
+    let ownersValid = true
+    for (const prefix of ['pull-write:', 'pull-cleanup:']) {
+      for (const key of await state.metadataKeys!(prefix)) {
+        await work.step()
+        const raw = await state.getMeta!(key)
+        if (!raw) continue
+        try {
+          const value = JSON.parse(raw) as { stageId?: unknown; pending?: { stageId?: unknown } }
+          const id = prefix === 'pull-write:' ? value.stageId : value.pending?.stageId
+          if (id !== undefined) {
+            if (typeof id !== 'string' || !id) throw new Error('invalid stage owner')
+            live.add(id)
+          }
+        } catch {
+          ownersValid = false
         }
-      } catch {
-        ownersValid = false
       }
     }
+    return ownersValid
   }
+  let ownersValid: boolean | undefined
   for await (const stage of fs.listStages()) {
     await work.step()
     checkCancellation(signal)
+    ownersValid ??= await readOwners()
     if (stage.purpose !== 'push-cache' || live.has(stage.id) || !ownersValid) {
       if (!live.has(stage.id))
         log?.(`sync: stage ${stage.id} has unclear ownership; retained for recovery`)

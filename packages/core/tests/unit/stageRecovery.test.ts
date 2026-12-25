@@ -24,3 +24,12 @@ it('reaps only unowned durable push caches at the serial recovery boundary', asy
   await recoverOrphanStages(fs, state)
   expect(discard).not.toHaveBeenCalled()
 })
+
+it('skips stage owner lookups when the filesystem has no stages', async () => {
+  const fs: FileSystem = new MemoryFileSystem()
+  fs.listStages = async function* () {}
+  const state = new MemoryStateStore()
+  const keys = vi.spyOn(state, 'metadataKeys')
+  await recoverOrphanStages(fs, state)
+  expect(keys.mock.calls).toEqual([['pull-private:']])
+})
