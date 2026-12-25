@@ -239,8 +239,12 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
       ? `rollback recovery ${mode} ${rollback.boundary} / ${rollback.location} ${rollback.action}`
       : name
   const known = v2Failures.get(cell)
-  // The 60 ordinary create cells exercise current-head placement through V2.
-  const recoverCreateFromHead = intent === 'create' && !peer && !extra
+  // The 60 ordinary create cells and 20 superseded update cells exercise
+  // current-head placement through V2.
+  const recoverFromHead =
+    !peer &&
+    !extra &&
+    (intent === 'create' || (intent === 'update' && (event === 'update' || event === 'withdrawal')))
   const run = known ? it.fails : it
   run(
     known ? `${cell} [BUG: ${known}]` : cell,
@@ -1172,7 +1176,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
             : 1);
           restart++
         ) {
-          if (recoverCreateFromHead)
+          if (recoverFromHead)
             await recoverPendingPullWrites(fs, state, [id], makeClient(peerToken), {
               currentHeadConnection: 'A',
             })
@@ -1207,7 +1211,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, rollbac
           }
           expect(held).toBe(0)
           expect(await state.metadataKeys('pull-write:')).toEqual([])
-          if (recoverCreateFromHead) {
+          if (recoverFromHead) {
             expect(await currentHeadOwners(state)).toEqual(new Map())
             expect(withdrawalObserved).toBe(false)
           }
