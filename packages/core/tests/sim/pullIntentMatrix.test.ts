@@ -114,6 +114,22 @@ const secondAbsenceCuts = (['buffered', 'streamed'] as const).map(
       extra: 'delete restart',
     }) as const
 )
+const withdrawnAbsences = secondAbsenceCuts.flatMap((cell) =>
+  (
+    [
+      'delete withdrawal',
+      'delete withdrawal peer',
+      'delete withdrawal tombstone',
+      'delete withdrawal tombstone peer',
+    ] as const
+  ).map((extra) => ({ ...cell, extra }))
+)
+const installedMoveSaves = secondAbsenceCuts.flatMap((cell) =>
+  (['delete recreate source', 'delete recreate source peer'] as const).map((extra) => ({
+    ...cell,
+    extra,
+  }))
+)
 const absenceSaves = secondAbsenceCuts.map((cell) => ({
   ...cell,
   extra: 'delete save' as const,
@@ -124,12 +140,23 @@ const peerAbsenceCuts = secondAbsenceCuts.flatMap((cell) =>
 
 const cells = [
   ...installationCells,
-  ...[...moveCheckpoints, ...secondAbsenceCuts, ...peerAbsenceCuts, ...absenceSaves].map(
-    (cell) => ({
-      ...cell,
-      checkpoint: 'move' as const,
-    })
-  ),
+  ...[
+    ...moveCheckpoints,
+    ...secondAbsenceCuts,
+    ...peerAbsenceCuts,
+    ...absenceSaves,
+    ...withdrawnAbsences,
+    ...installedMoveSaves,
+    ...secondAbsenceCuts.flatMap((cell) =>
+      (['ordinary peer delete', 'ordinary local delete'] as const).map((extra) => ({
+        ...cell,
+        extra,
+      }))
+    ),
+  ].map((cell) => ({
+    ...cell,
+    checkpoint: 'move' as const,
+  })),
 ]
 
 for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
@@ -182,9 +209,14 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
         lookup: (key) => lookupPublication(fs, other(), key),
         record: (tx, publication) => savePublication(fs, tx, publication),
       })
-      const peerPublications = extra?.includes('peer') ? port(() => peerState) : undefined
+      const peerPublications =
+        extra === 'ordinary peer delete'
+          ? { withEffectTurn, lookup: async () => ({ status: 'none' as const }) }
+          : extra?.includes('peer')
+            ? port(() => peerState)
+            : undefined
       const syncPeer = async () => {
-        if (!peerPublications) return
+        if (!peerPublications || extra === 'ordinary peer delete') return
         const peer = new SyncEngine({
           client: makeClient(),
           fs,
@@ -261,6 +293,12 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           })
           id = replacement.file_id
         }
+        if (extra?.startsWith('ordinary')) {
+          await fs.remove(path)
+          for (let round = 0; round < 3; round++) await engine.sync()
+          expect(sent.some((op) => op.op === 'delete' && op.file_id === id)).toBe(true)
+          return
+        }
         const interrupted =
           replacement ??
           (intent === 'create' || intent === 'rename'
@@ -278,10 +316,21 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
             mode === 'buffered' && op.path === target && op.effect.kind === 'write'
           const moving = op.path === path && op.effect.kind === 'move' && op.effect.to === target
           if (moving && beforeMove) crash()
-          if (bufferedInstall && intent !== 'installed update' && intent !== 'removal') crash()
+          if (
+            bufferedInstall &&
+            intent !== 'installed update' &&
+            intent !== 'removal' &&
+            !extra?.includes('recreate source')
+          )
+            crash()
           const applied = await conditional(op)
           if (applied && moving && checkpoint === 'move' && !extra?.startsWith('delete')) crash()
-          if (bufferedInstall && applied && intent === 'installed update') crash()
+          if (
+            bufferedInstall &&
+            applied &&
+            (intent === 'installed update' || extra?.includes('recreate source'))
+          )
+            crash()
           if (
             checkpoint === 'install' &&
             intent === 'rename' &&
@@ -304,7 +353,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
         const begin = fs.beginAtomicWrite.bind(fs)
         fs.beginAtomicWrite = async (...args) => {
           const stage = await begin(...args)
-          if (mode === 'streamed' && intent === 'installed update') {
+          if (
+            mode === 'streamed' &&
+            (intent === 'installed update' || extra?.includes('recreate source'))
+          ) {
             const install = stage.commit
             stage.commit = async (signal) => {
               await install(signal)
@@ -400,6 +452,23 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
             expect(recorded.receiptId).toBeUndefined()
             expect(recorded.sourceIdentity).toBe(await fs.fileIdentity(target))
           }
+          if (extra?.includes('recreate source')) {
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            await fs.writeAtomic(path, bytes(edited), scheduler.now())
+            peerState = peerState.reopen()
+            engine = open()
+            await engine.sync()
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            expect(await fs.read(path)).toEqual(bytes(edited))
+            expect(await state.getMeta(key)).toBeNull()
+            expect(fs.stages.size).toBe(0)
+            expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+            expect((await remote.manifest()).items.map((row) => row.path).sort()).toEqual([
+              path,
+              target,
+            ])
+            return
+          }
           if (intent === 'create') {
             expect(recorded.base).toBeNull()
             expect(await fs.stat(target)).toBeNull()
@@ -416,6 +485,14 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
           if (extra?.startsWith('delete')) {
             expect(recorded.moveCompleted).toBe(true)
             await fs.remove(target)
+            const tombstone = extra?.includes('tombstone')
+            if (tombstone)
+              await commit({ op: 'delete', file_id: id, base_version_id: interrupted.version_id })
+            const head =
+              extra?.includes('withdrawal') && !tombstone
+                ? await update(interrupted.version_id, 'latest')
+                : interrupted
+            if (extra?.includes('withdrawal')) withdrawn = interrupted.version_id
             peerState = peerState.reopen()
             await syncPeer()
             expect(sent.filter((op) => op.op === 'delete')).toEqual([])
@@ -486,14 +563,24 @@ for (const { intent, mode, event, local, checkpoint, large, extra } of cells) {
               recovery.secondPull?.held.filter((change) => change.op === 'delete') ?? []
             ).toEqual([])
             expect(sent.filter((op) => op.op === 'delete')).toEqual([])
-            expect(await fs.read(target)).toEqual(bytes(pending))
+            if (tombstone) {
+              expect((await remote.manifest()).items).toEqual([])
+              expect(await state.byFileId(id)).toBeNull()
+              expect(await fs.stat(path)).toBeNull()
+              expect(await fs.stat(target)).toBeNull()
+              expect(await state.getMeta(key)).toBeNull()
+              return
+            }
+            expect(await fs.read(target)).toEqual(
+              bytes(extra?.includes('withdrawal') ? 'latest' : pending)
+            )
             await syncPeer()
             await fs.remove(target)
             await engine.sync()
             expect(sent).toContainEqual({
               op: 'delete',
               file_id: id,
-              base_version_id: interrupted.version_id,
+              base_version_id: head.version_id,
             })
             expect(await state.getMeta(key)).toBeNull()
             expect(fs.stages.size).toBe(0)

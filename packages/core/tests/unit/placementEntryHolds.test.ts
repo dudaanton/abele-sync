@@ -118,6 +118,7 @@ const placerEffects = {
 const pendingEffects = {
   prepare: true,
   markMoveCompleted: true,
+  markWithdrawn: true,
   settled: true,
   clear: true,
   superseded: true,
@@ -134,7 +135,10 @@ const pendingEffects = {
   recoverCleanup: true,
   retain: true,
 } satisfies Record<
-  Exclude<keyof PendingPullWrites, 'refused' | 'matching' | 'authorizes' | 'stageId' | 'receiptId'>,
+  Exclude<
+    keyof PendingPullWrites,
+    'refused' | 'matching' | 'authorizes' | 'stageId' | 'receiptId' | 'withdrawnMove'
+  >,
   true
 >
 const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
@@ -146,6 +150,7 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   adoptExisting: (f) => f.placer.adoptExisting(f.change, f.entry),
   settled: (f) => f.placer.settled(f.change),
   edited: (f) => f.placer.edited(f.entry),
+  markWithdrawn: (f) => f.pending.markWithdrawn(f.change, f.entry),
   markMoveCompleted: (f) => f.pending.markMoveCompleted(f.change, f.entry),
   prepare: (f) => f.pending.prepare(f.change, f.entry, f.entry.path, null),
   pendingSettled: (f) =>
@@ -189,7 +194,7 @@ it.each(Object.keys(entries).flatMap((name) => [false, true].map((live) => ({ na
       name !== 'adoptExisting',
       live,
       name === 'finishRetirement' || name === 'recoverRetirement',
-      name === 'markMoveCompleted'
+      name === 'markMoveCompleted' || name === 'markWithdrawn'
     )
     expect(await f.placer.refusal(f.change, f.entry)).toBeTruthy()
     await entries[name]!(f)

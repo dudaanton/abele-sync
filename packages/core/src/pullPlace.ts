@@ -220,9 +220,6 @@ export class PullPlacer {
       unreceiptedMove &&
       pending.sourceIdentity !== undefined &&
       (await this.fs.fileIdentity?.(pending.target)) === pending.sourceIdentity
-    // A moved source recreated since the crash belongs to the user; do not remove it.
-    if (!moved && pending.from !== null && (await this.fs.stat(pending.from)) !== null)
-      return notWritten()
     const have = await this.fs.stat(pending.target)
     if (have === null) return notWritten()
     let installed = false
@@ -236,6 +233,14 @@ export class PullPlacer {
     } catch (error) {
       if (!stageMissing(error)) throw error
     }
+    // A moved source recreated since the crash belongs to the user; do not remove it.
+    if (
+      !installed &&
+      !moved &&
+      pending.from !== null &&
+      (await this.fs.stat(pending.from)) !== null
+    )
+      return notWritten()
     if (evidenceOnly && (!installed || have.size !== change.size)) return false
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
