@@ -1235,7 +1235,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             : 1);
           restart++
         ) {
-          if (!extra && (intent === 'eviction' || intent === 'removal')) {
+          if (!extra && intent === 'removal') {
             const client = makeClient(peerToken)
             await client.prepare(fs, state)
             await recoverRemovals(fs, state, { currentHead: client })
