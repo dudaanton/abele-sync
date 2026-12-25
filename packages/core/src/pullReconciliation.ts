@@ -9,6 +9,7 @@ export interface ReconciliationRecord {
   fileId: string
   paths: readonly string[]
   interruptedMove?: true
+  movedObject?: { target: string; identity: string }
   preservedCopies?: readonly string[]
   baseline: StateEntry | null
   incoming: { versionId: string; sha: string; size: number } | null

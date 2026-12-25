@@ -423,6 +423,11 @@ export async function recoverPendingPullWrites(
             ...(intent.from !== null || existing?.interruptedMove
               ? { interruptedMove: true as const }
               : {}),
+            ...(intent.from !== null && intent.sourceIdentity
+              ? { movedObject: { target: intent.target, identity: intent.sourceIdentity } }
+              : existing?.movedObject
+                ? { movedObject: existing.movedObject }
+                : {}),
             ...(existing?.preservedCopies ? { preservedCopies: existing.preservedCopies } : {}),
             baseline: intent.base,
             incoming:

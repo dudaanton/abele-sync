@@ -14,7 +14,7 @@ import {
   publishPeerSettlement,
 } from './peerPublications.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
-import { prepareCaptureCohort } from './removalRetention.js'
+import { prepareCaptureCohort, retainRemoval } from './removalRetention.js'
 import {
   placementLimit,
   placementState,
@@ -492,6 +492,41 @@ export class Puller {
           return false
         const identity = (await this.fs.fileIdentity?.(path)) ?? undefined
         const proof = await freshFingerprintFile(this.fs, path, this.hash, this.opts.signal)
+        if (
+          record.generation === generation &&
+          identity !== undefined &&
+          record.movedObject?.target === path &&
+          record.movedObject.identity === identity &&
+          record.baseline?.versionId === base?.versionId &&
+          record.baseline?.sha === proof.sha &&
+          record.baseline.size === proof.size &&
+          (row.sha !== proof.sha || row.size !== proof.size || caseKey(path) !== caseKey(row.path))
+        ) {
+          const retained = await retainRemoval(
+            this.fs,
+            {
+              path,
+              expected: { ...proof, identity, mtime: stat.mtime },
+              effect: { kind: 'remove' },
+              authorize: async () => {
+                checkCancellation(this.opts.signal)
+                this.assertClaim()
+                return (
+                  (await generationOf(this.state)) === generation &&
+                  (await reconciliationById(this.state, id))?.revision === revision &&
+                  (await currentHeadOwners(this.state)).get(id) === revision &&
+                  (await peerOwnershipAllowed(peers, this.state, [{ fileId: id }, { path }], {
+                    row: base,
+                  }))
+                )
+              },
+            },
+            { peerAware: !!peers }
+          )
+          if (!retained) return false
+          this.opts.log?.(`pull: retained obsolete moved bytes from ${path}`)
+          continue
+        }
         if (
           [record.baseline, record.incoming, row].some(
             (item) => item?.sha === proof.sha && item.size === proof.size

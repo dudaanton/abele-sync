@@ -1,3 +1,4 @@
+import { retentionSnapshot } from '../../src/removalRetention.js'
 import { expect, it } from 'vitest'
 import { GENERATION_KEY, reconcileGeneration } from '../../src/restoreGeneration.js'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
@@ -632,9 +633,12 @@ it('keeps a partial in-place stage owned across restart until cleanup', async ()
   })
 })
 
-it.each([false, true])(
-  'hands off an interrupted move without replay or undo (occupied: %s)',
-  async (occupied) => {
+it.each(['absent', 'edited', 'original', 'unproven'] as const)(
+  'hands off an interrupted move without replay or undo (%s)',
+  async (scenario) => {
+    const occupied = scenario !== 'absent'
+    const original = scenario === 'original'
+    const unproven = scenario === 'unproven'
     const f = await fixture()
     const source = 'old.bin'
     const target = f.change.path
@@ -649,8 +653,19 @@ it.each([false, true])(
       mtime: 1,
     }
     await f.state.put(base)
+    let sourceIdentity: string | undefined
+    if (original || unproven) {
+      await f.fs.writeAtomic(source, old, 1)
+      sourceIdentity = (await f.fs.fileIdentity?.(source)) ?? undefined
+      expect(sourceIdentity).toBeDefined()
+      if (original) await f.fs.move(source, target)
+      else {
+        await f.fs.remove(source)
+        await f.fs.writeAtomic(target, old, 1)
+      }
+    }
     if (occupied) {
-      await f.fs.writeAtomic(target, new Uint8Array([9]), 3)
+      if (!original && !unproven) await f.fs.writeAtomic(target, new Uint8Array([9]), 3)
       await f.fs.writeAtomic(source, new Uint8Array([8]), 4)
     }
     const move = { ...f.change, op: 'move' as const, prev_path: source }
@@ -661,7 +676,7 @@ it.each([false, true])(
       source,
       undefined,
       undefined,
-      undefined,
+      sourceIdentity,
       true
     )
     const before = await f.fs.stat(target)
@@ -707,7 +722,7 @@ it.each([false, true])(
     }
     const conditional = f.fs.conditionalFile!.bind(f.fs)
     let copy: string | undefined
-    if (occupied) {
+    if (scenario === 'edited') {
       f.fs.conditionalFile = async (op) => {
         const applied = await conditional(op)
         if (applied && op.effect.kind === 'move' && op.path === target) {
@@ -724,14 +739,30 @@ it.each([false, true])(
       })
       expect(await f.fs.read(copy!)).toEqual(new Uint8Array([9]))
     }
-    await pull(f.client, f.fs, f.state, opts)
+    const report = await pull(f.client, f.fs, f.state, opts)
+    if (unproven) {
+      expect(report.held).toMatchObject([{ file_id: base.fileId }])
+      expect(await f.fs.read(target)).toEqual(old)
+      expect(await retentionSnapshot(f.fs)).toEqual([])
+      expect(await lookupReconciliation([f.state], { path: target })).toMatchObject({
+        status: 'unresolved',
+      })
+      return
+    }
     expect(await f.fs.stat(source)).toBeNull()
     expect(await f.fs.read(target)).toEqual(f.bytes)
-    if (copy) {
-      expect(await f.fs.read(copy)).toEqual(new Uint8Array([9]))
+    if (copy || original) {
+      if (copy) expect(await f.fs.read(copy)).toEqual(new Uint8Array([9]))
       const bodies: number[][] = []
-      for await (const file of f.fs.list()) bodies.push([...(await f.fs.read(file.path))])
+      for await (const file of f.fs.list())
+        if (!file.path.startsWith('.abele-sync/')) bodies.push([...(await f.fs.read(file.path))])
       expect(bodies).toContainEqual([8])
+      if (original) {
+        expect(bodies).not.toContainEqual([1])
+        const [retained] = await retentionSnapshot(f.fs)
+        expect(retained?.path).toBe(target)
+        expect(await f.fs.read(retained!.victim)).toEqual(old)
+      }
     }
     expect(await lookupReconciliation([f.state], { path: target })).toEqual({ status: 'none' })
   }
