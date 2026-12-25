@@ -441,6 +441,10 @@ const shardCount = 32
 // (546 cells), with exact object evidence for intentional post-install removal.
 // Prepared move with content: 268 buffered cuts (1,608 cells) and 242 staged
 // cuts (1,452 cells), covering preservation at both names and placement.
+// Move with content after the source moved: 257 buffered cuts (1,542 cells)
+// and 260 staged cuts (1,560 cells), including retention of the moved object.
+// Installed move with content: 92 buffered cuts (552 cells) and 94 staged
+// cuts (564 cells), including adoption and cleanup after public placement.
 // The historical replay matrix still runs below.
 for (const [kind, mode, start] of [
   ['withdrawn move', 'buffered', 'moved'],
@@ -454,6 +458,10 @@ for (const [kind, mode, start] of [
   ['update', 'staged', 'installed'],
   ['move with content', 'buffered', 'prepared'],
   ['move with content', 'staged', 'prepared'],
+  ['move with content', 'buffered', 'moved'],
+  ['move with content', 'staged', 'moved'],
+  ['move with content', 'buffered', 'installed'],
+  ['move with content', 'staged', 'installed'],
 ] as const) {
   const scenario = `${kind} ${mode} ${start}`
   let baseline: Promise<string[]> | undefined
