@@ -461,18 +461,26 @@ export class V2EngineClient implements EngineClient {
       afterStateCommit(state, () => this.departed.delete(item.path))
     }
   }
-  async manifest(cursor: string | null, limit?: number, signal?: AbortSignal, pulse?: () => void) {
+  async manifest(
+    cursor: string | null,
+    limit?: number,
+    signal?: AbortSignal,
+    pulse?: () => void,
+    options?: { skipDirectoryEffects?: boolean }
+  ) {
     const page = await this.http.json(V2ManifestSchema, 'GET', '/v2/manifest', {
       query: { next: cursor, limit },
       signal,
     })
     const items: ManifestItem[] = []
-    const readback = page.items.some((item) => item.kind === 'directory')
-      ? await this.directories?.readback()
-      : undefined
+    const readback =
+      !options?.skipDirectoryEffects && page.items.some((item) => item.kind === 'directory')
+        ? await this.directories?.readback()
+        : undefined
     for (const item of page.items) {
       pulse?.()
       signal?.throwIfAborted()
+      if (options?.skipDirectoryEffects && item.kind === 'directory') continue
       const file = await this.fileItem(item, page.cursor, readback)
       if (file) items.push(file)
     }

@@ -1160,7 +1160,18 @@ export async function recoverRemovals(
         const generation = await generationOf(state)
         const client = policy.currentHead
         const head = (await client.state()).head_seq
-        const heads = await readCurrentHeads(client, new Set([base.fileId]), head, policy.signal)
+        // Recovery can already own the peer effect turn. Directory placement
+        // belongs to the ordinary pull, where it can acquire its own turn.
+        const heads = await readCurrentHeads(
+          client,
+          new Set([base.fileId]),
+          head,
+          policy.signal,
+          undefined,
+          {
+            skipDirectoryEffects: true,
+          }
+        )
         if (heads === null) continue
         if (!heads.has(base.fileId)) {
           const settled = await transact(state, async (tx) => {

@@ -186,6 +186,7 @@ const peerActions = [
   'delete',
   'depart',
   'protect capture',
+  'new directory',
 ] as const
 const peerCuts = {
   create: ['before install', 'after install'],
@@ -205,6 +206,10 @@ const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
     ].flatMap((cut) =>
       peerActions
         .filter((action) => action !== 'protect capture' || cut === 'after capture')
+        .filter(
+          (action) =>
+            action !== 'new directory' || (intent === 'removal' && cut === 'after capture')
+        )
         .map((action) => ({ mode, intent, cut, action }))
     )
   )
@@ -212,7 +217,7 @@ const peerCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
 // The 24 legacy absence/undo cells are replaced by 24 manifest-read and
 // head-recheck cells, with the same modes, paths and local mutations.
 // The crash after undo is replaced by one staged move crash after preservation.
-// Each mode also covers seven after-capture removal actions and thirteen
+// Each mode also covers eight after-capture removal actions and thirteen
 // eviction actions (six before capture and seven after capture).
 const recoveryCutCells = (['buffered', 'streamed'] as const).flatMap((mode) =>
   (['manifest read', 'head recheck'] as const).flatMap((boundary) =>
@@ -346,7 +351,23 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
         return client
       }
       let peerState = new DurableStateStore(scheduler)
-      const withEffectTurn = peerEffectQueue()
+      const queue = peerEffectQueue()
+      let inTurn = false
+      // Convert nested acquisition into a test failure instead of leaving stop waiting forever.
+      const withEffectTurn: PeerPublications['withEffectTurn'] =
+        peer?.action !== 'new directory'
+          ? queue
+          : async (work, signal) => {
+              if (inTurn) throw new Error('nested peer effect turn')
+              return queue(async () => {
+                inTurn = true
+                try {
+                  return await work()
+                } finally {
+                  inTurn = false
+                }
+              }, signal)
+            }
       const port = (other: () => DurableStateStore, connection = 'A'): PeerPublications => ({
         // B can read A's capture claim before or after bytes enter retention.
         ...(peer &&
@@ -750,7 +771,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             return
           }
 
-          if (peer.action !== 'nothing') {
+          if (peer.action === 'new directory') await commit({ op: 'mkdir', path: 'Arrived' })
+          else if (peer.action !== 'nothing') {
             const captureSupersededWhileStopped =
               intent === 'removal' &&
               peer.cut === 'after capture' &&
@@ -813,6 +835,11 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             expect(ledger).toMatchObject({ versionId: head.version_id, wirePath: head.path })
             expect(await fs.read(ledger!.path)).toEqual(new Uint8Array(await remote.content(id)))
           } else expect(ledger).toBeNull()
+          if (peer.action === 'new directory') {
+            const paths = []
+            for await (const directory of fs.listDirectories()) paths.push(directory.path)
+            expect(paths).toContain('Arrived')
+          }
           return
         }
         if (intent === 'removal' || intent === 'eviction') {

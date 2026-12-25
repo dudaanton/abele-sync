@@ -13,14 +13,15 @@ export async function readCurrentHeads(
   ids: ReadonlySet<string>,
   head: number,
   signal?: AbortSignal,
-  assertClaim?: () => void
+  assertClaim?: () => void,
+  options?: { skipDirectoryEffects?: boolean }
 ): Promise<Map<string, ManifestItem> | null> {
   const selected = new Map<string, ManifestItem>()
   const visited = new Set<string>()
   let cursor: string | null = null
   do {
     checkCancellation(signal)
-    const page = await client.manifest(cursor, MANIFEST_PAGE, signal, assertClaim)
+    const page = await client.manifest(cursor, MANIFEST_PAGE, signal, assertClaim, options)
     if (page.head_seq !== head || (page.next !== null && visited.has(page.next))) return null
     for (const item of page.items) if (ids.has(item.file_id)) selected.set(item.file_id, item)
     cursor = page.next

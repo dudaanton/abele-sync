@@ -41,7 +41,8 @@ export interface EngineClient {
     cursor: string | null,
     limit?: number,
     signal?: AbortSignal,
-    pulse?: () => void
+    pulse?: () => void,
+    options?: { skipDirectoryEffects?: boolean }
   ): Promise<ManifestResponse & { membershipPaths?: string[] }>
   /** Restore transport membership/content lookup caches from a durable manifest snapshot. */
   rememberManifest?(
