@@ -1514,6 +1514,11 @@ it(
   () => recoveryMutationStory(56),
   120_000
 )
+it(
+  'preserves a recreation moved by a peer with a stale baseline (seed 59)',
+  () => recoveryMutationStory(59),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

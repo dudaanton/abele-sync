@@ -1032,7 +1032,14 @@ export class Puller {
         // A tombstone can retire the unchanged tracked source. Elsewhere,
         // unproven bytes must stay visible before the restriction is released.
         const knownBytes = row
-          ? [record.baseline, record.interruptedMove ? record.incoming : null]
+          ? [
+              record.movedObject?.target === path &&
+              base &&
+              base.versionId !== record.baseline?.versionId
+                ? null
+                : record.baseline,
+              record.interruptedMove ? record.incoming : null,
+            ]
           : [path === base?.path ? record.baseline : null]
         if (
           !recreatedSource &&

@@ -21,7 +21,7 @@ import { runPeerRecovery } from './peerEffectQueue.js'
 import { pathOccupant } from './pathOccupant.js'
 import type { ScanFilter } from './scanner.js'
 import { transact } from './stateTransaction.js'
-import { generationOf } from './pullHistory.js'
+import { generationOf, olderPull, recordKnown } from './pullHistory.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
@@ -371,6 +371,7 @@ async function recoverPullWrites(
           continue
         }
         const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
+        let priorPeerBase: { entry: StateEntry; seq: number } | undefined
         if (!(await allowed())) {
           // A stopped peer's move can already have been completed by this
           // connection. A crash before publication leaves our receipt and
@@ -413,10 +414,33 @@ async function recoverPullWrites(
               continue
             }
           }
-          report.held.push(change)
-          continue
+          // A peer installed a newer source version before this ledger moved
+          // a different object. Import its baseline without adopting the move.
+          const proof = await peers?.lookup({ fileId })
+          if (
+            proof?.status === 'published' &&
+            proof.observed === null &&
+            proof.generation === (await generationOf(state)) &&
+            blocked?.status === 'none' &&
+            intent.moveCompleted &&
+            intent.seq !== undefined &&
+            proof.seq < intent.seq &&
+            entry?.path === intent.from &&
+            proof.entry.path === entry.path &&
+            proof.entry.versionId !== entry.versionId &&
+            proof.entry.sha === intent.sha &&
+            proof.entry.sha !== entry.sha &&
+            !(await olderPull(state, { file_id: fileId, seq: proof.seq }, entry)) &&
+            intent.sourceIdentity !== undefined &&
+            (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity
+          ) {
+            priorPeerBase = proof
+          } else {
+            report.held.push(change)
+            continue
+          }
         }
-        if (await placer.adopt(change, entry, true)) {
+        if (!priorPeerBase && (await placer.adopt(change, entry, true))) {
           await placer.pending.flushCleanup()
           await transact(state, clearRetries)
           continue
@@ -438,6 +462,21 @@ async function recoverPullWrites(
           )
             return false
           const generation = await generationOf(tx)
+          if (priorPeerBase) {
+            const current = await tx.byFileId(fileId)
+            if (current?.path !== entry?.path || current?.versionId !== entry?.versionId)
+              return false
+            await tx.put(priorPeerBase.entry)
+            await recordKnown(
+              tx,
+              {
+                file_id: fileId,
+                seq: priorPeerBase.seq,
+                version_id: priorPeerBase.entry.versionId,
+              },
+              generation
+            )
+          }
           const revision = existing?.revision ?? crypto.randomUUID()
           await writeReconciliation(tx, fileId, {
             schema: 1,
