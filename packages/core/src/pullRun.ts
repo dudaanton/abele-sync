@@ -280,6 +280,7 @@ export class Puller {
   private latestSnapshot = false
   private currentHeadPlacement = false
   private validatePreparedHead?: () => Promise<boolean>
+  private validatePreparedAuthority?: (fileId: string) => Promise<boolean>
   private peerCapturePlacement: {
     fileId: string
     revision: string
@@ -913,6 +914,11 @@ export class Puller {
     }
     if (items.length) await this.client.rememberManifest?.(items)
     this.currentHeadPlacement = true
+    const invalidateHead = () => {
+      this.report.currentHeadUnavailable = true
+      this.report.currentHeadAbsent = undefined
+      return false
+    }
     this.validatePreparedHead = async () => {
       if (this.report.currentHeadUnavailable) return false
       if (
@@ -920,9 +926,20 @@ export class Puller {
         (await generationOf(this.state)) === generation
       )
         return true
-      this.report.currentHeadUnavailable = true
-      this.report.currentHeadAbsent = undefined
-      return false
+      return invalidateHead()
+    }
+    this.validatePreparedAuthority = async (id) => {
+      if (this.report.currentHeadUnavailable) return false
+      if ((await generationOf(this.state)) !== generation) return invalidateHead()
+      const expected = this.recoveryOwners.get(id)
+      const owners = await currentHeadOwners(this.state)
+      if (
+        owners.get(id) !== expected ||
+        (expected !== undefined &&
+          (await reconciliationById(this.state, id))?.revision !== expected)
+      )
+        return invalidateHead()
+      return true
     }
     try {
       if (changes.length) await this.page(changes)
@@ -962,6 +979,7 @@ export class Puller {
     } finally {
       this.currentHeadPlacement = false
       this.validatePreparedHead = undefined
+      this.validatePreparedAuthority = undefined
     }
   }
 
@@ -2163,7 +2181,12 @@ export class Puller {
               this.client,
               this.fs,
               this.state,
-              { ...this.opts, signal, validatePreparedHead: this.validatePreparedHead },
+              {
+                ...this.opts,
+                signal,
+                validatePreparedHead: this.validatePreparedHead,
+                validatePreparedAuthority: this.validatePreparedAuthority,
+              },
               this.hash,
               true,
               () => settle(serial),

@@ -105,6 +105,7 @@ export class PullPlacer {
     > & {
       peerPublications?: PeerPublicationAccess
       validatePreparedHead?: () => Promise<boolean>
+      validatePreparedAuthority?: (fileId: string) => Promise<boolean>
     },
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly sequenceKnown = true,
@@ -976,6 +977,7 @@ export class PullPlacer {
     if (entry !== null && (await this.edited(entry, target))) return false
 
     const install = async () => {
+      if ((await this.opts.validatePreparedAuthority?.(change.file_id)) === false) return false
       if (useTurn) {
         if (
           !(await peerAuthority?.()) ||
@@ -1419,6 +1421,7 @@ export class PullPlacer {
         if (privateStage && entry !== null && (await this.edited(entry, target))) return false
         await this.settlement()
         const installed = await withTurn(async () => {
+          if ((await this.opts.validatePreparedAuthority?.(change.file_id)) === false) return false
           try {
             await beforeCommit()
             await stage.commit()
@@ -1471,6 +1474,7 @@ export class PullPlacer {
         return installed
       }
       if (validatePreparedHead) {
+        if ((await this.opts.validatePreparedAuthority?.(change.file_id)) === false) return false
         await beforeCommit()
         await stage.commit(this.opts.signal)
       } else

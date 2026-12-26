@@ -940,56 +940,71 @@ it('preserves a replaced object even when its bytes match the verified head', as
   expect(await f.fs.read(`file (Conflicted copy local ${f.sha.slice(0, 16)}).bin`)).toEqual(f.bytes)
 })
 
-it('keeps recovery pending when the scoped head advances during a streamed download', async () => {
-  const f = await fixture()
-  const fs = new MemoryStreamingFS(new SimScheduler(1))
-  await f.state.setCursor(5)
-  await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path })
-  let head = 5
-  let inTurn = false
-  Object.assign(f.client, {
-    changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
-    state: async () => {
-      expect(inTurn).toBe(false)
-      return { head_seq: head }
-    },
-    manifest: async () => ({ items: [f.change], next: null, head_seq: 5 }),
-    openVersion: async () => ({
-      size: f.bytes.length,
-      read: async () => {
+it.each(['head', 'generation', 'revision'] as const)(
+  'keeps streamed recovery pending when the %s changes before publication',
+  async (change) => {
+    const f = await fixture()
+    const fs = new MemoryStreamingFS(new SimScheduler(1))
+    await f.state.setCursor(5)
+    await seedCurrentHeadHandoff(f.state, { [f.change.file_id]: f.change.path })
+    let head = 5
+    let inTurn = false
+    let downloaded = false
+    Object.assign(f.client, {
+      changes: async () => ({ items: [], next_since: 5, head_seq: 5 }),
+      state: async () => {
         expect(inTurn).toBe(false)
-        head = 6
-        return f.bytes
+        return { head_seq: head }
       },
-      assertUnchanged: async () => {},
-      close: async () => {},
-    }),
-  })
-  const withTurn = peerEffectQueue()
-  const report = await pull(f.client, fs, f.state, {
-    expected: new ExpectedWrites(),
-    dirty: new Set(),
-    prefetchBytes: 0,
-    filter: { excluded: () => false },
-    peerPublications: {
-      lookup: async () => ({ status: 'none' as const }),
-      withEffectTurn: (work, signal) =>
-        withTurn(async () => {
-          inTurn = true
-          try {
-            return await work()
-          } finally {
-            inTurn = false
-          }
-        }, signal),
-    },
-  })
-  expect(report.currentHeadUnavailable).toBe(true)
-  expect(await fs.stat(f.change.path)).toBeNull()
-  expect(await lookupReconciliation([f.state], { fileId: f.change.file_id })).toMatchObject({
-    status: 'unresolved',
-  })
-})
+      manifest: async () => ({ items: [f.change], next: null, head_seq: 5 }),
+      openVersion: async () => ({
+        size: f.bytes.length,
+        read: async () => {
+          expect(inTurn).toBe(false)
+          downloaded = true
+          if (change === 'head') head = 6
+          return f.bytes
+        },
+        assertUnchanged: async () => {},
+        close: async () => {},
+      }),
+    })
+    const withTurn = peerEffectQueue()
+    const report = await pull(f.client, fs, f.state, {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      prefetchBytes: 0,
+      filter: { excluded: () => false },
+      peerPublications: {
+        lookup: async () => ({ status: 'none' as const }),
+        withEffectTurn: (work, signal) =>
+          withTurn(async () => {
+            inTurn = true
+            try {
+              if (downloaded && change === 'generation')
+                await f.state.setMeta(GENERATION_KEY, 'new-generation')
+              if (downloaded && change === 'revision') {
+                const record = (await reconciliationById(f.state, f.change.file_id))!
+                await writeReconciliation(f.state, record.fileId, {
+                  ...record,
+                  revision: 'new-revision',
+                })
+                await saveCurrentHeadOwners(f.state, new Map([[record.fileId, 'new-revision']]))
+              }
+              return await work()
+            } finally {
+              inTurn = false
+            }
+          }, signal),
+      },
+    })
+    expect(report.currentHeadUnavailable).toBe(true)
+    expect(await fs.stat(f.change.path)).toBeNull()
+    expect(await lookupReconciliation([f.state], { fileId: f.change.file_id })).toMatchObject({
+      status: 'unresolved',
+    })
+  }
+)
 
 it('preserves an edited move destination before retiring an absent head without a tombstone', async () => {
   const f = await fixture()
