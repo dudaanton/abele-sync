@@ -1830,6 +1830,11 @@ it.each([744, 2058])(
   (seed) => recoveryMutationStory(seed),
   120_000
 )
+it(
+  'restarts placement when an interrupted stage cannot prove ownership of a case alias',
+  () => recoveryMutationStory(728),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
