@@ -491,7 +491,15 @@ export class PendingPullWrites {
    * metadata index works even on hosts without metadata enumeration. */
   async recoverCleanup(reloaded = true): Promise<void> {
     const records: Array<{ key: string; pending: PendingPullWrite; next: string | null }> = []
-    for await (const row of this.cleanupRecords(this.state)) records.push(row)
+    for await (const row of this.cleanupRecords(this.state)) {
+      if (
+        this.cleanups
+          .get(row.pending.fileId)
+          ?.some((known) => known.key === row.key && known.acknowledged && known.done)
+      )
+        continue
+      records.push(row)
+    }
     if (!reloaded && records.length) {
       // Direct pull can run inside a caller's transaction. A read alone is
       // not a reload acknowledgement: certify this exact chain in a commit.
@@ -835,7 +843,8 @@ export class PendingPullWrites {
   async retireDecisions(
     changes: readonly Pick<ChangeItem, 'file_id' | 'version_id'>[],
     replacement?: Filed,
-    replacementRevision?: string | null
+    replacementRevision?: string | null,
+    settle?: (tx: StateStore) => Promise<void>
   ): Promise<DecisionRetirement> {
     const result: DecisionRetirement = { held: [] }
     if (!this.state.getMeta || !this.state.setMeta) return result
@@ -858,6 +867,7 @@ export class PendingPullWrites {
         )
           throw new EngineError('conflict', 'deferred decision revision changed')
         const pending = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
+        await settle?.(tx)
         for (const change of ended) await pending.prepareRetirement(change)
         const filed = parse(await tx.getMeta!(DEFERRED_KEY))
         const gone = new Set(ended.map(identity))

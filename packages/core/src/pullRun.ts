@@ -390,6 +390,7 @@ export class Puller {
       await transact(this.state, (tx) => this.refused.persist(cursor, cursor > 0, tx))
     })
     this.syncHeld()
+    await this.placer.pending.recoverCleanup(false)
     await this.placer.pending.flushCleanup()
   }
 

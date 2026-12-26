@@ -401,6 +401,76 @@ async function recoverPullWrites(
         }
         continue
       }
+      // A refused stage did not grant authority over the surviving names.
+      // Without a fetcher, retire it only once the old baseline is accounted for.
+      if (
+        !client &&
+        !peers &&
+        intent.stageId &&
+        intent.moveCompleted &&
+        intent.heldOrder === undefined &&
+        intent.sha !== null &&
+        intent.size !== null &&
+        intent.from !== null &&
+        intent.sourceIdentity !== undefined &&
+        entry?.path === intent.from &&
+        entry.versionId === intent.base?.versionId &&
+        !opts.filter?.excluded(intent.wirePath, intent.size!)
+      ) {
+        const source = await fs.stat(intent.from)
+        const target = await fs.stat(intent.target)
+        if (target && (source === null || source.size === entry.size)) {
+          const at = source === null ? intent.target : intent.from
+          const proof = await proveMoveTarget(fs, at, null, entry, opts.signal)
+          const ownsMovedBase =
+            source !== null || (await fs.fileIdentity?.(at)) === intent.sourceIdentity
+          const targetIsIncoming =
+            source !== null &&
+            (
+              await proveMoveTarget(
+                fs,
+                intent.target,
+                { sha: intent.sha, size: intent.size },
+                null,
+                opts.signal
+              )
+            ).sha === intent.sha
+          if (
+            proof.sha === entry.sha &&
+            proof.size === entry.size &&
+            ownsMovedBase &&
+            !targetIsIncoming
+          ) {
+            const retired = await placer.pending.retireDecisions(
+              [change],
+              undefined,
+              undefined,
+              async (tx) => {
+                if (
+                  (await tx.getMeta?.(owner)) !== raw ||
+                  (await tx.byFileId(fileId))?.versionId !== entry.versionId ||
+                  (await overlaps(tx)) ||
+                  (await journalRecoveryRestrictions(tx))(fileId, protectedPaths)
+                )
+                  throw new ExternalStateError('recovery-required')
+                if (source !== null) return
+                if (
+                  (await fs.stat(intent.from!)) !== null ||
+                  (await fs.fileIdentity?.(intent.target)) !== intent.sourceIdentity ||
+                  (await pathOccupant(fs, tx, intent.target, fileId)) !== null
+                )
+                  throw new ExternalStateError('recovery-required')
+                await tx.delete(entry.path)
+                await tx.put({ ...entry, path: intent.target, wirePath: intent.wirePath })
+              }
+            )
+            if (!retired.held.length) {
+              await transact(state, clearRetries)
+              continue
+            }
+          }
+        }
+      }
       if (connection !== null || intent.rollback) {
         if (
           intent.heldOrder !== undefined ||
