@@ -212,7 +212,7 @@ export class VerdictPlanner {
         // Binary races can keep the submitted edit only in version history.
         // Publish a visible copy before installing the winning head.
         if (
-          op.op === 'modify' &&
+          (op.op === 'modify' || (op.op === 'create' && op.prefer === undefined)) &&
           result.status === 'merged' &&
           kindOf(result.path, '') !== 'note' &&
           incoming !== op.sha
