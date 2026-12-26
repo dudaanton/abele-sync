@@ -1233,7 +1233,19 @@ export class V2EngineClient implements EngineClient {
         await releaseReconciliation(tx, event.file_id, uninstalled.revision)
       } else if (recreated && !(await recreatedAfterCapture(tx))) return false
       if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
+      // A folder departure without any local ownership evidence cannot
+      // reserve the vacated name against an independent local create.
+      const untrackedFolderPath =
+        base === null &&
+        !peers &&
+        !retain &&
+        this.connectionInfo?.scope.kind === 'folder' &&
+        !(await this.directories?.knows(event.file_id)) &&
+        !(await reconciliationById(tx, event.file_id)) &&
+        (await tx.getMeta?.(pullHistoryKey(event.file_id))) == null &&
+        (await tx.getMeta?.(`pull-write:${event.file_id}`)) == null
       const keepLocal =
+        untrackedFolderPath ||
         recreated ||
         (recreatedSource &&
           base !== null &&

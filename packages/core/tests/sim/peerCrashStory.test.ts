@@ -1788,8 +1788,13 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
   }
 }
 
+it(
+  'publishes a local file at a departed name that was never tracked (seed 5256)',
+  () => recoveryMutationStory(5256),
+  120_000
+)
 // BUG: A recreated local edit remains visible but is never published after departure.
-it.fails.each([5256, 5611])(
+it.fails.each([5611])(
   "publishes the independent edit after a scoped departure (seed %i)",
   (seed) => recoveryMutationStory(seed),
   120_000
