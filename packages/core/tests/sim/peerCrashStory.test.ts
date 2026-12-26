@@ -1218,10 +1218,11 @@ it.each(reviewShards)(
 async function matchesTrackedRecreation(
   path: string,
   content: Uint8Array,
-  baseline: { path: string; size: number | null; sha: string | null }
+  baseline: { path: string; size: number | null; sha: string | null },
+  pathKey: (path: string) => string = (path) => path
 ): Promise<boolean> {
   return (
-    path === baseline.path &&
+    pathKey(path) === pathKey(baseline.path) &&
     content.length === baseline.size &&
     (await sha256(content)) === baseline.sha
   )
@@ -1239,6 +1240,11 @@ it('keeps a differing byte subject to the visible-edit oracle', async () => {
   expect(await matchesTrackedRecreation(baseline.path, tracked, baseline)).toBe(true)
   expect(await matchesTrackedRecreation(baseline.path, edited, baseline)).toBe(false)
   expect(await matchesTrackedRecreation('vacated.bin', tracked, baseline)).toBe(false)
+  const fs = MemoryStreamingFS.caseInsensitive(new SimScheduler(1))
+  const pathKey = fs.pathKey.bind(fs)
+  expect(await matchesTrackedRecreation('name.bin', tracked, baseline, pathKey)).toBe(true)
+  expect(await matchesTrackedRecreation('name.bin', edited, baseline, pathKey)).toBe(false)
+  expect(await matchesTrackedRecreation('vacated.bin', tracked, baseline, pathKey)).toBe(false)
   expect(() => expectVisibleEdit([tracked], edited)).toThrow()
   const pending = { ...baseline, path: 'pending.bin' }
   expect(await matchesTrackedRecreation(pending.path, tracked, pending)).toBe(true)
@@ -1655,14 +1661,16 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const recreatedIdentity = originalIdentities.size ? await fs.fileIdentity(path) : null
       const provenReplacement =
         recreatedIdentity !== null && !originalIdentities.has(recreatedIdentity)
+      // The host can resolve two spellings to the same tracked name.
+      // Digest and size must still match, and durable identity evidence wins.
       restoredBase =
         local === 'recreate' &&
         !originalAlreadyCaptured &&
         !originalAtMoveTarget &&
         (trackedBefore === null ||
-          (trackedBefore.path === path &&
-            trackedBefore.sha === first.sha &&
-            trackedBefore.size === first.size)) &&
+          (trackedBefore.sha === first.sha &&
+            trackedBefore.size === first.size &&
+            (await matchesTrackedRecreation(path, written, trackedBefore, fs.pathKey.bind(fs))))) &&
         !provenReplacement &&
         (exactPendingCreate ||
           trackedBefore !== null ||
@@ -1992,6 +2000,11 @@ it(
 it(
   'keeps the locally renamed file when the server identity was deleted (seed 7106)',
   () => recoveryMutationStory(7106),
+  120_000
+)
+it(
+  'follows a tracked recreation through a case-alias departure (seed 7778)',
+  () => recoveryMutationStory(7778),
   120_000
 )
 it(
