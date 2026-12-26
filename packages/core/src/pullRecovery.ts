@@ -545,7 +545,8 @@ async function recoverPullWrites(
               intent.size <= EAGER_READ_CAP &&
               kindOf(intent.from, '') === 'attachment' &&
               kindOf(intent.wirePath, '') === 'attachment' &&
-              (await fs.stat(intent.target)) === null)) &&
+              (caseKey(intent.from) !== caseKey(intent.target) ||
+                (await fs.stat(intent.target)) === null))) &&
         !opts.filter?.excluded(intent.wirePath, intent.size) &&
         !(await readStaged(state)).some((decision) => decision.file_id === fileId)
       ) {
@@ -560,7 +561,8 @@ async function recoverPullWrites(
             }
           }
         }
-        const target = (await fs.stat(intent.target))
+        const targetStat = await fs.stat(intent.target)
+        const target = targetStat
           ? await proveMoveTarget(fs, intent.target, null, entry, opts.signal)
           : null
         const source = onePhysicalName
@@ -572,14 +574,15 @@ async function recoverPullWrites(
         const targetIsBase = target?.sha === entry.sha && target.size === entry.size
         const distinctAlias = !onePhysicalName && caseKey(intent.from) === caseKey(intent.target)
         const fetched = new Map<string, Uint8Array>()
-        let recoverEmptyBufferedTarget = !intent.stageId && !onePhysicalName && !target
-        if (recoverEmptyBufferedTarget) {
+        let recoverBufferedTarget =
+          !intent.stageId && !onePhysicalName && (!target || (targetIsBase && !distinctAlias))
+        if (recoverBufferedTarget) {
           const incoming = await client.getBlob(intent.sha).catch((error: unknown) => {
             if (error instanceof AbeleError && error.code === 'not_found') return null
             throw error
           })
           if (incoming === null) {
-            recoverEmptyBufferedTarget = false
+            recoverBufferedTarget = false
           } else {
             if (incoming.length !== intent.size || (await sha256(incoming)) !== intent.sha) {
               report.held.push(change)
@@ -587,6 +590,7 @@ async function recoverPullWrites(
             }
             fetched.set(intent.sha, incoming)
             if (
+              !target &&
               sourceIsBase &&
               (!fs.fileIdentity ||
                 (intent.sourceIdentity !== undefined &&
@@ -617,7 +621,7 @@ async function recoverPullWrites(
             continue
           }
         } else if (
-          recoverEmptyBufferedTarget ||
+          recoverBufferedTarget ||
           (onePhysicalName && actualTarget && targetIsBase) ||
           (distinctAlias && source !== null && !sourceIsBase && targetIsBase) ||
           (!!intent.stageId &&
@@ -630,7 +634,14 @@ async function recoverPullWrites(
           // The baseline at the destination can keep its stage. An empty
           // destination needs fresh placement authority and no source effect.
           const moved = targetIsBase
-            ? { ...entry, path: intent.target, wirePath: intent.wirePath }
+            ? {
+                ...entry,
+                path: intent.target,
+                wirePath: intent.wirePath,
+                ...(recoverBufferedTarget && targetStat
+                  ? { mtime: targetStat.mtime, ctime: undefined }
+                  : {}),
+              }
             : null
           if (
             !moved &&
@@ -655,9 +666,9 @@ async function recoverPullWrites(
             )
               return false
             const writes = new PendingPullWrites(tx, fs, intent.seq !== undefined, client)
-            // The old stage expected a baseline object. At an empty target,
-            // transfer ownership to the normal cleanup chain before replacing it.
-            if (!moved)
+            // Transfer superseded artifacts to the cleanup chain unless
+            // the rebound destination can resume the same private stage.
+            if (!moved || recoverBufferedTarget)
               await tx.setMeta!(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
             await writes.prepare(
               change,
@@ -675,7 +686,7 @@ async function recoverPullWrites(
             if ((await placer.place(change, intent.sha, moved, fetched, new Map())) !== true)
               report.held.push(change)
             else {
-              if (!moved) await placer.pending.recoverCleanup(false)
+              if (!moved || recoverBufferedTarget) await placer.pending.recoverCleanup(false)
               await placer.pending.flushCleanup()
               await transact(state, clearRetries)
             }
