@@ -332,9 +332,14 @@ export class PullPlacer {
       return false
     if (!newest && entry !== null && (await this.edited(entry, target))) return false
     const from = entry === null || entry.path === target ? null : entry.path
-    if (from !== null && (await this.fs.stat(from)) !== null) return false
+    const caseAlias =
+      newest &&
+      from !== null &&
+      this.fs.pathKey !== undefined &&
+      this.fs.pathKey(from) === this.fs.pathKey(target)
+    if (from !== null && !caseAlias && (await this.fs.stat(from)) !== null) return false
     const before = await this.fs.stat(target)
-    if (before === null) return false
+    if (before === null || (caseAlias && normalisePath(before.path) !== change.path)) return false
     const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
     if (this.opts.peerPublications && occupant && occupant.fileId !== change.file_id) return 'held'
     if (
@@ -356,10 +361,14 @@ export class PullPlacer {
     )
       return false
     const after = await this.fs.stat(target)
-    if (!sameStat(before, after)) return false
+    if (
+      !sameStat(before, after) ||
+      (caseAlias && (after?.path !== before.path || !sameIndexedStat(before, after)))
+    )
+      return false
     // Absence observed before hashing is not authority to retire the old row:
     // a save can recreate the source while that observation is returning.
-    if (from !== null && (await this.fs.stat(from)) !== null) {
+    if (from !== null && !caseAlias && (await this.fs.stat(from)) !== null) {
       await this.state.setMeta?.(
         sourceRecreationKey(entry!.fileId),
         JSON.stringify({ base: entry, target })

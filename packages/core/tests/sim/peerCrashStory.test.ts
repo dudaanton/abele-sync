@@ -1798,8 +1798,7 @@ it(
   () => recoveryMutationStory(5611),
   120_000
 )
-// BUG: An interrupted case rename stays held after a confirmed local delete.
-it.fails(
+it(
   "settles the remote update after a confirmed delete at a case alias (seed 5090)",
   () => recoveryMutationStory(5090),
   120_000
