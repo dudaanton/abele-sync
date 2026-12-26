@@ -1130,7 +1130,7 @@ it.each(reviewShards)(
   120_000
 )
 
-async function recoveryMutationStory(seed: number, pushCacheCut = false) {
+async function recoveryMutationStory(seed: number, pushCacheCut = false, expectRestore = false) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
   const effect = pick(['create', 'update', 'move', 'case rename', 'remove', 'depart'])
@@ -1165,6 +1165,14 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
   const cuts: string[] = []
   const networkInsideTurn: string[] = []
   const restoredHolds: { fileId: string; path: string }[] = []
+  let recreationBefore:
+    | {
+        sha: string | null
+        mtime: number | null
+        identity: string | null
+        otherName: boolean
+      }
+    | undefined
   const stageSaves = new Set([
     ...diskSaves,
     'beginAtomicWrite',
@@ -1368,14 +1376,46 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     )
     const diskPath = (await fs.stat(target)) ? target : source
     let written: Uint8Array | undefined
+    let restoredBase = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
       const path = local === 'recreate' ? source : diskPath
       const value = local === 'recreate' && pick([true, false]) ? 'original content' : 'person edit'
       written = bytes(value)
+      if (local === 'recreate') {
+        const present = fs.snapshot()
+        const previous = present.get(path)
+        recreationBefore = {
+          sha: previous ? await sha256(previous) : null,
+          mtime: (await fs.stat(path))?.mtime ?? null,
+          identity: identity ? await fs.fileIdentity(path) : null,
+          otherName:
+            target !== source &&
+            (present.has(target) || (diskPath !== source && present.has(diskPath))),
+        }
+      }
       if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
       else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
+      if (recreationBefore) {
+        const after = await fs.stat(path)
+        const priorWasBase =
+          recreationBefore.sha === first.sha && recreationBefore.mtime === first.mtime
+        // A crash before ledger settlement can leave an in-place update on
+        // disk while the original version remains the tracked base.
+        const priorWasInPlaceUpdate =
+          effect === 'update' &&
+          recreationBefore.sha === current.sha &&
+          recreationBefore.mtime === current.mtime &&
+          (await ledgers[0]!.byFileId(first.file_id))?.versionId === first.version_id
+        restoredBase =
+          !identity &&
+          !recreationBefore.otherName &&
+          (priorWasBase || priorWasInPlaceUpdate) &&
+          after?.mtime === first.mtime &&
+          after.size === first.size &&
+          (await sha256(written)) === first.sha
+      }
     } else if (local === 'delete' && (await fs.stat(diskPath))) {
       await fs.remove(diskPath)
       userDeleted = true
@@ -1421,7 +1461,9 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     const head = await scopedRemote.manifest()
     const excluded = (path: string) =>
       settings.excludedFolders.some((dir) => path.startsWith(dir + '/'))
-    const live = head.items.filter((row) => row.kind !== 'directory' && !excluded(row.path))
+    const live = head.items
+      .filter((row) => row.kind !== 'directory')
+      .filter((row) => !excluded(row.path))
     for (const state of ledgers) {
       expect(await currentHeadOwners(state)).toEqual(new Map())
       expect(await lookupReconciliation([state], { fileId: first.file_id })).toEqual({
@@ -1490,6 +1532,24 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       expect(await fs.read(renamed.path)).toEqual(
         new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))
       )
+    } else if (written && restoredBase) {
+      expect(new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))).toEqual(
+        written
+      )
+      expect(live.filter((row) => row.sha === writtenSha && row.file_id !== first.file_id)).toEqual(
+        []
+      )
+      const visibleBasePaths: string[] = []
+      for (const [path, content] of fs.snapshot()) {
+        if (!path.startsWith('.abele-sync/') && (await sha256(content)) === writtenSha)
+          visibleBasePaths.push(path)
+      }
+      expect(visibleBasePaths.sort()).toEqual(
+        live
+          .filter((row) => row.sha === writtenSha)
+          .map((row) => row.path)
+          .sort()
+      )
     } else if (written) {
       const visible = [...fs.snapshot()]
         .filter(([name]) => !name.startsWith('.abele-sync/'))
@@ -1503,6 +1563,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       if (
         local === 'recreate' &&
         effect === 'move' &&
+        (recreationBefore?.sha === null || recreationBefore?.otherName) &&
         !live.some((row) => row.path === source && row.file_id === first.file_id)
       ) {
         expect(
@@ -1514,7 +1575,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         ).toContainEqual(written)
       }
     }
-    return restoredHolds
+    if (expectRestore) expect(restoredHolds).not.toHaveLength(0)
   } catch (cause) {
     throw new Error(
       JSON.stringify({
@@ -1524,6 +1585,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         sent,
         acceptedMoves,
         restoredHolds,
+        recreationBefore,
         networkInsideTurn,
         disk: await fs.traceSnapshot(),
       }),
@@ -1539,11 +1601,14 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it.each([165, 334, 209])(
+  'checks recreation against the observed pre-mutation disk (seed %i)',
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
 it.each([425, 985, 390])(
   'restores an inferred deletion held for review (seed %i)',
-  async (seed) => {
-    expect(await recoveryMutationStory(seed)).not.toHaveLength(0)
-  },
+  (seed) => recoveryMutationStory(seed, false, true),
   120_000
 )
 it(
