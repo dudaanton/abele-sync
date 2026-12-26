@@ -455,6 +455,7 @@ export class Puller {
       await this.state.setMeta?.('pull-rewind-frontier', null)
     const selected = new Set(this.recoveryOwners.keys())
     for (const change of this.heldFiles.values()) {
+      if (await this.reserveDisplacedSource(change)) selected.add(change.file_id)
       if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
       if (await this.peerMoveInstallation(change)) selected.add(change.file_id)
       if (await this.adoptedMoveRevision(change.file_id)) selected.add(change.file_id)
@@ -468,6 +469,74 @@ export class Puller {
     if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
     await this.placer.pending.flushCleanup()
+  }
+
+  /** Feed evidence can explain a missing source even without a local write intent. */
+  private async reserveDisplacedSource(change: ChangeItem): Promise<boolean> {
+    const peers = this.opts.peerPublications
+    if (
+      !peers?.withEffectTurn ||
+      !peers.reconciliationOwner ||
+      !this.opts.protectMissing ||
+      this.recoveryOwners.has(change.file_id) ||
+      change.sha === null ||
+      change.size === null
+    )
+      return false
+    const { file_id: id, path: target, sha, size } = change
+    const generation = await generationOf(this.state)
+    const revision = await peers.withEffectTurn(
+      () =>
+        transact(this.state, async (tx) => {
+          const base = await tx.byFileId(id)
+          if (
+            !base ||
+            base.wirePath === target ||
+            (await generationOf(tx)) !== generation ||
+            (await olderPull(tx, change, base)) ||
+            (await tx.getJournal()) ||
+            (await tx.getMeta?.(`pull-write:${id}`)) != null ||
+            (await reconciliationById(tx, id)) ||
+            this.defers(target) ||
+            this.defers(base.wirePath) ||
+            this.opts.filter.excluded(target, size) ||
+            this.opts.filter.excluded(base.wirePath, base.size) ||
+            hostPathRefusal(this.fs, target) ||
+            (await placementRefusal(this.client, tx, change, base))
+          )
+            return null
+          for (const path of [base.path, target])
+            if ((await reconciliationByPath(tx, path)).length) return null
+          if (
+            !(await peerPullAllowed(peers, tx, change, base)) ||
+            (await this.fs.stat(base.path)) !== null ||
+            (await this.fs.stat(target)) === null
+          )
+            return null
+          this.assertClaim()
+          const revision = crypto.randomUUID()
+          await writeReconciliation(tx, id, {
+            schema: 1,
+            connection: peers.reconciliationOwner!,
+            generation,
+            revision,
+            fileId: id,
+            paths: [target, base.path],
+            interruptedMove: true,
+            baseline: base,
+            incoming: { versionId: change.version_id, sha, size },
+            artifacts: [],
+          })
+          const owners = await currentHeadOwners(tx)
+          owners.set(id, revision)
+          await saveCurrentHeadOwners(tx, owners)
+          return revision
+        }),
+      this.opts.signal
+    )
+    if (!revision) return false
+    this.recoveryOwners.set(id, revision)
+    return true
   }
 
   private async peerMoveInstallation(change: ChangeItem, generation?: string | null) {

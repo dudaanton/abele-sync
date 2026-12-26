@@ -1490,6 +1490,11 @@ const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
 it(
+  'preserves an edited peer move destination without inferring a source deletion (seed 990)',
+  () => recoveryMutationStory(990),
+  120_000
+)
+it(
   'preserves the offline edit in the mixed recovery story (seed 2061)',
   () => recoveryMutationStory(2061),
   120_000
