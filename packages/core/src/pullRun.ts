@@ -1171,6 +1171,64 @@ export class Puller {
           )
             continue
         }
+        const alias = record.paths[1]
+        if (
+          !peers &&
+          !base &&
+          !record.baseline &&
+          record.interruptedMove &&
+          row?.kind === 'attachment' &&
+          row.path === path &&
+          row.version_id === record.incoming?.versionId &&
+          proof.sha !== row.sha &&
+          stat.mtime > (row.mtime ?? 0) &&
+          alias !== undefined &&
+          alias !== path &&
+          this.fs.pathKey !== undefined &&
+          this.fs.pathKey(alias) === this.fs.pathKey(path) &&
+          this.fs.conditionalFile
+        ) {
+          const moved = await transact(this.state, async (tx) => {
+            if (
+              (await generationOf(tx)) !== generation ||
+              (await currentHeadOwners(tx)).get(id) !== revision ||
+              (await reconciliationById(tx, id))?.revision !== revision ||
+              (await tx.byFileId(id)) ||
+              (await tx.getJournal()) ||
+              (await tx.getMeta?.(`pull-write:${id}`)) != null ||
+              (await pathOccupant(this.fs, tx, path, id)) !== null
+            )
+              return false
+            for await (const listed of this.fs.list()) {
+              if (listed.path !== alias && listed.path !== path) continue
+              if (
+                listed.path === alias &&
+                !(await this.fs.conditionalFile!({
+                  path: alias,
+                  expected: { ...proof, identity, mtime: stat.mtime },
+                  effect: { kind: 'move', to: path },
+                }))
+              )
+                return false
+              // The server revision is the comparison base. The newer bytes
+              // on disk remain dirty so ordinary push updates this identity.
+              if (!(await this.fs.stat(path))) return false
+              await tx.put({
+                path,
+                wirePath: row.path,
+                fileId: id,
+                versionId: row.version_id,
+                sha: row.sha,
+                size: row.size,
+                mtime: row.mtime ?? 0,
+              })
+              await recordPull(tx, asCreate(row))
+              return true
+            }
+            return false
+          })
+          return moved
+        }
         let oneCopyAlreadyPreserved = false
         if (
           identity === undefined &&

@@ -1844,6 +1844,15 @@ async function recoveryMutationStory(
     const files = root.items.filter((row) => row.kind !== 'directory')
     const published = files.filter((row) => row.file_id !== first.file_id)
     if (expectedPublications !== undefined) expect(published).toHaveLength(expectedPublications)
+    if (expectedPublications === 0 && written) {
+      expect(files).toContainEqual(
+        expect.objectContaining({ file_id: first.file_id, path: target })
+      )
+      expect(new Uint8Array(await remote.content(first.file_id))).toEqual(written)
+      expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(
+        bytes('original content')
+      )
+    }
     const writtenSha = written && (await sha256(written))
     const history = new V2EngineClient(server.token, { fetch: server.fetch })
     const originalVersions = await history.versions(first.file_id)
@@ -2511,7 +2520,7 @@ it('settles a same-content staged move when only its destination survives', () =
 it('retries an unwritten in-place stage after an equal-byte replacement', () =>
   recoveryMutationStory(15271))
 it('preserves an untracked edited alias while settling the server spelling', () =>
-  recoveryMutationStory(16423))
+  recoveryMutationStory(16423, false, false, 0))
 it('accounts for the visible replacement at a marked departed alias', () =>
   recoveryMutationStory(16652))
 it('pairs a shared rename before delete review can split it into two operations', () =>
