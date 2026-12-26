@@ -1980,6 +1980,11 @@ it(
   120_000
 )
 it(
+  'rechecks a missing peer update whose bytes are visible at another name (seed 7554)',
+  () => recoveryMutationStory(7554),
+  120_000
+)
+it(
   'does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000

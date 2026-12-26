@@ -798,13 +798,37 @@ export class SyncCycle {
       if (op.op === 'delete') {
         const row = await state.byFileId(op.file_id)
         const pendingMove = heldById.get(op.file_id)
+        // Matching bytes elsewhere explain why the old name may be missing.
+        // They do not prove ownership of the file at the other name.
+        let heldBytesElsewhere = false
+        if (
+          peerPort &&
+          row &&
+          !confirmed.has(op.file_id) &&
+          pendingMove?.op === 'modify' &&
+          pendingMove.path === row.wirePath
+        ) {
+          for (const [path, sha] of found.hashes) {
+            const checkpoint = work.step()
+            if (checkpoint) await checkpoint
+            if (
+              path !== row.wirePath &&
+              sha === pendingMove.sha &&
+              found.infos.get(path)?.size === pendingMove.size
+            ) {
+              heldBytesElsewhere = true
+              break
+            }
+          }
+        }
         // A held create can be current-head recovery of a tracked identity.
         // An update at another name likewise proves our ledger path is stale.
         if (
           row &&
           !confirmed.has(op.file_id) &&
-          ((pendingMove?.op === 'create' && pendingMove.path !== row.wirePath) ||
-            (pendingMove?.op === 'modify' && pendingMove.path !== row.wirePath) ||
+          (pendingMove?.op === 'create' ||
+            (pendingMove?.op === 'modify' &&
+              (pendingMove.path !== row.wirePath || heldBytesElsewhere)) ||
             (peerPort &&
               pendingMove?.op === 'move' &&
               pendingMove.prev_path !== null &&
@@ -903,7 +927,7 @@ export class SyncCycle {
     // those durable writes have finished there is no reason to start another server read.
     if (!this.ctx.stopping() && (pushed.committed !== null || before.held.length > 0)) {
       const holding = await this.holds.held()
-      secondPull = await this.pull(await work.set(chain(this.kept, holding)), undefined, holding)
+      secondPull = await this.pull(await work.set(chain(this.kept, holding)), movedSources, holding)
       this.ctx.set({ cursor: secondPull.cursor })
     }
     if (!this.ctx.stopping()) await client.finishPull?.()
