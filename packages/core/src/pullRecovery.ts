@@ -529,8 +529,7 @@ async function recoverPullWrites(
       if (
         connection === null &&
         !peers &&
-        client?.openVersion &&
-        intent.stageId &&
+        client &&
         intent.heldOrder === undefined &&
         !intent.rollback &&
         intent.from !== null &&
@@ -539,6 +538,9 @@ async function recoverPullWrites(
         entry?.path === intent.from &&
         entry.versionId === intent.base?.versionId &&
         fs.pathKey &&
+        (intent.stageId
+          ? !!client.openVersion
+          : !intent.receiptId && fs.pathKey(intent.from) === fs.pathKey(intent.target)) &&
         !opts.filter?.excluded(intent.wirePath, intent.size) &&
         !(await readStaged(state)).some((decision) => decision.file_id === fileId)
       ) {
@@ -581,7 +583,8 @@ async function recoverPullWrites(
         } else if (
           (onePhysicalName && actualTarget && targetIsBase) ||
           (distinctAlias && source !== null && !sourceIsBase && targetIsBase) ||
-          (!onePhysicalName &&
+          (!!intent.stageId &&
+            !onePhysicalName &&
             !target &&
             (!sourceIsBase ||
               intent.sourceIdentity === undefined ||
@@ -592,7 +595,12 @@ async function recoverPullWrites(
           const moved = targetIsBase
             ? { ...entry, path: intent.target, wirePath: intent.wirePath }
             : null
-          if (!moved && kindOf(intent.wirePath, '') === 'note' && intent.sha === entry.sha) {
+          if (
+            !moved &&
+            intent.stageId &&
+            kindOf(intent.wirePath, '') === 'note' &&
+            intent.sha === entry.sha
+          ) {
             const stage = await fs.reopenStage?.(intent.stageId)
             if (!stage || stage.offset !== intent.size)
               throw new ExternalStateError('recovery-required')
