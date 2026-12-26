@@ -350,7 +350,13 @@ async function trial(kind: Kind, mode: Mode, start: Start, mutation?: Mutation, 
   if (!mutation) {
     if (!crashAt)
       expect(openedVersions).toEqual(
-        start === 'installed' || kind === 'rename' || kind === 'delete' ? [] : [current.version_id]
+        start === 'installed' ||
+          kind === 'rename' ||
+          kind === 'delete' ||
+          // The sealed stage already holds the exact selected move version.
+          (kind === 'move with content' && mode === 'staged' && start === 'moved')
+          ? []
+          : [current.version_id]
       )
     expect(openedVersions.every((version) => version === current.version_id)).toBe(true)
     if (kind === 'delete') {
@@ -494,7 +500,10 @@ for (const [kind, mode, start] of [
     else expect(points).toContain('state.commit#1')
     if (start !== 'installed' && kind !== 'rename' && kind !== 'delete') {
       expect(points).toContain('remote.manifest#1')
-      expect(points).toContain('remote.version#1')
+      if (kind === 'move with content' && mode === 'staged' && start === 'moved') {
+        expect(points).toContain('fs.stage.commit#1')
+        expect(points.some((point) => point.startsWith('remote.version#'))).toBe(false)
+      } else expect(points).toContain('remote.version#1')
     } else {
       expect(points.some((point) => point.startsWith('remote.blob#'))).toBe(false)
     }
