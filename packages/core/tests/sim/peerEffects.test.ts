@@ -1,6 +1,8 @@
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { SimScheduler } from './scheduler.js'
 import { recoverOrphanStages } from '../../src/stageRecovery.js'
+import { prepareCaptureOwner, retentionSnapshot } from '../../src/removalRetention.js'
+import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
 import { expect, it } from 'vitest'
 import { peerOwnershipAllowed, type PeerPublications } from '../../src/peerPublications.js'
@@ -194,6 +196,69 @@ it('holds a push verdict move when its old name now belongs to a peer replacemen
   expect(await fs.read(base.path)).toEqual(data)
   expect(await fs.stat('target.bin')).toBeNull()
   expect(await state.byFileId('old')).toEqual(base)
+})
+
+it('releases the public name of a capture after its only ledger is removed', async () => {
+  const fs = new MemoryFileSystem()
+  const owner = new MemoryStateStore()
+  const survivors = [new MemoryStateStore(), new MemoryStateStore()]
+  const original = new Uint8Array([9])
+  const base = {
+    path: 'victim.bin',
+    wirePath: 'victim.bin',
+    fileId: 'old',
+    versionId: 'v1',
+    sha: await sha256(original),
+    size: 1,
+    mtime: 1,
+  }
+  await fs.writeAtomic(base.path, original, 1)
+  await owner.put(base)
+  await prepareCaptureOwner(owner)
+  const port = {
+    reconciliationOwner: 'owner',
+    lookup: async () => ({ status: 'none' }) as const,
+  }
+  expect(
+    await captureRemoval(
+      fs,
+      owner,
+      base,
+      async () => true,
+      undefined,
+      undefined,
+      base,
+      undefined,
+      undefined,
+      port
+    )
+  ).toBe(true)
+  const pendingCaptures = { paths: new Set<string>(), fileIds: new Set<string>() }
+  const recover = (peers: MemoryStateStore[]) =>
+    recoverRemovals(fs, survivors[0]!, {
+      peerPublications: {
+        ...port,
+        reconciliationOwner: 'survivor',
+        lookupReconciliation: (key) => lookupReconciliation(peers, key),
+      },
+      pendingCaptures,
+    })
+  await recover([owner, survivors[1]!])
+  expect(pendingCaptures.paths.has(base.path)).toBe(true)
+  pendingCaptures.paths.clear()
+  pendingCaptures.fileIds.clear()
+  const replacement = new Uint8Array([7])
+  await fs.writeAtomic(base.path, replacement, 2)
+  await recover([survivors[1]!])
+  expect(pendingCaptures.paths.has(base.path)).toBe(false)
+  expect(await fs.read(base.path)).toEqual(replacement)
+  const [capture] = await retentionSnapshot(fs)
+  expect(capture?.phase).toBe('committed')
+  expect(await fs.read(capture!.victim)).toEqual(original)
+  const found = await scan(fs, survivors[0]!, {
+    excluded: (path) => pendingCaptures.paths.has(path),
+  })
+  expect(found.ops).toContainEqual(expect.objectContaining({ op: 'create', path: base.path }))
 })
 
 it('does not restore another connection’s unacknowledged removal capture', async () => {

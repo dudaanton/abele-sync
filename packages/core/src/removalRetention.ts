@@ -50,6 +50,8 @@ interface RetainedRemoval {
   expected: FileVersion
   phase: 'prepared' | 'held' | 'committed' | 'restored'
   decision?: string
+  /** This capture's decision was published with a peer reconciliation claim. */
+  peerClaim?: true
   /** Durable ledger attribution if the transaction containing decision rolls back. */
   rollback?: { owner: string; base: StateEntry }
   publication?: RemovalPublication
@@ -181,6 +183,7 @@ export interface RemovalCohortItem {
   operation: ConditionalFileOperation
   id?: string
   decision?: string
+  peerClaim?: true
 }
 
 /** A bounded set of durable owners. Always await close in finally, after all
@@ -286,6 +289,7 @@ async function prepareCohort(
       expected: { ...op.expected, ...(identity ? { identity } : {}) },
       phase: 'prepared',
       ...(item.decision ? { decision: item.decision } : {}),
+      ...(item.peerClaim ? { peerClaim: true } : {}),
     }
     owners.set(op.path, row)
     rows.push(row)
@@ -600,6 +604,8 @@ function* decodeSnapshotSteps(raw: unknown): Generator<void, RetainedRemoval[]> 
       (row.decision !== undefined &&
         row.decision !== decisionKey(row.id) &&
         row.decision !== `volatile-removal:${row.id}`) ||
+      (row.peerClaim !== undefined &&
+        (row.peerClaim !== true || row.decision !== decisionKey(row.id))) ||
       (row.rollback !== undefined &&
         (!row.rollback ||
           row.decision !== decisionKey(row.id) ||
@@ -714,6 +720,7 @@ export async function retainRemoval(
     now?: number
     clock?: () => number
     peerAware?: boolean
+    peerClaim?: true
     rollback?: RetainedRemoval['rollback']
   } = {}
 ): Promise<boolean> {
@@ -758,6 +765,7 @@ export async function retainRemoval(
       expected: op.expected,
       phase: 'prepared',
       ...(options.decision ? { decision: options.decision } : {}),
+      ...(options.peerClaim ? { peerClaim: true } : {}),
       ...(options.rollback ? { rollback: options.rollback } : {}),
     }
     rows.push(row)
@@ -979,7 +987,14 @@ export async function captureRemoval(
         effect: { kind: 'remove' },
         authorize,
       },
-      { id, decision: key, now, peerAware: !!peers, rollback: owner ? { owner, base } : undefined }
+      {
+        id,
+        decision: key,
+        now,
+        peerAware: !!peers,
+        ...(peers?.reconciliationOwner ? { peerClaim: true } : {}),
+        rollback: owner ? { owner, base } : undefined,
+      }
     )
     return captured
   } finally {
@@ -1048,6 +1063,7 @@ export async function prepareCaptureCohort(
         items.push({
           id,
           decision: state.getMeta && state.setMeta ? decisionKey(id) : `volatile-removal:${id}`,
+          ...(options.peerPublications?.reconciliationOwner ? { peerClaim: true } : {}),
           operation: { path: base.path, expected: base, effect: { kind: 'remove' } },
         })
       }
@@ -1304,7 +1320,18 @@ export async function recoverRemovals(
       // Released records can lack durable attribution after a rollback.
       // Publish edited bytes under a conflict name without claiming the source.
       const editedOrphan = !!ownerUnknown && !!state && !row.rollback && !row.replacement
-      if (ownerUnknown && !editedOrphan) continue
+      if (
+        ownerUnknown &&
+        row.peerClaim &&
+        !row.publication &&
+        (await policy.peerPublications?.lookupReconciliation?.({ path: row.path }))?.status ===
+          'none'
+      ) {
+        if (await retainedVictimMatches(fs, row)) row.phase = 'committed'
+        else if ((await fs.stat(row.victim)) === null) row.phase = 'restored'
+        else continue
+        phaseChanged = true
+      } else if (ownerUnknown && !editedOrphan) continue
       // An unchanged victim can stay private if the remote identity is gone.
       // A replacement at the public path belongs to the next inventory.
       if (
@@ -1423,6 +1450,7 @@ export async function recoverRemovals(
       if (row.decision) {
         if (ephemeral) volatile.delete(row.id)
         delete row.decision
+        delete row.peerClaim
         delete row.rollback
         cleaned = true
       }
