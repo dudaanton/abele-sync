@@ -1,3 +1,4 @@
+import { keepCopy } from './conflictCopy.js'
 import { readStaged } from './defer.js'
 import { provenUninstalled } from './pullStages.js'
 import {
@@ -8,11 +9,24 @@ import {
   saveCurrentHeadOwners,
   writeReconciliation,
 } from './pullReconciliation.js'
-import { normalisePath, validatePath, type ChangeItem } from '@abele/sync-protocol'
+import {
+  AbeleError,
+  caseKey,
+  kindOf,
+  normalisePath,
+  validatePath,
+  type ChangeItem,
+} from '@abele/sync-protocol'
 import { ExpectedWrites } from './echo.js'
 import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
-import { changedUnderRead, freshFingerprintFile, proveAgain, type FileSystem } from './fs.js'
+import {
+  changedUnderRead,
+  EAGER_READ_CAP,
+  freshFingerprintFile,
+  proveAgain,
+  type FileSystem,
+} from './fs.js'
 import type { EngineClient } from './engineClient.js'
 import { PullPlacer } from './pullPlace.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -680,6 +694,64 @@ async function recoverPullWrites(
           }
           matchesOnlyBase = proven.sha === intent.base.sha && proven.sha !== intent.sha
           if (proven.sha !== intent.base.sha && proven.sha !== intent.sha) {
+            if (
+              !peers &&
+              entry &&
+              client &&
+              fs.conditionalFile &&
+              !intent.stageId &&
+              intent.sourceIdentity !== undefined &&
+              intent.sha !== null &&
+              intent.size !== null &&
+              intent.size <= EAGER_READ_CAP &&
+              kindOf(intent.wirePath, '') === 'attachment' &&
+              caseKey(intent.from) !== caseKey(intent.target) &&
+              !opts.filter?.excluded(intent.wirePath, intent.size) &&
+              (await fs.stat(intent.from)) === null
+            ) {
+              const target = await fs.stat(intent.target)
+              if (target && (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity) {
+                const bytes = await client.getBlob(intent.sha).catch((error: unknown) => {
+                  if (error instanceof AbeleError && error.code === 'not_found') return null
+                  throw error
+                })
+                if (bytes && bytes.length === intent.size && (await sha256(bytes)) === intent.sha) {
+                  const copy = await keepCopy(
+                    {},
+                    fs,
+                    opts.filter,
+                    {
+                      path: intent.target,
+                      label: '',
+                      content: { ...proven, mtime: target.mtime, identity: intent.sourceIdentity },
+                    },
+                    { state, authorize: async () => (await state.getMeta?.(owner)) === raw }
+                  )
+                  const retained = await proveMoveTarget(fs, copy, proven, null, opts.signal)
+                  if (
+                    retained.sha === proven.sha &&
+                    retained.size === proven.size &&
+                    (await state.getMeta?.(owner)) === raw &&
+                    (await fs.stat(intent.from)) === null &&
+                    (await fs.conditionalFile({
+                      path: intent.target,
+                      expected: { ...proven, mtime: target.mtime, identity: intent.sourceIdentity },
+                      effect: { kind: 'remove' },
+                    })) &&
+                    (await placer.place(
+                      change,
+                      intent.sha,
+                      entry,
+                      new Map([[intent.sha, bytes]]),
+                      new Map()
+                    )) === true
+                  ) {
+                    await transact(state, clearRetries)
+                    continue
+                  }
+                }
+              }
+            }
             await handoff()
             continue
           }

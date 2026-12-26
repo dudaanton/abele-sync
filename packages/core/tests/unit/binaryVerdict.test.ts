@@ -7,7 +7,7 @@ import { sha256 } from '../../src/hash.js'
 import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
 import { MemoryStateStore } from '../../src/state.js'
 
-it.fails('BUG: recreates a copy removed while move recovery downloads the winner', async () => {
+it('recreates a copy removed while move recovery downloads the winner', async () => {
   const fs = new MemoryFileSystem()
   const state = new MemoryStateStore()
   const edit = new Uint8Array([1, 2])
