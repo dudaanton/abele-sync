@@ -2026,6 +2026,17 @@ it(
   120_000
 )
 
+it(
+  'keeps a recreated source beside an exact pending move when the file departs (seed 9246)',
+  () => recoveryMutationStory(9246),
+  120_000
+)
+it(
+  'settles a peer departure after the recreated source is published (seed 9632)',
+  () => recoveryMutationStory(9632),
+  120_000
+)
+
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =

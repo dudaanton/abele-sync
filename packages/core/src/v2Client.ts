@@ -686,7 +686,22 @@ export class V2EngineClient implements EngineClient {
     )
       return false
     const identity = await fs.fileIdentity?.(base.path)
-    if (identity == null) return false
+    if (identity == null) {
+      if (
+        !record.interruptedMove ||
+        !record.incoming ||
+        !record.paths.includes(event.path) ||
+        (fs.pathKey?.(base.path) ?? caseKey(base.path)) ===
+          (fs.pathKey?.(event.path) ?? caseKey(event.path)) ||
+        !(await fs.stat(base.path)) ||
+        !(await fs.stat(event.path))
+      )
+        return false
+      // The pending move has its exact bytes at a separate physical name.
+      // Keep the source as an independent object when identity is unavailable.
+      const target = await freshFingerprintFile(fs, event.path, sha256)
+      return target.sha === record.incoming.sha && target.size === record.incoming.size
+    }
     if (base.wirePath === event.path && record.baselineIdentity !== undefined) {
       if (this.connectionInfo?.scope.kind !== 'folder') return false
       if (identity === record.baselineIdentity) return false
@@ -995,10 +1010,24 @@ export class V2EngineClient implements EngineClient {
           (proof.path !== base.path || proof.wirePath !== base.wirePath) &&
           (proof.seq < event.cursor ||
             proof.wirePath !== event.path ||
-            (await fs.stat(base.path)) !== null ||
             (await fs.stat(proof.path)) !== null)
         )
           return null
+        if (
+          (proof.path !== base.path || proof.wirePath !== base.wirePath) &&
+          (await fs.stat(base.path)) !== null
+        ) {
+          const replacement = await peers.lookup({ path: base.path })
+          if (
+            replacement.status !== 'published' ||
+            replacement.generation !== row.generation ||
+            replacement.seq <= proof.seq ||
+            replacement.entry.fileId === event.file_id ||
+            replacement.entry.path !== base.path ||
+            replacement.observed?.path !== base.path
+          )
+            return null
+        }
         // This ledger may also have adopted the move after capture. The
         // peer must name that exact version and departure before we retire it.
         if (
