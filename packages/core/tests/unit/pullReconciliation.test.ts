@@ -254,3 +254,35 @@ it('preserves a replacement before considering a committed settlement', () => {
     })
   ).toBe('preserve')
 })
+
+it('fences local recovery claims before scan even without a current-head owner', async () => {
+  const state = new MemoryStateStore()
+  const fs = new MemoryFileSystem()
+  const bytes = new Uint8Array([1])
+  const base = {
+    fileId: 'file',
+    versionId: 'old',
+    path: 'old.bin',
+    wirePath: 'old.bin',
+    size: bytes.length,
+    mtime: 1,
+    sha: await sha256(bytes),
+  }
+  await state.put(base)
+  await fs.writeAtomic('new.bin', bytes, 1)
+  await fs.writeAtomic('unrelated.bin', new Uint8Array([2]), 1)
+  await writeReconciliation(state, base.fileId, {
+    schema: 1,
+    connection: 'local',
+    generation: null,
+    revision: 'move',
+    fileId: base.fileId,
+    paths: ['old.bin', 'new.bin'],
+    baseline: base,
+    incoming: null,
+    artifacts: [],
+  })
+  expect((await scan(fs, state, { excluded: () => false })).ops).toMatchObject([
+    { op: 'create', path: 'unrelated.bin' },
+  ])
+})

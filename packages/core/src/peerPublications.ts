@@ -1,7 +1,7 @@
 import {
   hasUnresolvedReconciliation,
   lookupReconciliation,
-  protectedMovePaths,
+  recoveryScanPaths,
   type ReconciliationLookup,
   type ReconciliationRecord,
 } from './pullReconciliation.js'
@@ -407,7 +407,7 @@ export async function peerScanFilter(
   filter: ScanFilter,
   scheduling: ScanScheduling
 ) {
-  const protectedPaths = await protectedMovePaths(state)
+  const protectedPaths = await recoveryScanPaths(state)
   const excluded = (path: string, size: number) =>
     protectedPaths.has(caseKey(path)) || filter.excluded(path, size)
   const peers = port

@@ -247,14 +247,18 @@ export async function currentHeadOwners(state: StateStore): Promise<Map<string, 
   return new Map(JSON.parse((await state.getMeta?.(CURRENT_HEAD_OWNERS)) ?? '[]'))
 }
 
-/** Both public names remain off limits while the old move baseline is tracked. */
-export async function protectedMovePaths(state: StateStore): Promise<Set<string>> {
+/** Names reserved by unfinished local effects, read without inspecting file bodies. */
+export async function recoveryScanPaths(state: StateStore): Promise<Set<string>> {
   const paths = new Set<string>()
-  for (const [id, revision] of await currentHeadOwners(state)) {
+  const keys = await state.metadataKeys?.(prefix + 'file:')
+  const owners = keys ? undefined : await currentHeadOwners(state)
+  const ids =
+    keys?.map((key) => decodeURIComponent(key.slice((prefix + 'file:').length))) ?? owners!.keys()
+  const work = new ScanWork(scanScheduling(state))
+  for (const id of ids) {
+    await work.step()
     const record = await reconciliationById(state, id)
-    if (record?.revision !== revision || !record.interruptedMove || !record.baseline) continue
-    const entry = await state.byFileId(id)
-    if (entry?.versionId !== record.baseline.versionId) continue
+    if (!record || (owners && owners.get(id) !== record.revision)) continue
     for (const path of record.paths) paths.add(caseKey(path))
   }
   return paths

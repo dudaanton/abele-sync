@@ -18,7 +18,7 @@ import { ScanDigests, scanHintEpoch, readScanHint, writeScanHint } from './scanH
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
-import { legacyPullDeleteHold, protectedMovePaths } from './pullReconciliation.js'
+import { legacyPullDeleteHold, recoveryScanPaths } from './pullReconciliation.js'
 import {
   decidingSizes,
   holdRenamed,
@@ -470,7 +470,7 @@ export async function scan(
     skipped.push({ path, reason })
     opts.log?.(`scan: skipped ${path}: ${reason}`)
   }
-  const protectedPaths = await protectedMovePaths(state)
+  const protectedPaths = await recoveryScanPaths(state)
   if (protectedPaths.size) {
     const previousFilter = filter
     filter = {
