@@ -83,12 +83,7 @@ const moveCheckpoints = [
     extra: 'delete',
   } as const,
 
-  ...moveCells
-    .filter(
-      ({ intent, mode, local }) =>
-        !(intent === 'rename' && mode === 'buffered' && local === 'recreate different')
-    )
-    .map((cell) => ({ ...cell, large: false, extra: null })),
+  ...moveCells.map((cell) => ({ ...cell, large: false, extra: null })),
   {
     intent: 'move',
     mode: 'streamed',
@@ -1456,6 +1451,18 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           for (let round = 0; round < (restart === 0 ? 4 : 1); round++) {
             const report = await engine.sync()
             held = report.pull.held.length + (report.secondPull?.held.length ?? 0)
+            if (
+              restart === 0 &&
+              round === 0 &&
+              recoverFromHead &&
+              checkpoint === 'move' &&
+              extra === null &&
+              (local === 'recreate different' || local === 'recreate before move')
+            ) {
+              expect([...fs.snapshot().values()]).toContainEqual(bytes(edited))
+              expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+              expect(await state.getMeta(key)).toBeNull()
+            }
           }
           expect(restoredCaptures).toEqual([])
           const manifest = await remote.manifest()
