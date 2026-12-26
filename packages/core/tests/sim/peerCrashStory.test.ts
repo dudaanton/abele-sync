@@ -1832,6 +1832,13 @@ it(
   120_000
 )
 
+// BUG: A peer uploads an equal recreation before the pending create can follow departure.
+it.fails(
+  "settles an equal pending create before a peer republishes it (seed 5133)",
+  () => recoveryMutationStory(5133),
+  120_000
+)
+
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
