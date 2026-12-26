@@ -795,7 +795,19 @@ export class V2EngineClient implements EngineClient {
             (await fs.stat(proof.path)) !== null)
         )
           return null
-        if (current && (current.path !== base.path || current.versionId !== base.versionId))
+        // This ledger may also have adopted the move after capture. The
+        // peer must name that exact version and departure before we retire it.
+        if (
+          current &&
+          (current.path !== base.path || current.versionId !== base.versionId) &&
+          !(
+            proof.seq === event.cursor &&
+            current.path === proof.path &&
+            current.wirePath === proof.wirePath &&
+            proof.versionId === `departure:${current.versionId}` &&
+            (await fs.stat(current.path)) === null
+          )
+        )
           return null
         return { proof, current }
       }

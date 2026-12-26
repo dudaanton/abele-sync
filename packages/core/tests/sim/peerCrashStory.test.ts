@@ -1598,6 +1598,11 @@ it.each([123, 126])(
   (seed) => recoveryMutationStory(seed),
   120_000
 )
+it(
+  'settles peer departure after the captured baseline advances (seed 131)',
+  () => recoveryMutationStory(131),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
