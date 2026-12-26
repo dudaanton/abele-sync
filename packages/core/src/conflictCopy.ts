@@ -353,7 +353,17 @@ async function awayAgain(
   const raw = await state.getMeta?.(key)
   if (raw == null) return false
   const { away: before, ...move } = JSON.parse(raw) as CopyMove
-  const away = missing && (await isAway(fs, move.path)) && (await isAway(fs, move.copy))
+  // A journal can fence settlement while the filesystem still provides
+  // evidence that both names are gone. Giving up rechecks that fence.
+  let absent = missing
+  if (!absent) {
+    try {
+      absent = (await fs.stat(move.path)) === null && (await fs.stat(move.copy)) === null
+    } catch (error) {
+      if (!isFileFailure(error)) throw error
+    }
+  }
+  const away = absent && (await isAway(fs, move.path)) && (await isAway(fs, move.copy))
   if (away !== (before === true))
     await state.setMeta?.(key, JSON.stringify(away ? { ...move, away } : move))
   const late = move.run !== retries.run || retries.now() - (move.at ?? 0) >= AWAY_MS
