@@ -1975,6 +1975,11 @@ it(
   120_000
 )
 it(
+  'does not delete an identity when its held update names the peer move destination (seed 7366)',
+  () => recoveryMutationStory(7366),
+  120_000
+)
+it(
   'does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000

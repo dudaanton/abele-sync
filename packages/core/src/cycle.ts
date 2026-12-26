@@ -798,12 +798,13 @@ export class SyncCycle {
       if (op.op === 'delete') {
         const row = await state.byFileId(op.file_id)
         const pendingMove = heldById.get(op.file_id)
-        // Current-head recovery can report a rename as a create. A tracked
-        // identity arriving at another name makes absence at the old name ambiguous.
+        // A held create can be current-head recovery of a tracked identity.
+        // An update at another name likewise proves our ledger path is stale.
         if (
           row &&
           !confirmed.has(op.file_id) &&
           ((pendingMove?.op === 'create' && pendingMove.path !== row.wirePath) ||
+            (pendingMove?.op === 'modify' && pendingMove.path !== row.wirePath) ||
             (peerPort &&
               pendingMove?.op === 'move' &&
               pendingMove.prev_path !== null &&
