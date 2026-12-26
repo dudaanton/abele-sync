@@ -11,6 +11,7 @@ import {
   decodePullIntent,
   pull,
   peerEffectQueue,
+  recoverPendingPullWrites,
   recoverPullIntents,
   selectiveDefaults,
 } from '../../src/index.js'
@@ -102,6 +103,10 @@ const moveCheckpoints = [
       'changing',
       'base proof',
       'incoming proof',
+      'released incoming proof',
+      'released base proof',
+      'same-byte source',
+      'large recreated source',
       'retry snapshot',
       'recovery crash',
     ] as const
@@ -336,6 +341,8 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const pending = 'interrupted'
       const edited = 'local bytes'
       let fs = new MemoryStreamingFS(scheduler)
+      if (extra === 'same-byte source')
+        Object.defineProperty(fs, 'fileIdentity', { value: undefined })
       let state = new DurableStateStore(scheduler)
       let withdrawn: string | undefined
       let withdrawalObserved = false
@@ -984,6 +991,24 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             }
           } else expect(await fs.read(beforeMove ? path : target)).toEqual(bytes(base))
           if (movesSource) expect(await fs.stat(beforeMove ? target : path)).toBeNull()
+          if (extra === 'same-byte source' || extra === 'large recreated source') {
+            await fs.writeAtomic(path, bytes(base), 1)
+            Object.defineProperty(fs, 'fileIdentity', { value: undefined })
+            if (extra === 'large recreated source') {
+              const stat = fs.stat.bind(fs)
+              fs.stat = async (name) => {
+                const info = await stat(name)
+                return info && name === path ? { ...info, size: EAGER_READ_CAP + 1 } : info
+              }
+              Object.assign(fs, { boundedReadAvailable: async (name: string) => name !== path })
+            }
+            await recoverPendingPullWrites(fs, state, [id], initialClient)
+            expect(await state.getMeta(key)).toBeNull()
+            expect(await fs.read(path)).toEqual(bytes(base))
+            expect(await fs.read(target)).toEqual(bytes(pending))
+            expect(sent.filter((op) => op.op === 'delete')).toEqual([])
+            return
+          }
           if (unprovenSource) {
             expect(recorded.stageId).toBeDefined()
             expect(recorded.sourceIdentity).toBeUndefined()
@@ -1173,10 +1198,10 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             expect(fs.stages.size).toBe(0)
             return
           }
-          if (extra === 'base proof' || extra === 'incoming proof') {
-            if (extra === 'incoming proof')
-              await fs.writeAtomic(target, bytes(pending), interrupted.mtime)
-            const proven = extra === 'base proof' ? original : interrupted
+          if (extra?.endsWith(' proof')) {
+            const baseProof = extra.endsWith('base proof')
+            if (!baseProof) await fs.writeAtomic(target, bytes(pending), interrupted.mtime)
+            const proven = baseProof ? original : interrupted
             const openRead = fs.openRead.bind(fs)
             let reads = 0
             Object.assign(fs, {
@@ -1186,6 +1211,13 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             fs.openRead = async (name) => {
               if (name === target) reads++
               return openRead(name)
+            }
+            if (extra.startsWith('released ')) {
+              await recoverPendingPullWrites(fs, state, [id], initialClient)
+              expect(await state.getMeta(key)).toBeNull()
+              expect(await fs.read(target)).toEqual(bytes(pending))
+              expect(reads).toBe(0)
+              return
             }
             await recoverPullIntents(fs, state, [id], initialClient, {})
             // Equal bytes do not prove that the private stage installed them.
