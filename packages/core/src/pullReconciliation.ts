@@ -41,6 +41,7 @@ export interface ReconciliationRecord {
   paths: readonly string[]
   baselineIdentity?: string
   interruptedMove?: true
+  uninstalledCreate?: true
   movedObject?: { target: string; identity: string }
   preservedCopies?: readonly string[]
   baseline: StateEntry | null

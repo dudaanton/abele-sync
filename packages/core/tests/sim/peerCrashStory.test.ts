@@ -1825,6 +1825,11 @@ it(
   () => recoveryMutationStory(886),
   120_000
 )
+it.each([744, 2058])(
+  'keeps a file that the departing create did not install (seed %i)',
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

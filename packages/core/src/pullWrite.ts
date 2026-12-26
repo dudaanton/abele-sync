@@ -690,7 +690,7 @@ export class PendingPullWrites {
     return (await this.read(fileId)) === null
   }
 
-  private async provenUninstalled(pending: PendingPullWrite): Promise<boolean> {
+  async provenUninstalled(pending: PendingPullWrite): Promise<boolean> {
     if (pending.receiptId && !pending.stageId)
       return (
         !!pending.sha &&

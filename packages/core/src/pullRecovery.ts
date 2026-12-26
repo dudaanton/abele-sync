@@ -464,6 +464,10 @@ async function recoverPullWrites(
           await transact(state, clearRetries)
           continue
         }
+        const uninstalledCreate =
+          intent.base === null &&
+          intent.from === null &&
+          (await placer.pending.provenUninstalled(intent))
         const converted = await transact(state, async (tx) => {
           if (!tx.getMeta || !tx.setMeta)
             throw new EngineError('io', 'reconciliation storage unavailable')
@@ -524,6 +528,7 @@ async function recoverPullWrites(
                 ? { movedObject: existing.movedObject }
                 : {}),
             ...(existing?.preservedCopies ? { preservedCopies: existing.preservedCopies } : {}),
+            ...(uninstalledCreate ? { uninstalledCreate: true } : {}),
             ...(intent.from === null && intent.sourceIdentity !== undefined
               ? { baselineIdentity: intent.sourceIdentity }
               : {}),

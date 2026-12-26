@@ -77,7 +77,7 @@ import type {
   MembershipEvent,
 } from './departureSettlement.js'
 import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
-import { planRecovery, reconciliationById } from './pullReconciliation.js'
+import { planRecovery, reconciliationById, releaseReconciliation } from './pullReconciliation.js'
 import { olderPull, pullHistoryKey } from './pullHistory.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -1010,13 +1010,37 @@ export class V2EngineClient implements EngineClient {
         }
       )
     }
-    const isRecreated = async (tx: StateStore) =>
+    const recreatedUninstalled = async (tx: StateStore) => {
+      if (base || this.onRemoval || this.onRemovalCohort || this.departureExcluded(event.path))
+        return null
+      const record = await reconciliationById(tx, event.file_id)
+      const path = record?.paths.find((name) => name.normalize('NFC') === event.path)
+      if (
+        !path ||
+        !record?.uninstalledCreate ||
+        record.generation !== row.generation ||
+        (await fs.stat(path)) === null
+      )
+        return null
+      return planRecovery({
+        evidence: 'pending',
+        scope: 'included',
+        head: 'sequenced removal',
+        source: { kind: 'absent' },
+        target: { kind: 'present', ownership: 'independent' },
+      }) === 'preserve'
+        ? record
+        : null
+    }
+    const recreatedAfterCapture = async (tx: StateStore) =>
       this.connectionInfo?.scope.kind === 'folder' &&
       (base
         ? !this.onRemoval && !this.onRemovalCohort && event.path === base.wirePath
         : (await tx.getMeta?.(pullHistoryKey(event.file_id))) != null) &&
       (await replacesCapturedRemoval(fs, base?.path ?? event.path, base?.sha))
-    const recreated = await isRecreated(state)
+    const uninstalled =
+      this.connectionInfo?.scope.kind === 'folder' ? await recreatedUninstalled(state) : null
+    const recreated = uninstalled !== null || (await recreatedAfterCapture(state))
     const allowed = async (tx: StateStore) => {
       if (base && !recreated && row.sourceIdentity !== undefined) {
         const identity = await fs.fileIdentity?.(base.path)
@@ -1171,7 +1195,10 @@ export class V2EngineClient implements EngineClient {
         await writeDepartureMark(tx, AUTHORED_MARK, event.path, false)
       // A prior capture can retire this ledger entry without touching the
       // new object, even if a peer has already published it under a new ID.
-      if (recreated && !(await isRecreated(tx))) return false
+      if (uninstalled) {
+        if ((await recreatedUninstalled(tx))?.revision !== uninstalled.revision) return false
+        await releaseReconciliation(tx, event.file_id, uninstalled.revision)
+      } else if (recreated && !(await recreatedAfterCapture(tx))) return false
       if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
       const keepLocal = recreated || (recreatedSource && base?.wirePath === event.path)
       await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !keepLocal)
