@@ -1970,6 +1970,11 @@ it(
   120_000
 )
 it(
+  'does not infer a delete after the person renames an interrupted update (seed 7053)',
+  () => recoveryMutationStory(7053),
+  120_000
+)
+it(
   'does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000

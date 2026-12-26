@@ -753,6 +753,20 @@ async function recoverStandalonePullWrites(
     try {
       const intent = decodePullIntent(raw, fileId)
       if (intent.compatibilityHandoff) continue
+      // An interrupted update can have installed bytes that the person then
+      // moved away. Let the current head settle before scanning the old name.
+      if (
+        intent.from === null &&
+        intent.base !== null &&
+        intent.target === intent.base.path &&
+        intent.sha !== null &&
+        intent.sha !== intent.base.sha &&
+        (await fs.stat(intent.target)) === null
+      ) {
+        const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+        report.held.push(...converted.held)
+        continue
+      }
       if (
         intent.rollback ||
         touchesDeferred(opts.defer, intent.wirePath, intent.base?.wirePath) ||
