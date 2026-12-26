@@ -1230,7 +1230,7 @@ export class Puller {
           independent: !!(recreatedSource || replacedBaseline || besideInstalledHead),
           matchesHead: !!matchesHead,
           matchesBaseline:
-            !occupiesHead &&
+            (!occupiesHead || aliasesBase) &&
             knownBytes.some((item) => item?.sha === proof.sha && item.size === proof.size),
         })
         if (
