@@ -105,6 +105,7 @@ export interface ScanResult {
 }
 
 export interface ScanOptions extends ScanScheduling {
+  recoveryPaths?: ReadonlySet<string>
   retries?: import('./fileRetry.js').FileRetries
   signal?: AbortSignal
   /** Durable scan hints only; uploads and pull writes still verify their actual bytes. */
@@ -470,7 +471,7 @@ export async function scan(
     skipped.push({ path, reason })
     opts.log?.(`scan: skipped ${path}: ${reason}`)
   }
-  const protectedPaths = await recoveryScanPaths(state)
+  const protectedPaths = opts.recoveryPaths ?? (await recoveryScanPaths(state))
   if (protectedPaths.size) {
     const previousFilter = filter
     filter = {

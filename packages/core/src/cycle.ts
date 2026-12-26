@@ -317,6 +317,7 @@ export class SyncCycle {
     const connectionPrepared = !!peerPort && !!client.prepareConnection
     const pendingCaptures = { paths: new Set<string>(), fileIds: new Set<string>() }
     const absentIntents = state.metadataKeys ? undefined : new Set<string>()
+    let noStartupIntents = false
     const recover = async (preparedHead?: Awaited<ReturnType<typeof prepareRemovalHeads>>) => {
       await this.retries.load()
       if (this.retryRefusedDirectories) this.rewind = true
@@ -382,6 +383,7 @@ export class SyncCycle {
           if (checkpoint) await checkpoint
           pendingFiles.add(entry.fileId)
         }
+      noStartupIntents = !!state.metadataKeys && pendingFiles.size === 0
       await recoverPullIntents(fs, state, await work.collect(pendingFiles), client, {
         filter: this.filter,
         absentIntents,
@@ -530,17 +532,21 @@ export class SyncCycle {
       await this.scanWork(
         () => client.scanLocal?.(scanningFs, this.ctx.signal?.()) ?? Promise.resolve()
       )
+    const quietStandalonePull =
+      !peerPort && earlyPull?.applied === 0 && earlyPull.held.length === 0 && !earlyPull.deferred
     const inspection = await this.scanWork(async () => {
-      const { filter, peers } = await peerScanFilter(
+      const { filter, peers, protectedPaths } = await peerScanFilter(
         this.ctx.opts.peerPublications,
         scanningFs,
         state,
         this.scanFilter,
         scheduling,
-        pendingCaptures
+        pendingCaptures,
+        undefined,
+        quietStandalonePull && noStartupIntents
       )
       if (peers?.changed) invalidateInventory()
-      return reconciliationScan(
+      const scan = await reconciliationScan(
         scanningFs,
         state,
         filter,
@@ -556,6 +562,7 @@ export class SyncCycle {
         this.retries,
         this.ctx.opts.yieldTask
       )
+      return { ...scan, protectedPaths }
     })
     const reconciliation = inspection.reconciliation
     if (!reconciling && reconciliation && reconciliation.phase !== 'complete')
@@ -704,14 +711,25 @@ export class SyncCycle {
       ('file_id' in op && waiting.has(op.file_id) && !confirmed.has(op.file_id)) ||
       client.pathRefusal?.(path) !== undefined ||
       !this.retries.ready(path, 'push', retryAttempt(op))
-    const { filter: currentFilter, peers } = await this.scanWork(() =>
+    const {
+      filter: currentFilter,
+      peers,
+      protectedPaths,
+    } = await this.scanWork(() =>
       peerScanFilter(
         this.ctx.opts.peerPublications,
         scanningFs,
         state,
         this.scanFilter,
         scheduling,
-        pendingCaptures
+        pendingCaptures,
+        quietStandalonePull &&
+          replayed === null &&
+          !releasedStaged &&
+          !reconciling &&
+          (!reconciliation || reconciliation.phase === 'complete')
+          ? inspection.protectedPaths
+          : undefined
       )
     )
     if (peers?.changed) invalidateInventory()
@@ -721,6 +739,7 @@ export class SyncCycle {
     )
     const found = await this.scanWork(() =>
       scan(scanningFs, state, currentFilter, {
+        recoveryPaths: peerPort ? undefined : protectedPaths,
         yieldTask: this.ctx.opts.yieldTask,
         retries: this.retries,
         signal: this.ctx.signal?.(),

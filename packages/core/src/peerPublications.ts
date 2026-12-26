@@ -411,9 +411,13 @@ export async function peerScanFilter(
   state: StateStore,
   filter: ScanFilter,
   scheduling: ScanScheduling,
-  pendingCaptures?: { paths: ReadonlySet<string>; fileIds: ReadonlySet<string> }
+  pendingCaptures?: { paths: ReadonlySet<string>; fileIds: ReadonlySet<string> },
+  knownRecoveryPaths?: ReadonlySet<string>,
+  noPullIntents = false
 ) {
-  const protectedPaths = await recoveryScanPaths(state)
+  const protectedPaths = knownRecoveryPaths
+    ? new Set(knownRecoveryPaths)
+    : await recoveryScanPaths(state, noPullIntents)
   for (const path of pendingCaptures?.paths ?? []) protectedPaths.add(caseKey(path))
   for (const id of pendingCaptures?.fileIds ?? []) {
     const entry = await state.byFileId(id)
@@ -452,6 +456,7 @@ export async function peerScanFilter(
           }
         : filter,
     peers,
+    protectedPaths,
   }
 }
 

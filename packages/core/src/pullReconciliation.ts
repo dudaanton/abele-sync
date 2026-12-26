@@ -249,7 +249,10 @@ export async function currentHeadOwners(state: StateStore): Promise<Map<string, 
 }
 
 /** Names reserved by unfinished local effects, read without inspecting file bodies. */
-export async function recoveryScanPaths(state: StateStore): Promise<Set<string>> {
+export async function recoveryScanPaths(
+  state: StateStore,
+  noPullIntents = false
+): Promise<Set<string>> {
   const paths = new Set<string>()
   const keys = await state.metadataKeys?.(prefix + 'file:')
   const owners = keys ? undefined : await currentHeadOwners(state)
@@ -262,7 +265,7 @@ export async function recoveryScanPaths(state: StateStore): Promise<Set<string>>
     if (!record || (owners && owners.get(id) !== record.revision)) continue
     for (const path of record.paths) paths.add(caseKey(path))
   }
-  for (const key of (await state.metadataKeys?.('pull-write:')) ?? []) {
+  for (const key of noPullIntents ? [] : ((await state.metadataKeys?.('pull-write:')) ?? [])) {
     await work.step()
     const names = legacyMoveNames(await state.getMeta?.(key))
     if (!names) continue
