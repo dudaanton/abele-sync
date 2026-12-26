@@ -79,6 +79,20 @@ function contentProof(event: unknown): Extract<V2Change, { type: 'content' }> {
   return proof
 }
 
+export async function previousDepartureContent(state: StateStore, row: DepartureObligation) {
+  const raw = await state.getMeta?.(membershipKey(row.event.file_id))
+  if (!raw) return null
+  const proof = decodeMembership(raw)
+  return proof.connection === row.connection &&
+    proof.generation === row.generation &&
+    proof.event.file_id === row.event.file_id &&
+    proof.event.path === row.event.path &&
+    proof.event.cursor < row.event.cursor &&
+    proof.event.item.kind !== 'directory'
+    ? proof.event.item
+    : null
+}
+
 function decodeMembership(raw: string): MembershipEvent {
   const proof = JSON.parse(raw) as MembershipEvent
   if (

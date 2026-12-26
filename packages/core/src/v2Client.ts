@@ -57,7 +57,7 @@ import { MEMBERS_KEY, reconcileGeneration } from './restoreGeneration.js'
 import type { StateEntry } from './state.js'
 import { Http, idempotency, type ClientOptions } from './http.js'
 import type { FileSystem } from './fs.js'
-import { fingerprintFile } from './fs.js'
+import { fingerprintFile, freshFingerprintFile } from './fs.js'
 import type { StateStore } from './state.js'
 import { sha256 } from './hash.js'
 import { V2Directories, type DirectoryReadback } from './v2Directories.js'
@@ -73,7 +73,7 @@ import type {
   DepartureObligation,
   MembershipEvent,
 } from './departureSettlement.js'
-import { predatesDeparture } from './departureSettlement.js'
+import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
 import { pullHistoryKey } from './pullHistory.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -861,6 +861,39 @@ export class V2EngineClient implements EngineClient {
         return false as const
     }
     if (base && !retain && !recreated) {
+      // A missed move can leave edits at the departed name while the ledger
+      // still points to an absent source. Preserve bytes distinct from both
+      // known versions before excluding the departed name from scanning.
+      if (
+        this.connectionInfo?.scope.kind === 'folder' &&
+        caseKey(base.wirePath) !== caseKey(event.path) &&
+        (await fs.stat(base.path)) === null
+      ) {
+        const previous = await previousDepartureContent(state, row)
+        const observed = previous && (await fs.stat(event.path))
+        if (previous && observed && !(await pathOccupant(fs, state, event.path, base.fileId))) {
+          const content = await freshFingerprintFile(fs, event.path, sha256, signal)
+          if (
+            content.sha !== base.sha &&
+            content.sha !== previous.sha &&
+            !(await moveToCopy(
+              this,
+              fs,
+              { excluded: (path) => this.departureExcluded(path) },
+              { path: event.path, label: 'local ', content: { ...content, mtime: observed.mtime } },
+              undefined,
+              async (path) =>
+                (await allowed(state)) &&
+                !(await pathOccupant(fs, state, path, base.fileId)) &&
+                (await peerOwnershipAllowed(peers, state, [{ path: event.path }, { path }], {
+                  row: null,
+                }))
+            ))
+          )
+            return false as const
+        }
+      }
+
       // If the ledger predates a case-only move, the two spellings can
       // resolve to the same replacement. A matching hash cannot settle ownership.
       if (

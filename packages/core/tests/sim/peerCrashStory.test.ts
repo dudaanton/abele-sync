@@ -1536,6 +1536,11 @@ it(
   () => recoveryMutationStory(72),
   120_000
 )
+it(
+  'preserves edits at an interrupted move destination that leaves scope (seed 75)',
+  () => recoveryMutationStory(75),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
