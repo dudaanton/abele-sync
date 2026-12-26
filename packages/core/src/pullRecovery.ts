@@ -423,6 +423,19 @@ async function recoverPullWrites(
         await retire(raw)
         continue
       }
+      // A committed installation can still have a staged decision after a
+      // crash. Retire the installation intent and its artifacts before holds.
+      if (
+        entry?.versionId === intent.versionId &&
+        entry.wirePath === intent.wirePath &&
+        entry.path === intent.target &&
+        entry.sha === intent.sha &&
+        entry.size === intent.size
+      ) {
+        await placer.settled(change)
+        await transact(state, clearRetries)
+        continue
+      }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) {
         // With every public path excluded, this intent cannot authorize any
         // placement. Retire its private artifacts while leaving public bytes.
