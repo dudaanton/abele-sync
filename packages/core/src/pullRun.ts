@@ -2432,8 +2432,10 @@ export class Puller {
       !entry ||
       !peers?.withEffectTurn ||
       !peers.lookupInstallationHistory ||
-      change.op !== 'modify' ||
-      entry.wirePath !== change.path ||
+      !(
+        (change.op === 'modify' && entry.wirePath === change.path) ||
+        (change.op === 'move' && entry.wirePath === change.prev_path)
+      ) ||
       this.opts.filter.excluded(entry.wirePath, entry.size) ||
       touchesDeferred(this.opts.defer, entry.wirePath) ||
       first === undefined ||

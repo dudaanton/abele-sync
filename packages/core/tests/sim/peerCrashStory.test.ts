@@ -1948,6 +1948,11 @@ it.each([5427, 5886])(
   (seed) => recoveryMutationStory(seed),
   120_000
 )
+it(
+  'preserves a recreation when a peer-installed update is followed by a rename (seed 7374)',
+  () => recoveryMutationStory(7374),
+  120_000
+)
 
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
