@@ -851,12 +851,12 @@ export class V2EngineClient implements EngineClient {
       }
       return !this.onRemoval || (await this.onRemoval(event.file_id, event.path))
     }
-    // A replacement may already own the new spelling of a case-only move.
+    // A replacement may already own the departing name or its new spelling.
     // Finish the old identity without removing the object or excluding its name.
     if (
       base &&
       this.connectionInfo?.scope.kind === 'folder' &&
-      base.wirePath !== event.path &&
+      (base.wirePath !== event.path || peers) &&
       caseKey(base.wirePath) === caseKey(event.path) &&
       !this.onRemoval &&
       !this.onRemovalCohort &&
@@ -864,8 +864,12 @@ export class V2EngineClient implements EngineClient {
     ) {
       const replacementOwnsPath = async (tx: StateStore) => {
         if ([base.path, event.path].some((path) => this.departureExcluded(path))) return false
-        const identity = await fs.fileIdentity?.(base.path)
-        if (!identity || identity !== (await fs.fileIdentity?.(event.path))) return false
+        if (base.path !== event.path && fs.pathKey?.(base.path) !== fs.pathKey?.(event.path))
+          return false
+        if (base.path !== event.path && !fs.pathKey) {
+          const identity = await fs.fileIdentity?.(base.path)
+          if (!identity || identity !== (await fs.fileIdentity?.(event.path))) return false
+        }
         const current = await tx.byFileId(event.file_id)
         if (current && (current.path !== base.path || current.versionId !== base.versionId))
           return false
@@ -874,20 +878,27 @@ export class V2EngineClient implements EngineClient {
         )
           return false
         const local = await tx.get(event.path)
-        if (
+        const publishedLocally =
           local &&
           local.fileId !== base.fileId &&
           (await olderPull(tx, { file_id: local.fileId, seq: event.cursor }, local))
-        )
-          return true
-        const proof = await peers?.lookup({ path: event.path })
+        const proof = publishedLocally ? undefined : await peers?.lookup({ path: event.path })
+        const replacement =
+          publishedLocally ||
+          (proof?.status === 'published' &&
+            proof.generation === row.generation &&
+            proof.seq > event.cursor &&
+            proof.entry.fileId !== base.fileId &&
+            proof.entry.wirePath === event.path &&
+            proof.observed?.path === event.path)
         return (
-          proof?.status === 'published' &&
-          proof.generation === row.generation &&
-          proof.seq > event.cursor &&
-          proof.entry.fileId !== base.fileId &&
-          proof.entry.wirePath === event.path &&
-          proof.observed?.path === event.path
+          planRecovery({
+            evidence: 'committed',
+            scope: 'included',
+            head: 'sequenced removal',
+            source: { kind: 'absent' },
+            target: { kind: 'present', ownership: replacement ? 'independent' : 'unverified' },
+          }) === 'preserve'
         )
       }
       if (await replacementOwnsPath(state))

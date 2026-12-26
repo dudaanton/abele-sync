@@ -1533,9 +1533,8 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))
       )
     } else if (written && restoredBase) {
-      expect(new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))).toEqual(
-        written
-      )
+      // Departures revoke scoped history access, even to a formerly visible version.
+      expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(written)
       expect(live.filter((row) => row.sha === writtenSha && row.file_id !== first.file_id)).toEqual(
         []
       )
@@ -1798,6 +1797,16 @@ it(
 it(
   'retires a peer baseline when a prior capture already removed the departing file',
   () => recoveryMutationStory(284),
+  120_000
+)
+it(
+  'finishes a departure behind a peer-published replacement at the tracked name',
+  () => recoveryMutationStory(179),
+  120_000
+)
+it(
+  'verifies restored base bytes after the file leaves the token scope',
+  () => recoveryMutationStory(410),
   120_000
 )
 if (recoveryMutationSeeds.length)
