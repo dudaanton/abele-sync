@@ -1179,7 +1179,6 @@ export class V2EngineClient implements EngineClient {
         pending.from === null &&
         !pending.rollback &&
         !pending.retiring &&
-        pending.heldOrder === undefined &&
         pending.target === event.path &&
         pending.wirePath === event.path &&
         pending.seq !== undefined &&

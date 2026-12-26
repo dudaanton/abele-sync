@@ -1159,6 +1159,7 @@ it('keeps a differing byte subject to the visible-edit oracle', async () => {
   edited[0] = edited[0]! ^ 1
   expect(await matchesTrackedRecreation(baseline.path, tracked, baseline)).toBe(true)
   expect(await matchesTrackedRecreation(baseline.path, edited, baseline)).toBe(false)
+  expect(await matchesTrackedRecreation('vacated.bin', tracked, baseline)).toBe(false)
   expect(() => expectVisibleEdit([tracked], edited)).toThrow()
   const pending = { ...baseline, path: 'pending.bin' }
   expect(await matchesTrackedRecreation(pending.path, tracked, pending)).toBe(true)
@@ -1467,7 +1468,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     let restoredBase = false
     let interruptedCreate = false
     let undecidableMoveTarget: string | undefined
-    let equalReplacementAtAlias = false
+    let equalTrackedReplacement = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
@@ -1476,6 +1477,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       written = bytes(value)
       let originalAlreadyCaptured = false
       let originalAtMoveTarget = false
+      let exactPendingCreate = false
       const originalIdentities = new Set<string>()
       if (local === 'recreate') {
         const present = fs.snapshot()
@@ -1483,6 +1485,18 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         if (!previous && (await fs.stat(path)) === null) {
           const raw = await ledgers[0]!.getMeta(`pull-write:${first.file_id}`)
           const pending = raw ? decodePullIntent(raw, first.file_id) : null
+          exactPendingCreate =
+            effect === 'create' &&
+            pending?.base === null &&
+            pending.from === null &&
+            pending.wirePath === path &&
+            !pending.retiring &&
+            !pending.rollback &&
+            (await matchesTrackedRecreation(path, written, {
+              path: pending.target,
+              sha: pending.sha,
+              size: pending.size,
+            }))
           const moved = pending ? present.get(pending.target) : undefined
           originalAtMoveTarget =
             pending?.from === path &&
@@ -1567,16 +1581,19 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         !originalAlreadyCaptured &&
         !originalAtMoveTarget &&
         (trackedBefore === null ||
-          (trackedBefore.sha === first.sha && trackedBefore.size === first.size)) &&
+          (trackedBefore.path === path &&
+            trackedBefore.sha === first.sha &&
+            trackedBefore.size === first.size)) &&
         !provenReplacement &&
-        (trackedBefore !== null ||
+        (exactPendingCreate ||
+          trackedBefore !== null ||
           recreationBefore?.sha != null ||
           recreationBefore?.otherName === true) &&
         (await matchesTrackedRecreation(path, written, first))
-      equalReplacementAtAlias =
+      equalTrackedReplacement =
         provenReplacement &&
-        effect === 'case rename' &&
-        fs.pathKey(source) === fs.pathKey(target) &&
+        (trackedBefore?.path === path ||
+          (effect === 'case rename' && fs.pathKey(source) === fs.pathKey(target))) &&
         trackedBefore?.sha === first.sha &&
         trackedBefore.size === first.size &&
         (await matchesTrackedRecreation(path, written, first))
@@ -1706,7 +1723,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     } else if (
       written &&
       (restoredBase ||
-        (equalReplacementAtAlias &&
+        (equalTrackedReplacement &&
           !live.some((row) => row.sha === writtenSha && row.file_id !== first.file_id)))
     ) {
       // Departures revoke scoped history access, even to a formerly visible version.
@@ -1837,6 +1854,18 @@ it(
 
 it.each([5133, 5956, 5546, 5417])(
   'settles the equal recreation of a pending create before upload (seed %i)',
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
+
+it.each([5405, 5703])(
+  'classifies a recreation using its tracked name and exact bytes (seed %i)',
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
+
+it.each([5427, 5886])(
+  'preserves a recreation after a peer installed the skipped update (seed %i)',
   (seed) => recoveryMutationStory(seed),
   120_000
 )

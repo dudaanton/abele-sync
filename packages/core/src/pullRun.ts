@@ -2425,13 +2425,70 @@ export class Puller {
 
   /* ── One change ──────────────────────────────────────────────────────── */
 
+  private async rebaseSkippedPeerUpdate(change: ChangeItem, entry: StateEntry | null) {
+    const peers = this.opts.peerPublications
+    const first = this.coverage.get(change.file_id)
+    if (
+      !entry ||
+      !peers?.withEffectTurn ||
+      !peers.lookupInstallationHistory ||
+      change.op !== 'modify' ||
+      entry.wirePath !== change.path ||
+      this.opts.filter.excluded(entry.wirePath, entry.size) ||
+      touchesDeferred(this.opts.defer, entry.wirePath) ||
+      first === undefined ||
+      first >= change.seq
+    )
+      return entry
+    return peers.withEffectTurn(async () => {
+      const history = await peers.lookupInstallationHistory!(entry.fileId)
+      if (
+        !history ||
+        history.seq < first ||
+        history.seq >= change.seq ||
+        history.entry.fileId !== entry.fileId ||
+        history.entry.path !== entry.path ||
+        history.entry.versionId === entry.versionId ||
+        (history.entry.sha === entry.sha && history.entry.size === entry.size) ||
+        history.generation !== (await generationOf(this.state)) ||
+        (await olderPull(this.state, { file_id: entry.fileId, seq: history.seq }, entry))
+      )
+        return entry
+      if ((await this.fs.stat(entry.path)) === null) return entry
+      const observed = await freshFingerprintFile(this.fs, entry.path, this.hash, this.opts.signal)
+      if (observed.sha !== entry.sha || observed.size !== entry.size) return entry
+      return transact(this.state, async (tx) => {
+        if (
+          (await tx.getJournal()) ||
+          (await tx.getMeta?.(`pull-write:${entry.fileId}`)) != null ||
+          (await reconciliationById(tx, entry.fileId)) !== null ||
+          !replayAuthority(entry.fileId, entry, await tx.byFileId(entry.fileId), null) ||
+          (peers.lookupReconciliation &&
+            (await peers.lookupReconciliation({ fileId: entry.fileId })).status !== 'none')
+        )
+          return entry
+        const base = { ...history.entry, ctime: undefined }
+        await tx.put(base)
+        await recordKnown(
+          tx,
+          { file_id: base.fileId, version_id: base.versionId, seq: history.seq },
+          history.generation
+        )
+        return base
+      })
+    }, this.opts.signal)
+  }
+
   private async take(
     change: ChangeItem,
     fetched: Map<string, Uint8Array>,
     local: Map<string, StateEntry>,
     attempt: TakeAttempt
   ): Promise<void> {
-    const entry = await this.state.byFileId(change.file_id)
+    const entry = await this.rebaseSkippedPeerUpdate(
+      change,
+      await this.state.byFileId(change.file_id)
+    )
     if (entry && this.opts.retries?.hasPullRecovery(entry.wirePath)) {
       attempt.held = true
       return
