@@ -1158,8 +1158,33 @@ it('keeps a differing byte subject to the visible-edit oracle', async () => {
   expect(await matchesTrackedRecreation(pending.path, tracked, pending)).toBe(true)
   expect(await matchesTrackedRecreation(pending.path, edited, pending)).toBe(false)
   expect(await matchesTrackedRecreation(baseline.path, tracked, pending)).toBe(false)
-  expect(await matchesTrackedRecreation(pending.path, tracked, { ...pending, sha: null })).toBe(false)
+  expect(await matchesTrackedRecreation(pending.path, tracked, { ...pending, sha: null })).toBe(
+    false
+  )
   expectVisibleEdit([edited], edited)
+})
+
+function expectInterruptedCreateCopies(
+  copies: readonly { path: string; sha: string | null; size: number | null }[],
+  baseline: { path: string; sha: string | null; size: number | null },
+  converged: boolean
+): void {
+  expect(converged).toBe(true)
+  expect(copies.length).toBeLessThanOrEqual(1)
+  for (const copy of copies) expect(copy).toMatchObject(baseline)
+}
+
+it('bounds the interrupted-create exception to one converged exact copy', () => {
+  const baseline = { path: 'old.bin', sha: 'original', size: 16 }
+  expectInterruptedCreateCopies([baseline], baseline, true)
+  expect(() => expectInterruptedCreateCopies([baseline, baseline], baseline, true)).toThrow()
+  expect(() =>
+    expectInterruptedCreateCopies([{ ...baseline, sha: 'changed' }], baseline, true)
+  ).toThrow()
+  expect(() =>
+    expectInterruptedCreateCopies([{ ...baseline, path: 'other.bin' }], baseline, true)
+  ).toThrow()
+  expect(() => expectInterruptedCreateCopies([baseline], baseline, false)).toThrow()
 })
 
 async function recoveryMutationStory(seed: number, pushCacheCut = false, expectRestore = false) {
@@ -1410,6 +1435,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     const diskPath = (await fs.stat(target)) ? target : source
     let written: Uint8Array | undefined
     let restoredBase = false
+    let interruptedCreate = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
@@ -1431,6 +1457,13 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
       else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
       restoredBase = local === 'recreate' && (await matchesTrackedRecreation(path, written, first))
+      interruptedCreate =
+        restoredBase &&
+        effect === 'create' &&
+        remoteAction === 'rename' &&
+        /^saved\.disk\.conditionalFile#/.test(cuts[0] ?? '') &&
+        recreationBefore?.sha === first.sha &&
+        (await ledgers[0]!.byFileId(first.file_id)) === null
     } else if (local === 'delete' && (await fs.stat(diskPath))) {
       await fs.remove(diskPath)
       userDeleted = true
@@ -1550,9 +1583,24 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     } else if (written && restoredBase) {
       // Departures revoke scoped history access, even to a formerly visible version.
       expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(written)
-      expect(live.filter((row) => row.sha === writtenSha && row.file_id !== first.file_id)).toEqual(
-        []
-      )
+      const copies = live.filter((row) => row.file_id !== first.file_id)
+      if (interruptedCreate) {
+        for (const index of ledgers.keys()) await sync(index)
+        expect((await scopedRemote.manifest()).items).toEqual(head.items)
+        const expected = new Map(live.map((row) => [row.file_id, row.version_id]))
+        for (const state of ledgers) {
+          const tracked = new Map<string, string>()
+          for await (const row of state.all()) tracked.set(row.fileId, row.versionId)
+          expectInterruptedCreateCopies(
+            copies,
+            { path: source, sha: first.sha, size: first.size },
+            tracked.size === expected.size &&
+              [...tracked].every(([id, version]) => expected.get(id) === version)
+          )
+        }
+      } else {
+        expect(copies.filter((row) => row.sha === writtenSha)).toEqual([])
+      }
       const visibleBasePaths: string[] = []
       for (const [path, content] of fs.snapshot()) {
         if (!path.startsWith('.abele-sync/') && (await sha256(content)) === writtenSha)
