@@ -1045,15 +1045,7 @@ export class Puller {
     const peers = this.opts.peerPublications
     const preserve = async () => {
       const record = await reconciliationById(this.state, id)
-      if (
-        !record ||
-        (row &&
-          record.baseline &&
-          !record.interruptedMove &&
-          !record.baselineIdentity &&
-          !peers?.reconciliationOwner)
-      )
-        return true
+      if (!record) return true
       if (record.revision !== revision || (await generationOf(this.state)) !== generation)
         return false
       if (

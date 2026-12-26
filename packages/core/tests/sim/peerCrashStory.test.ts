@@ -1683,6 +1683,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it.each([3166, 3201, 3291])(
+  'preserves a standalone edit before recovering a newer remote head (seed %i)',
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
 it.each([150, 421])(
   'preserves edits at an interrupted move before settling departure (seed %i)',
   (seed) => recoveryMutationStory(seed),
