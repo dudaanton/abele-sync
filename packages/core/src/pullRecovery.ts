@@ -1341,6 +1341,24 @@ async function recoverStandalonePullWrites(
             continue
           }
           const unprovenStageSource = canRebindStage && intent.sourceIdentity === undefined
+          if (
+            source &&
+            unprovenStageSource &&
+            !intent.moveCompleted &&
+            intent.heldOrder === undefined &&
+            kindOf(intent.wirePath, '') === 'attachment' &&
+            intent.sha === intent.base.sha &&
+            intent.size === intent.base.size &&
+            source.size === intent.base.size &&
+            source.mtime === intent.base.mtime &&
+            (await proveMoveTarget(fs, intent.from, null, intent.base, opts.signal)).sha ===
+              intent.base.sha
+          ) {
+            // Only the private download started. Let the next pull move the
+            // unchanged tracked file under its normal placement guards.
+            await placer.pending.retireDecision(change)
+            continue
+          }
           recreatedSource =
             source !== null &&
             (unprovenStageSource ||
