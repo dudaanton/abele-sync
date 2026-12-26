@@ -1131,12 +1131,35 @@ export class Puller {
           )
             continue
         }
+        let oneCopyAlreadyPreserved = false
         if (
-          movedBaseline &&
-          (!row ||
-            row.sha !== proof.sha ||
-            row.size !== proof.size ||
-            caseKey(path) !== caseKey(row.path))
+          identity === undefined &&
+          record.interruptedMove &&
+          record.paths[0] === path &&
+          row !== null &&
+          base?.versionId === row.version_id &&
+          base.wirePath === row.path &&
+          caseKey(path) !== caseKey(base.path) &&
+          record.baseline?.sha === proof.sha &&
+          record.baseline.size === proof.size &&
+          record.artifacts.some(({ kind }) => kind === 'stage')
+        ) {
+          for (const copy of record.preservedCopies ?? []) {
+            if (!(await this.fs.stat(copy))) continue
+            const saved = await freshFingerprintFile(this.fs, copy, this.hash, this.opts.signal)
+            if (saved.sha === proof.sha && saved.size === proof.size) {
+              oneCopyAlreadyPreserved = true
+              break
+            }
+          }
+        }
+        if (
+          oneCopyAlreadyPreserved ||
+          (movedBaseline &&
+            (!row ||
+              row.sha !== proof.sha ||
+              row.size !== proof.size ||
+              caseKey(path) !== caseKey(row.path)))
         ) {
           const retained = await retainRemoval(
             this.fs,

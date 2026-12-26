@@ -1170,7 +1170,7 @@ it('keeps a differing byte subject to the visible-edit oracle', async () => {
   expectVisibleEdit([edited], edited)
 })
 
-function expectInterruptedCreateCopies(
+function expectOneExactRecoveryCopy(
   copies: readonly { path: string; sha: string | null; size: number | null }[],
   baseline: { path: string; sha: string | null; size: number | null },
   converged: boolean
@@ -1182,15 +1182,15 @@ function expectInterruptedCreateCopies(
 
 it('bounds the interrupted-create exception to one converged exact copy', () => {
   const baseline = { path: 'old.bin', sha: 'original', size: 16 }
-  expectInterruptedCreateCopies([baseline], baseline, true)
-  expect(() => expectInterruptedCreateCopies([baseline, baseline], baseline, true)).toThrow()
+  expectOneExactRecoveryCopy([baseline], baseline, true)
+  expect(() => expectOneExactRecoveryCopy([baseline, baseline], baseline, true)).toThrow()
   expect(() =>
-    expectInterruptedCreateCopies([{ ...baseline, sha: 'changed' }], baseline, true)
+    expectOneExactRecoveryCopy([{ ...baseline, sha: 'changed' }], baseline, true)
   ).toThrow()
   expect(() =>
-    expectInterruptedCreateCopies([{ ...baseline, path: 'other.bin' }], baseline, true)
+    expectOneExactRecoveryCopy([{ ...baseline, path: 'other.bin' }], baseline, true)
   ).toThrow()
-  expect(() => expectInterruptedCreateCopies([baseline], baseline, false)).toThrow()
+  expect(() => expectOneExactRecoveryCopy([baseline], baseline, false)).toThrow()
 })
 
 async function recoveryMutationStory(seed: number, pushCacheCut = false, expectRestore = false) {
@@ -1447,6 +1447,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     let written: Uint8Array | undefined
     let restoredBase = false
     let interruptedCreate = false
+    let undecidableMove = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
@@ -1469,6 +1470,16 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             moved !== undefined &&
             moved.length === pending.size &&
             (await sha256(moved)) === pending.sha
+          undecidableMove =
+            !identity &&
+            effect === 'move' &&
+            pending?.from === path &&
+            pending.base?.versionId === first.version_id &&
+            pending.stageId !== undefined &&
+            pending.sha !== first.sha &&
+            moved !== undefined &&
+            moved.length === first.size &&
+            (await sha256(moved)) === first.sha
           for (const capture of await retentionSnapshot(fs)) {
             if (
               capture.path === path &&
@@ -1667,16 +1678,25 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       // Departures revoke scoped history access, even to a formerly visible version.
       expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(written)
       const copies = live.filter((row) => row.file_id !== first.file_id)
-      if (interruptedCreate) {
+      if (interruptedCreate || undecidableMove) {
         for (const index of ledgers.keys()) await sync(index)
         expect((await scopedRemote.manifest()).items).toEqual(head.items)
         const expected = new Map(live.map((row) => [row.file_id, row.version_id]))
         for (const state of ledgers) {
           const tracked = new Map<string, string>()
           for await (const row of state.all()) tracked.set(row.fileId, row.versionId)
-          expectInterruptedCreateCopies(
+          expectOneExactRecoveryCopy(
             copies,
-            { path: source, sha: first.sha, size: first.size },
+            {
+              path: undecidableMove
+                ? source.replace(
+                    /\.bin$/,
+                    ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
+                  )
+                : source,
+              sha: first.sha,
+              size: first.size,
+            },
             tracked.size === expected.size &&
               [...tracked].every(([id, version]) => expected.get(id) === version)
           )
