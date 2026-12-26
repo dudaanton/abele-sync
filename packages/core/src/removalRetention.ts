@@ -436,12 +436,21 @@ export async function retentionSnapshot(
 export async function replacesCapturedRemoval(
   fs: FileSystem,
   path: string,
-  sha?: string
+  base?: Pick<StateEntry, 'fileId' | 'versionId' | 'sha'>
 ): Promise<boolean> {
   const identity = await fs.fileIdentity?.(path)
   if (identity == null) return false
   for (const row of await retentionSnapshot(fs)) {
-    if (row.path !== path || row.phase !== 'committed' || (sha && row.expected.sha !== sha))
+    if (
+      row.path !== path ||
+      row.phase !== 'committed' ||
+      (base &&
+        (row.expected.sha !== base.sha ||
+          !('fileId' in row.expected) ||
+          row.expected.fileId !== base.fileId ||
+          !('versionId' in row.expected) ||
+          row.expected.versionId !== base.versionId))
+    )
       continue
     const victim = await fs.fileIdentity?.(row.victim)
     if (victim != null && victim !== identity) return true

@@ -1122,7 +1122,7 @@ export class V2EngineClient implements EngineClient {
       (base
         ? !this.onRemoval && !this.onRemovalCohort && event.path === base.wirePath
         : (await tx.getMeta?.(pullHistoryKey(event.file_id))) != null) &&
-      (await replacesCapturedRemoval(fs, base?.path ?? event.path, base?.sha))
+      (await replacesCapturedRemoval(fs, base?.path ?? event.path, base ?? undefined))
     const uninstalled =
       this.connectionInfo?.scope.kind === 'folder' ? await recreatedUninstalled(state) : null
     let previousContent: ReturnType<typeof previousDepartureContent> | undefined

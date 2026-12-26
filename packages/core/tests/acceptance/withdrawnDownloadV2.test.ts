@@ -88,6 +88,33 @@ it.each(['at once', 'after an earlier build gave up on it'] as const)(
   }
 )
 
+it('captures a second departure after the same bytes return to the share', async () => {
+  const s = await shared()
+  try {
+    const path = 'Shared/Again.md'
+    const file = await s.create(path, 'same bytes\n')
+    await s.b.sync('shared')
+    const move = async (version: { file_id: string; version_id: string }, to: string) => {
+      const result = (await s.withdraw(version, to)).results[0]!
+      expect(result.status).toBe('applied')
+      if (result.status !== 'applied') throw new Error('move did not apply')
+      return result
+    }
+    const departed = await move(file, 'Private/Again.md')
+    await s.b.sync('shared')
+    expect(await s.b.fs.stat(path)).toBeNull()
+    const returned = await move(departed, path)
+    await s.b.sync('shared')
+    expect(await s.b.text(path)).toBe('same bytes\n')
+    await move(returned, 'Private/Again.md')
+    await s.b.sync('shared')
+    expect(await s.b.fs.stat(path)).toBeNull()
+    expect((await s.owner.manifest()).items.filter((row) => row.path === path)).toEqual([])
+  } finally {
+    await s.f.close()
+  }
+})
+
 it('an interrupted download whose version the server no longer keeps gives way to the newer one', async () => {
   const s = await shared()
   try {
