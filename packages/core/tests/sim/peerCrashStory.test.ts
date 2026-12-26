@@ -1326,6 +1326,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     )
     const diskPath = (await fs.stat(target)) ? target : source
     let written: Uint8Array | undefined
+    let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
       const path = local === 'recreate' ? source : diskPath
@@ -1338,7 +1339,8 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       userDeleted = true
     } else if (local === 'rename' && (await fs.stat(diskPath))) {
       written = await fs.read(diskPath)
-      await fs.move(diskPath, prefix + 'Files/local.bin')
+      renamed = { path: prefix + 'Files/local.bin', version: current.version_id, sha: current.sha }
+      await fs.move(diskPath, renamed.path)
     } else if (local === 'exclude') settings.excludedFolders.push(prefix + 'Files')
 
     if (remoteAction === 'folder') await commit({ op: 'mkdir', path: prefix + 'Arrived' })
@@ -1391,7 +1393,22 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       }
     }
     expect(fs.stages.size).toBe(0)
-    if (written) {
+    const restoredRename =
+      written &&
+      renamed &&
+      renamed.sha === (await sha256(written)) &&
+      remoteAction === 'restore' &&
+      live.some((row) => row.file_id === first.file_id && row.path === renamed?.path)
+    if (written && renamed && restoredRename) {
+      // A server restore changes the live bytes. Prove the rename reached
+      // the original identity and the bytes it moved are still in history.
+      expect(new Uint8Array(await scopedRemote.content(first.file_id, renamed.version))).toEqual(
+        written
+      )
+      expect(await fs.read(renamed.path)).toEqual(
+        new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))
+      )
+    } else if (written) {
       const visible = [...fs.snapshot()]
         .filter(([name]) => !name.startsWith('.abele-sync/'))
         .map(([, content]) => content)
@@ -1480,6 +1497,11 @@ it(
 it(
   'publishes a recovered deletion before adopting its replacement (seed 47)',
   () => recoveryMutationStory(47),
+  120_000
+)
+it(
+  'converges a local rename with a remote restore and retains the prior version (seed 38)',
+  () => recoveryMutationStory(38),
   120_000
 )
 if (recoveryMutationSeeds.length)
