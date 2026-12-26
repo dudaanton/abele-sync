@@ -1990,6 +1990,11 @@ it(
   120_000
 )
 it(
+  'rechecks a held server move when its bytes survive at a third name (seed 7532)',
+  () => recoveryMutationStory(7532),
+  120_000
+)
+it(
   'does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000

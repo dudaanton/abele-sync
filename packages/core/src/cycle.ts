@@ -805,8 +805,8 @@ export class SyncCycle {
           peerPort &&
           row &&
           !confirmed.has(op.file_id) &&
-          pendingMove?.op === 'modify' &&
-          pendingMove.path === row.wirePath
+          ((pendingMove?.op === 'modify' && pendingMove.path === row.wirePath) ||
+            pendingMove?.op === 'move')
         ) {
           for (const [path, sha] of found.hashes) {
             const checkpoint = work.step()
@@ -833,9 +833,10 @@ export class SyncCycle {
               (pendingMove.path !== row.wirePath || heldBytesElsewhere)) ||
             (peerPort &&
               pendingMove?.op === 'move' &&
-              pendingMove.prev_path !== null &&
-              pendingMove.prev_path !== row.wirePath &&
-              (await fs.stat(pendingMove.prev_path)) !== null))
+              (heldBytesElsewhere ||
+                (pendingMove.prev_path !== null &&
+                  pendingMove.prev_path !== row.wirePath &&
+                  (await fs.stat(pendingMove.prev_path)) !== null))))
         ) {
           movedSources.add(op.file_id)
           found.dirty.delete(row.wirePath)
