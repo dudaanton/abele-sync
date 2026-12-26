@@ -1,4 +1,5 @@
 import {
+  currentHeadOwners,
   journalRecoveryRestrictions,
   reconciliationByPath,
   releaseReconciliation,
@@ -1287,9 +1288,23 @@ export async function recoverRemovals(
       if (row.decision && !state && !ephemeral) continue
       let raw = row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
       let decision = raw ? (JSON.parse(raw) as Decision) : null
-      const pathAvailable = async (ledger: StateStore, path: string) =>
+      // The standalone absent head can acknowledge an already captured base
+      // while current-head recovery still owns the other name of its move.
+      const absentMoveRevision =
+        state &&
+        !policy.peerPublications &&
+        decision &&
+        preparedHead?.decisions.get(row.decision ?? '') === raw &&
+        preparedHead.generation === (await generationOf(state)) &&
+        preparedHead.heads &&
+        !preparedHead.heads.has(decision.base.fileId)
+          ? (await currentHeadOwners(state)).get(decision.base.fileId)
+          : undefined
+      const pathAvailable = async (ledger: StateStore, path: string, settlingAbsent = false) =>
         (await reconciliationByPath(ledger, path)).every(
-          (claim) => claim.fileId === decision?.base.fileId && claim.revision === row.id
+          (claim) =>
+            claim.fileId === decision?.base.fileId &&
+            (claim.revision === row.id || (settlingAbsent && claim.revision === absentMoveRevision))
         )
       // Another claim can fence public writes while our empty allocation still
       // needs cleanup. With no victim, retiring that allocation touches no file.
@@ -1298,7 +1313,7 @@ export async function recoverRemovals(
         !decision?.committed &&
         (row.phase === 'held' || row.phase === 'prepared') &&
         (journalBlocks?.(decision?.base.fileId, [row.path]) ||
-          (!(await pathAvailable(state, row.path)) &&
+          (!(await pathAvailable(state, row.path, true)) &&
             !(
               ((!row.decision && !row.publication) ||
                 (decision?.id === row.id && decision.base.path === row.path)) &&
@@ -1365,7 +1380,7 @@ export async function recoverRemovals(
               (await tx.getMeta?.(row.decision!)) !== raw ||
               (await tx.getMeta?.(pointerKey(base))) !== row.id ||
               (await generationOf(tx)) !== generation ||
-              !(await pathAvailable(tx, row.path)) ||
+              !(await pathAvailable(tx, row.path, true)) ||
               (await journalRecoveryRestrictions(tx))(base.fileId, [row.path])
             )
               return false
