@@ -4,6 +4,7 @@ import {
   MemoryFileSystem,
   MemoryStateStore,
   recoverPullIntents,
+  peerEffectQueue,
   recoverPendingPullWrites,
   scan,
   sha256,
@@ -13,7 +14,12 @@ import {
 import { SimScheduler } from '../sim/scheduler.js'
 import { MemoryStreamingFS } from '../sim/streamingMemoryFs.js'
 import { EAGER_READ_CAP } from '../../src/fs.js'
-import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
+import {
+  currentHeadOwners,
+  lookupReconciliation,
+  saveCurrentHeadOwners,
+  writeReconciliation,
+} from '../../src/pullReconciliation.js'
 import releasedPulls from '../fixtures/released-pull-5ee4498.json' with { type: 'json' }
 
 for (const image of releasedPulls.filter(({ phase }) => phase !== 'installed-stage'))
@@ -272,11 +278,72 @@ describe('normal-pull recovery before engine activation', () => {
     'moved and then edited here',
     'not moved yet',
     'edited without conditional moves',
+  ] as const)(
+    'one connection rolls back a move whose version the server no longer has (%s)',
+    async (where) => {
+      const fs = new MemoryFileSystem(),
+        state = new MemoryStateStore(),
+        bytes = new Uint8Array([1, 2, 3])
+      const base = {
+        path: 'old.bin',
+        wirePath: 'old.bin',
+        fileId: 'file',
+        versionId: 'old',
+        sha: await sha256(bytes),
+        size: 3,
+        mtime: 1,
+      }
+      const noConditionalMove = where === 'edited without conditional moves'
+      const edited = where === 'moved and then edited here' || noConditionalMove
+      const at = where === 'not moved yet' ? 'old.bin' : 'new.bin'
+      const here = edited ? new Uint8Array([7]) : bytes
+      await fs.writeAtomic(at, here, edited ? 5 : 1)
+      await state.put(base)
+      const intent = {
+        fileId: 'file',
+        versionId: 'new',
+        wirePath: 'new.bin',
+        sha: 'a'.repeat(64),
+        size: 9,
+        mtime: 2,
+        target: 'new.bin',
+        from: 'old.bin',
+        base,
+        sourceIdentity: (await fs.fileIdentity(at))!,
+      }
+      await state.setMeta('pull-write:file', JSON.stringify(intent))
+      const client = {
+        getBlob: async () => {
+          throw new AbeleError('not_found', 'no file in this scope')
+        },
+      }
+      if (noConditionalMove) {
+        Object.defineProperty(fs, 'conditionalFile', { value: undefined })
+        await expect(recoverPendingPullWrites(fs, state, ['file'], client)).rejects.toThrow()
+        expect(await state.getMeta('pull-write:file')).toBe(JSON.stringify(intent))
+        expect(await fs.stat('old.bin')).toBeNull()
+        expect(await fs.read('new.bin')).toEqual(here)
+        return
+      }
+      await recoverPendingPullWrites(fs, state, ['file'], client)
+      expect(await state.getMeta('pull-write:file')).toBeNull()
+      expect(await state.byFileId('file')).toEqual(base)
+      // Return the moved bytes to the tracked path, including any local edit.
+      const kept = 'old.bin'
+      expect(await fs.read(kept)).toEqual(here)
+      expect(await fs.stat('new.bin')).toBeNull()
+    }
+  )
+  it.each([
+    'already moved',
+    'moved and then edited here',
+    'not moved yet',
+    'edited without conditional moves',
     'edited on a host without file identity',
     'legacy already moved',
     'legacy edited at target',
     'legacy not moved yet',
-    'compatibility edited at target',
+    'peer handoff owns edited destination',
     'released rollback at source',
   ] as const)('protects both names of an interrupted move during handoff (%s)', async (where) => {
     const fs = new MemoryFileSystem(),
@@ -296,7 +363,7 @@ describe('normal-pull recovery before engine activation', () => {
     const edited =
       where === 'moved and then edited here' ||
       where === 'legacy edited at target' ||
-      where === 'compatibility edited at target' ||
+      where === 'peer handoff owns edited destination' ||
       where === 'released rollback at source' ||
       noConditionalMove ||
       noIdentity
@@ -339,10 +406,42 @@ describe('normal-pull recovery before engine activation', () => {
     if (noConditionalMove) Object.defineProperty(fs, 'conditionalFile', { value: undefined })
     const before = [...fs.snapshot()]
     const recover =
-      where === 'compatibility edited at target' || where === 'released rollback at source'
+      where === 'peer handoff owns edited destination' || where === 'released rollback at source'
         ? recoverPendingPullWrites
         : recoverPullIntents
-    await recover(fs, state, ['file'], client)
+    const peer = new MemoryStateStore()
+    const withEffectTurn = peerEffectQueue()
+    const peerOwnsDestination = where === 'peer handoff owns edited destination'
+    if (peerOwnsDestination) {
+      await writeReconciliation(peer, base.fileId, {
+        schema: 1,
+        connection: 'other',
+        generation: null,
+        revision: 'peer-handoff',
+        fileId: base.fileId,
+        paths: [intent.target],
+        baseline: { ...base, path: intent.target, wirePath: intent.wirePath },
+        incoming: null,
+        artifacts: [],
+      })
+      await saveCurrentHeadOwners(peer, new Map([[base.fileId, 'peer-handoff']]))
+    }
+    await recover(
+      fs,
+      state,
+      ['file'],
+      client,
+      peerOwnsDestination
+        ? {
+            peerPublications: {
+              withEffectTurn,
+              reconciliationOwner: 'local',
+              lookup: async () => ({ status: 'none' }),
+              lookupReconciliation: (key) => lookupReconciliation([peer], key),
+            },
+          }
+        : {}
+    )
     expect(JSON.parse((await state.getMeta('pull-write:file'))!)).toMatchObject({
       from: 'old.bin',
       compatibilityHandoff: true,
@@ -353,9 +452,14 @@ describe('normal-pull recovery before engine activation', () => {
     for (const path of ['old.bin', 'new.bin'])
       expect(await lookupReconciliation([state], { path })).toMatchObject({ status: 'unresolved' })
   })
-  it.each(['edited', 'touched', 'its own move'] as const)(
-    'hands off a partial stage while preserving what is at its target (%s)',
-    async (what) => {
+  it.each(
+    (['edited', 'touched', 'its own move'] as const).flatMap((what) => [
+      { what, topology: 'startup handoff' },
+      { what, topology: 'one connection' },
+    ])
+  )(
+    '$topology preserves the $what target of a withdrawn staged move',
+    async ({ what, topology }) => {
       const fs = new MemoryStreamingFS(new SimScheduler(9)),
         state = new MemoryStateStore(),
         bytes = new Uint8Array([1, 2, 3])
@@ -393,6 +497,15 @@ describe('normal-pull recovery before engine activation', () => {
       )
       const gone = async () => {
         throw new AbeleError('not_found', 'no file in this scope')
+      }
+      if (topology === 'one connection') {
+        await recoverPendingPullWrites(fs, state, ['file'], { getBlob: gone, openVersion: gone })
+        expect(await state.getMeta('pull-write:file')).toBeNull()
+        expect(fs.stages.size).toBe(0)
+        expect(await state.byFileId('file')).toEqual(base)
+        const kept = what === 'touched' ? 'new.bin' : 'old.bin'
+        expect([...fs.snapshot()]).toEqual([[kept, here]])
+        return
       }
       await recoverPullIntents(fs, state, ['file'], { getBlob: gone, openVersion: gone })
       expect(await state.getMeta('pull-cleanup-head')).toBeNull()

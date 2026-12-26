@@ -1,3 +1,4 @@
+import { readCurrentHeads, type CurrentHeadClient } from './currentHeadInventory.js'
 import { ConflictCopyError, keepCopy, moveToCopy } from './conflictCopy.js'
 import { readStaged, touchesDeferred } from './defer.js'
 import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
@@ -22,7 +23,6 @@ import { ExternalStateError } from './external/state.js'
 import { sha256 } from './hash.js'
 import {
   changedUnderRead,
-  EAGER_READ_CAP,
   freshFingerprintFile,
   proveAgain,
   type FileInfo,
@@ -267,7 +267,8 @@ export function recoverPendingPullWrites(
   fs: FileSystem,
   state: StateStore,
   fileIds: readonly string[],
-  client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal'>,
+  client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal'> &
+    Partial<CurrentHeadClient>,
   opts: PullRecoveryOptions = {}
 ) {
   return opts.peerPublications
@@ -518,6 +519,7 @@ async function recoverPullWrites(
       }
       const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
       let priorPeerBase: { entry: StateEntry; seq: number } | undefined
+      let peerOwnsDestination = false
       if (!(await allowed())) {
         // A stopped peer's move can already have been completed by this
         // connection. A crash before publication leaves our receipt and
@@ -560,6 +562,18 @@ async function recoverPullWrites(
             continue
           }
         }
+        const generation = await generationOf(state)
+        const destinationClaim = await lookup?.({ path: intent.target })
+        const destinationProof = await peers?.lookup({ path: intent.target })
+        peerOwnsDestination =
+          intent.from !== null &&
+          ((destinationClaim?.status === 'unresolved' &&
+            destinationClaim.records.some(
+              (record) => record.generation === generation && record.paths.includes(intent.target)
+            )) ||
+            (destinationProof?.status === 'published' &&
+              destinationProof.generation === generation &&
+              destinationProof.observed?.path === intent.target))
         // A peer installed a newer source version before this ledger moved
         // a different object. Import its baseline without adopting the move.
         const proof = await peers?.lookup({ fileId })
@@ -581,12 +595,12 @@ async function recoverPullWrites(
           (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity
         ) {
           priorPeerBase = proof
-        } else {
+        } else if (!peerOwnsDestination) {
           report.held.push(change)
           continue
         }
       }
-      if (!priorPeerBase && (await placer.adopt(change, entry, true))) {
+      if (!peerOwnsDestination && !priorPeerBase && (await placer.adopt(change, entry, true))) {
         await placer.pending.flushCleanup()
         await transact(state, clearRetries)
         continue
@@ -694,7 +708,8 @@ async function recoverStandalonePullWrites(
   fs: FileSystem,
   state: StateStore,
   fileIds: readonly string[],
-  client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal' | 'includes'>,
+  client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal' | 'includes'> &
+    Partial<CurrentHeadClient>,
   opts: PullRecoveryOptions = {}
 ): Promise<{ held: ChangeItem[] }> {
   const report: { held: ChangeItem[] } = { held: [] }
@@ -1169,29 +1184,6 @@ async function recoverStandalonePullWrites(
               preservedTarget = { ...target, sha: content.sha }
               recreatedSource = intent.from !== null && (await fs.stat(intent.from)) !== null
             } else if (kind === 'settings' || kind === 'note' || restoreNewerSource) {
-              if (
-                restoreNewerSource &&
-                client &&
-                intent.sha !== null &&
-                intent.size !== null &&
-                intent.size <= EAGER_READ_CAP
-              ) {
-                try {
-                  await client.getBlob(intent.sha)
-                } catch (error) {
-                  if (!(error instanceof AbeleError && error.code === 'not_found')) throw error
-                  const converted = await recoverPullWrites(
-                    fs,
-                    state,
-                    [fileId],
-                    client,
-                    opts,
-                    'local'
-                  )
-                  report.held.push(...converted.held)
-                  continue
-                }
-              }
               const movedByPull = fs.fileIdentity
                 ? identity != null && identity === intent.sourceIdentity
                 : intent.moveCompleted === true &&
@@ -1298,6 +1290,41 @@ async function recoverStandalonePullWrites(
       ) {
         if (intent.stageId !== undefined && (!client?.openVersion || !fs.reopenStage))
           throw new ExternalStateError('recovery-required')
+        if (preservedTarget && intent.seq !== undefined && client?.state && client.manifest) {
+          const { head_seq: head } = await client.state()
+          if (head > intent.seq) {
+            const selected = await readCurrentHeads(
+              { state: client.state.bind(client), manifest: client.manifest.bind(client) },
+              new Set([fileId]),
+              head,
+              opts.signal,
+              undefined,
+              { skipDirectoryEffects: true }
+            )
+            if (selected && selected.get(fileId)?.version_id !== intent.versionId) {
+              // The old body is unnecessary when the feed already supersedes it.
+              // Use the same guarded return to the source as a withdrawn download.
+              const from = intent.from
+              if (
+                from !== null &&
+                intent.sourceIdentity !== undefined &&
+                (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity &&
+                (await fs.stat(from)) === null &&
+                (await fs.conditionalFile?.({
+                  path: intent.target,
+                  expected: { ...preservedTarget, identity: intent.sourceIdentity },
+                  effect: { kind: 'move', to: from },
+                }))
+              ) {
+                await placer.pending.retireDecision(change)
+                continue
+              }
+              const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+              report.held.push(...converted.held)
+              continue
+            }
+          }
+        }
         try {
           await placer.place(change, intent.sha!, entry, new Map(), new Map(), false, {
             recreatedSource,
@@ -1307,9 +1334,37 @@ async function recoverStandalonePullWrites(
         } catch (error) {
           const gone = error instanceof AbeleError && error.code === 'not_found'
           if (gone) {
-            const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
-            report.held.push(...converted.held)
-            continue
+            const from = intent.from
+            if (from === null || !intent.base || intent.sourceIdentity === undefined) {
+              const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+              report.held.push(...converted.held)
+              continue
+            }
+            const there = await fs.stat(intent.target)
+            if ((await fs.stat(from)) === null && there !== null) {
+              const proof = await proveMoveTarget(fs, intent.target, null, intent.base, opts.signal)
+              if (
+                proof.identity === intent.sourceIdentity &&
+                (preservedTarget ||
+                  (proof.sha === intent.base.sha &&
+                    proof.size === intent.base.size &&
+                    proof.stat.mtime === intent.base.mtime))
+              ) {
+                if (
+                  !(await fs.conditionalFile?.({
+                    path: intent.target,
+                    expected: {
+                      sha: proof.sha,
+                      size: proof.size,
+                      mtime: proof.stat.mtime,
+                      identity: proof.identity,
+                    },
+                    effect: { kind: 'move', to: from },
+                  }))
+                )
+                  throw new FileOperationError(intent.target, error)
+              }
+            }
           } else if (!stageMissing(error) || intent.stageId === undefined) throw error
           const current = await state.getMeta?.(`pull-write:${fileId}`)
           const stages = [intent.stageId, current && decodePullIntent(current, fileId).stageId]
