@@ -343,13 +343,13 @@ it('settles a coalesced update and departure while preserving an edit after peer
     mtime: 2,
   }
   await client.prepare(fs, state, () => false, undefined, true, {
+    withEffectTurn: peerEffectQueue(),
     lookup: async () => ({ status: 'none' }),
     lookupInstallationHistory: async () => ({
       status: 'published',
       entry: installed,
       seq: 2,
       generation: null,
-      revision: 'installed',
     }),
   })
   await state.put(base)

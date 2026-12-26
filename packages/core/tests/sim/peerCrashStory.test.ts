@@ -133,7 +133,8 @@ async function story(
   seed: number,
   cut?: string,
   scenario = seed,
-  reviewClock?: SimScheduler
+  reviewClock?: SimScheduler,
+  peerRemoval?: 'removed for good' | 'added later with a new ledger'
 ): Promise<string[]> {
   const scheduler = new SimScheduler(seed)
   const remote = new V2SyncClient(server.token, server.fetch)
@@ -147,7 +148,7 @@ async function story(
   let pageSize = 1000
   let unavailable: string | undefined
   let beforeCommit: (() => Promise<void>) | undefined
-  const makeEngine = (index: number) => {
+  const makeEngine = (index: number, shared = true) => {
     const epoch = scheduler.epoch
     const transport = new V2EngineClient(server.token, {
       fetch: (input, init) => {
@@ -190,19 +191,24 @@ async function story(
     })
     return new SyncEngine({
       client,
-      fs: traceSaves(fs, scheduler, diskSaves, 'disk', () => expect(active.getStore()).toBe(true)),
+      fs: traceSaves(fs, scheduler, diskSaves, 'disk', () =>
+        expect(active.getStore()).toBe(shared ? true : undefined)
+      ),
       state: traceSaves(states[index]!, scheduler, stateSaves, 'state'),
       selective: selectiveDefaults(),
       deleteGuard: false,
       log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
-      peerPublications: {
-        withEffectTurn,
-        lookup: (key) =>
-          'path' in key && key.path === unavailable
-            ? Promise.resolve({ status: 'unavailable' })
-            : lookupPublication(fs, states[1 - index]!, key, true),
-        record: (tx, record) => savePublication(fs, tx, record),
-      },
+      peerPublications: shared
+        ? {
+            withEffectTurn,
+            ...(peerRemoval ? { reconciliationOwner: 'connection-' + index } : {}),
+            lookup: (key) =>
+              'path' in key && key.path === unavailable
+                ? Promise.resolve({ status: 'unavailable' })
+                : lookupPublication(fs, states[1 - index]!, key, true),
+            record: (tx, record) => savePublication(fs, tx, record),
+          }
+        : undefined,
     })
   }
   let engines = [makeEngine(0), makeEngine(1)]
@@ -365,6 +371,33 @@ async function story(
     } else if (kind === 2) {
       await modify(file.file_id, edit)
       armCut('fs.conditionalFile')
+      if (peerRemoval) {
+        await sync(index, async () => {
+          expect(await states[index]!.getMeta('pull-write:' + file.file_id)).not.toBeNull()
+          expect(await states[index]!.metadataKeys('reconciliation:v1:file:')).toHaveLength(1)
+          await stop()
+          engines[index] = makeEngine(index, false)
+        })
+        expect(scheduler.epoch).toBe(1)
+        expect(await states[index]!.metadataKeys('reconciliation:v1:')).toEqual([])
+        const local = Buffer.from('Independent edit after removing the peer')
+        await fs.writeAtomic(source, local, 3000)
+        expect((await sync(index)).pull.held).toEqual([])
+        expect(await remote.content(file.file_id)).toEqual(local)
+        if (peerRemoval === 'added later with a new ledger') {
+          await stop()
+          states[1 - index] = new DurableStateStore(scheduler)
+          engines = [makeEngine(0), makeEngine(1)]
+          expect((await sync(1 - index)).pull.held).toEqual([])
+          expect(await states[1 - index]!.byFileId(file.file_id)).toMatchObject({
+            path: source,
+            sha: await sha256(local),
+          })
+        }
+        expect(Buffer.from(await fs.read(source))).toEqual(local)
+        expect(attempts.filter((op) => op.op === 'delete')).toEqual([])
+        return savedSteps
+      }
       await sync(index, async () => {
         expect(await states[index]!.getMeta('pull-write:' + file.file_id)).not.toBeNull()
         const current = await head(file.file_id)
@@ -1103,6 +1136,20 @@ it.each(concurrentShards)(
 )
 
 const reviewStart = Number(process.env.PEER_REVIEW_START ?? 1)
+
+it.each(['removed for good', 'added later with a new ledger'] as const)(
+  'releases an interrupted update when the peer is %s',
+  async (action) => {
+    const clock = new SimScheduler(1)
+    const server = await simServer(clock, { memoryDatabase: true })
+    try {
+      await story(server, 3, undefined, 3, clock, action)
+    } finally {
+      await server.close()
+    }
+  },
+  120_000
+)
 const reviewCount = Number(process.env.PEER_REVIEW_COUNT ?? 4)
 const reviewShardSize = Number(process.env.PEER_REVIEW_SHARD_SIZE ?? (reviewCount <= 4 ? 1 : 20))
 const reviewShards = Array.from(
