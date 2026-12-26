@@ -1,6 +1,6 @@
-import { keepCopy } from './conflictCopy.js'
-import { readStaged } from './defer.js'
-import { provenUninstalled } from './pullStages.js'
+import { ConflictCopyError, keepCopy } from './conflictCopy.js'
+import { readStaged, touchesDeferred } from './defer.js'
+import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
 import {
   currentHeadOwners,
   journalRecoveryRestrictions,
@@ -25,6 +25,7 @@ import {
   EAGER_READ_CAP,
   freshFingerprintFile,
   proveAgain,
+  type FileInfo,
   type FileSystem,
 } from './fs.js'
 import type { EngineClient } from './engineClient.js'
@@ -33,12 +34,15 @@ import type { StateEntry, StateStore } from './state.js'
 import { checkCancellation, SyncCancelled } from './cancellation.js'
 import { FileOperationError, isFileFailure, type FileRetries } from './fileRetry.js'
 import { PendingPullWrites, type PullRollback } from './pullWrite.js'
-import { PeerBaselines, peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
+import { peerPullAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import { runPeerRecovery } from './peerEffectQueue.js'
 import { pathOccupant } from './pathOccupant.js'
 import type { ScanFilter } from './scanner.js'
 import { transact } from './stateTransaction.js'
 import { generationOf, olderPull, recordKnown } from './pullHistory.js'
+import { replayAuthority } from './replayAuthority.js'
+import { GENERATION_KEY } from './restoreGeneration.js'
+import { pullDepartureAliasKey } from './departureMarks.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
@@ -194,7 +198,7 @@ async function proveMoveTarget(
       identity !== (await fs.fileIdentity?.(path))
     )
       throw changed()
-    return content
+    return { ...content, stat: target, identity }
   })
 }
 
@@ -218,6 +222,7 @@ export function recoverPullIntents(
 
 interface PullRecoveryOptions {
   absentIntents?: Set<string>
+  defer?: (path: string) => boolean
   signal?: AbortSignal
   filter?: ScanFilter
   expected?: ExpectedWrites
@@ -234,7 +239,9 @@ export function recoverPendingPullWrites(
   client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal'>,
   opts: PullRecoveryOptions = {}
 ) {
-  return recoverPullWrites(fs, state, fileIds, client, opts, null)
+  return opts.peerPublications
+    ? recoverPullIntents(fs, state, fileIds, client, opts)
+    : recoverStandalonePullWrites(fs, state, fileIds, client, opts)
 }
 
 async function recoverPullWrites(
@@ -243,7 +250,7 @@ async function recoverPullWrites(
   fileIds: readonly string[],
   client: Parameters<typeof recoverPendingPullWrites>[3],
   opts: PullRecoveryOptions,
-  connection: string | null
+  connection: string
 ): Promise<{ held: ChangeItem[] }> {
   const peers = opts.peerPublications
   if (peers?.withEffectTurn) {
@@ -471,451 +478,270 @@ async function recoverPullWrites(
           }
         }
       }
-      // The completed effect for a pure rename is the name itself. There is
-      // no incoming body to overwrite an edit made at the new spelling.
       if (
-        connection === null &&
-        !peers &&
-        intent.moveCompleted &&
-        !intent.stageId &&
-        !intent.receiptId &&
-        !intent.rollback &&
-        intent.seq !== undefined &&
-        entry?.path === intent.from &&
-        entry.versionId === intent.base?.versionId &&
-        intent.sha === entry.sha &&
-        intent.size === entry.size &&
-        caseKey(entry.path) !== caseKey(intent.target) &&
-        (await fs.stat(intent.target)) !== null &&
-        (!fs.fileIdentity ||
-          (intent.sourceIdentity !== undefined &&
-            (await fs.fileIdentity(intent.target)) === intent.sourceIdentity))
+        intent.heldOrder !== undefined ||
+        (await readStaged(state)).some((decision) => decision.file_id === fileId)
       ) {
-        const retired = await placer.pending.retireDecisions(
-          [change],
-          undefined,
-          undefined,
-          async (tx) => {
-            const target = await fs.stat(intent.target)
-            if (
-              target === null ||
-              (fs.fileIdentity &&
-                (await fs.fileIdentity(intent.target)) !== intent.sourceIdentity) ||
-              (await tx.getMeta?.(owner)) !== raw ||
-              (await tx.byFileId(fileId))?.versionId !== entry.versionId ||
-              (await pathOccupant(fs, tx, intent.target, fileId)) !== null ||
-              (await overlaps(tx)) ||
-              (await journalRecoveryRestrictions(tx))(fileId, protectedPaths)
-            )
-              throw new ExternalStateError('recovery-required')
-            await tx.delete(entry.path)
-            await tx.put({
-              ...entry,
-              path: intent.target,
-              wirePath: intent.wirePath,
-              versionId: intent.versionId,
-              // The completed rename proves the name, so verify the bytes on the next scan.
-              mtime: target.mtime === 0 ? 1 : 0,
-              ctime: undefined,
-            })
-            await recordKnown(tx, change, await generationOf(tx))
-          }
-        )
-        if (!retired.held.length) {
-          await transact(state, clearRetries)
-          continue
-        }
+        report.held.push(change)
+        continue
       }
-      if (
-        connection === null &&
-        !peers &&
-        client &&
-        intent.heldOrder === undefined &&
-        !intent.rollback &&
-        intent.from !== null &&
-        intent.sha !== null &&
-        intent.size !== null &&
-        entry?.path === intent.from &&
-        entry.versionId === intent.base?.versionId &&
-        fs.pathKey &&
-        (intent.stageId
-          ? !!client.openVersion
-          : (!intent.receiptId && fs.pathKey(intent.from) === fs.pathKey(intent.target)) ||
-            (intent.seq === undefined &&
-              intent.size <= EAGER_READ_CAP &&
-              kindOf(intent.from, '') === 'attachment' &&
-              kindOf(intent.wirePath, '') === 'attachment' &&
-              (caseKey(intent.from) !== caseKey(intent.target) ||
-                (await fs.stat(intent.target)) === null))) &&
-        !opts.filter?.excluded(intent.wirePath, intent.size) &&
-        !(await readStaged(state)).some((decision) => decision.file_id === fileId)
-      ) {
-        const onePhysicalName = fs.pathKey(intent.from) === fs.pathKey(intent.target)
-        let actualTarget = false
-        if (onePhysicalName) {
-          for await (const file of fs.list()) {
-            checkCancellation(opts.signal)
-            if (file.path === intent.target) {
-              actualTarget = true
-              break
-            }
-          }
-        }
-        const targetStat = await fs.stat(intent.target)
-        const target = targetStat
-          ? await proveMoveTarget(fs, intent.target, null, entry, opts.signal)
-          : null
-        const source = onePhysicalName
-          ? target
-          : (await fs.stat(intent.from))
-            ? await proveMoveTarget(fs, intent.from, null, entry, opts.signal)
+      const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
+      let priorPeerBase: { entry: StateEntry; seq: number } | undefined
+      if (!(await allowed())) {
+        // A stopped peer's move can already have been completed by this
+        // connection. A crash before publication leaves our receipt and
+        // both restrictions. Admit only ledger settlement from that receipt.
+        const lookup = peers?.lookupReconciliation?.bind(peers)
+        const blocked = await lookup?.({ fileId })
+        const previous =
+          blocked?.status === 'unresolved' && blocked.records.length === 1
+            ? blocked.records[0]
             : null
-        const sourceIsBase = source?.sha === entry.sha && source.size === entry.size
-        const targetIsBase = target?.sha === entry.sha && target.size === entry.size
-        const distinctAlias = !onePhysicalName && caseKey(intent.from) === caseKey(intent.target)
-        const fetched = new Map<string, Uint8Array>()
-        let recoverBufferedTarget =
-          !intent.stageId && !onePhysicalName && (!target || (targetIsBase && !distinctAlias))
-        if (recoverBufferedTarget) {
-          const incoming = await client.getBlob(intent.sha).catch((error: unknown) => {
-            if (error instanceof AbeleError && error.code === 'not_found') return null
-            throw error
-          })
-          if (incoming === null) {
-            recoverBufferedTarget = false
-          } else {
-            if (incoming.length !== intent.size || (await sha256(incoming)) !== intent.sha) {
-              report.held.push(change)
-              continue
-            }
-            fetched.set(intent.sha, incoming)
-            if (
-              !target &&
-              sourceIsBase &&
-              (!fs.fileIdentity ||
-                (intent.sourceIdentity !== undefined &&
-                  (await fs.fileIdentity(intent.from)) === intent.sourceIdentity))
-            ) {
-              if ((await placer.place(change, intent.sha, entry, fetched, new Map())) !== true)
-                report.held.push(change)
-              else {
-                await placer.pending.flushCleanup()
-                await transact(state, clearRetries)
-              }
-              continue
-            }
-          }
-        }
         if (
-          distinctAlias &&
-          sourceIsBase &&
-          target &&
-          !targetIsBase &&
-          (target.sha !== intent.sha || target.size !== intent.size)
+          peers &&
+          lookup &&
+          entry &&
+          previous?.movedObject?.target === intent.target &&
+          previous.generation === (await generationOf(state)) &&
+          previous.baseline?.path === entry.path &&
+          previous.baseline.versionId === entry.versionId &&
+          previous.baseline.sha === entry.sha &&
+          previous.incoming?.versionId === intent.versionId &&
+          previous.incoming.sha === intent.sha &&
+          previous.incoming.size === intent.size &&
+          (await fs.stat(entry.path)) === null
         ) {
-          // The source is still tracked and the other spelling is independent.
-          // The private stage cannot authorize replacing that second file.
-          const retired = await placer.pending.retireDecision(change)
-          if (!retired.held.length) {
+          const completed = placerFor(intent.seq !== undefined, {
+            ...peers,
+            lookupReconciliation: async (key) => {
+              const found = await lookup(key)
+              return found.status === 'unresolved' &&
+                found.records.length === 1 &&
+                found.records[0]?.fileId === fileId &&
+                found.records[0].revision === previous.revision
+                ? { status: 'none' }
+                : found
+            },
+          })
+          if (await completed.adopt(change, entry, true)) {
+            await completed.pending.flushCleanup()
             await transact(state, clearRetries)
             continue
           }
-        } else if (
-          recoverBufferedTarget ||
-          (onePhysicalName && actualTarget && targetIsBase) ||
-          (distinctAlias && source !== null && !sourceIsBase && targetIsBase) ||
-          (!!intent.stageId &&
-            !onePhysicalName &&
-            !target &&
-            (!sourceIsBase ||
-              intent.sourceIdentity === undefined ||
-              (await fs.fileIdentity?.(intent.from)) !== intent.sourceIdentity))
-        ) {
-          // The baseline at the destination can keep its stage. An empty
-          // destination needs fresh placement authority and no source effect.
-          const moved = targetIsBase
-            ? {
-                ...entry,
-                path: intent.target,
-                wirePath: intent.wirePath,
-                ...(recoverBufferedTarget && targetStat
-                  ? { mtime: targetStat.mtime, ctime: undefined }
-                  : {}),
-              }
-            : null
-          if (
-            !moved &&
-            intent.stageId &&
-            kindOf(intent.wirePath, '') === 'note' &&
-            intent.sha === entry.sha
-          ) {
-            const stage = await fs.reopenStage?.(intent.stageId)
-            if (!stage || stage.offset !== intent.size)
-              throw new ExternalStateError('recovery-required')
-            await stage.seal({ sha: intent.sha, size: intent.size })
-          }
-          const rebound = await transact(state, async (tx) => {
-            const occupant = await pathOccupant(fs, tx, intent.target, fileId)
-            if (
-              (await tx.getMeta?.(owner)) !== raw ||
-              (await tx.byFileId(fileId))?.versionId !== entry.versionId ||
-              (occupant !== null && occupant.fileId !== fileId) ||
-              (await overlaps(tx)) ||
-              (await readStaged(tx)).some((decision) => decision.file_id === fileId) ||
-              (await journalRecoveryRestrictions(tx))(fileId, protectedPaths)
-            )
-              return false
-            const writes = new PendingPullWrites(tx, fs, intent.seq !== undefined, client)
-            // Transfer superseded artifacts to the cleanup chain unless
-            // the rebound destination can resume the same private stage.
-            if (!moved || recoverBufferedTarget)
-              await tx.setMeta!(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
-            await writes.prepare(
-              change,
-              moved,
-              intent.target,
-              null,
-              moved ? intent.stageId : undefined
-            )
-            if ((await writes.matching(change, moved))?.from !== null) return false
-            await tx.delete(entry.path)
-            if (moved) await tx.put(moved)
-            return true
-          })
-          if (rebound) {
-            if ((await placer.place(change, intent.sha, moved, fetched, new Map())) !== true)
-              report.held.push(change)
-            else {
-              if (!moved || recoverBufferedTarget) await placer.pending.recoverCleanup(false)
-              await placer.pending.flushCleanup()
-              await transact(state, clearRetries)
-            }
-            continue
-          }
         }
-      }
-      if (connection !== null || intent.rollback) {
+        // A peer installed a newer source version before this ledger moved
+        // a different object. Import its baseline without adopting the move.
+        const proof = await peers?.lookup({ fileId })
         if (
-          intent.heldOrder !== undefined ||
-          (await readStaged(state)).some((decision) => decision.file_id === fileId)
+          proof?.status === 'published' &&
+          proof.observed === null &&
+          proof.generation === (await generationOf(state)) &&
+          blocked?.status === 'none' &&
+          intent.moveCompleted &&
+          intent.seq !== undefined &&
+          proof.seq < intent.seq &&
+          entry?.path === intent.from &&
+          proof.entry.path === entry.path &&
+          proof.entry.versionId !== entry.versionId &&
+          proof.entry.sha === intent.sha &&
+          proof.entry.sha !== entry.sha &&
+          !(await olderPull(state, { file_id: fileId, seq: proof.seq }, entry)) &&
+          intent.sourceIdentity !== undefined &&
+          (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity
         ) {
+          priorPeerBase = proof
+        } else {
           report.held.push(change)
           continue
         }
-        const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
-        let priorPeerBase: { entry: StateEntry; seq: number } | undefined
-        if (!(await allowed())) {
-          // A stopped peer's move can already have been completed by this
-          // connection. A crash before publication leaves our receipt and
-          // both restrictions. Admit only ledger settlement from that receipt.
-          const lookup = peers?.lookupReconciliation?.bind(peers)
-          const blocked = await lookup?.({ fileId })
-          const previous =
-            blocked?.status === 'unresolved' && blocked.records.length === 1
-              ? blocked.records[0]
-              : null
-          if (
-            peers &&
-            lookup &&
-            entry &&
-            previous?.movedObject?.target === intent.target &&
-            previous.generation === (await generationOf(state)) &&
-            previous.baseline?.path === entry.path &&
-            previous.baseline.versionId === entry.versionId &&
-            previous.baseline.sha === entry.sha &&
-            previous.incoming?.versionId === intent.versionId &&
-            previous.incoming.sha === intent.sha &&
-            previous.incoming.size === intent.size &&
-            (await fs.stat(entry.path)) === null
-          ) {
-            const completed = placerFor(intent.seq !== undefined, {
-              ...peers,
-              lookupReconciliation: async (key) => {
-                const found = await lookup(key)
-                return found.status === 'unresolved' &&
-                  found.records.length === 1 &&
-                  found.records[0]?.fileId === fileId &&
-                  found.records[0].revision === previous.revision
-                  ? { status: 'none' }
-                  : found
-              },
-            })
-            if (await completed.adopt(change, entry, true)) {
-              await completed.pending.flushCleanup()
-              await transact(state, clearRetries)
-              continue
-            }
-          }
-          // A peer installed a newer source version before this ledger moved
-          // a different object. Import its baseline without adopting the move.
-          const proof = await peers?.lookup({ fileId })
-          if (
-            proof?.status === 'published' &&
-            proof.observed === null &&
-            proof.generation === (await generationOf(state)) &&
-            blocked?.status === 'none' &&
-            intent.moveCompleted &&
-            intent.seq !== undefined &&
-            proof.seq < intent.seq &&
-            entry?.path === intent.from &&
-            proof.entry.path === entry.path &&
-            proof.entry.versionId !== entry.versionId &&
-            proof.entry.sha === intent.sha &&
-            proof.entry.sha !== entry.sha &&
-            !(await olderPull(state, { file_id: fileId, seq: proof.seq }, entry)) &&
-            intent.sourceIdentity !== undefined &&
-            (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity
-          ) {
-            priorPeerBase = proof
-          } else {
-            report.held.push(change)
-            continue
-          }
-        }
-        if (!priorPeerBase && (await placer.adopt(change, entry, true))) {
-          await placer.pending.flushCleanup()
-          await transact(state, clearRetries)
-          continue
-        }
-        const uninstalledCreate =
-          intent.base === null && intent.from === null && (await provenUninstalled(fs, intent))
-        const converted = await transact(state, async (tx) => {
-          if (!tx.getMeta || !tx.setMeta)
-            throw new EngineError('io', 'reconciliation storage unavailable')
-          if (
-            (await tx.getMeta(owner)) !== raw ||
-            (await journalRecoveryRestrictions(tx))(fileId, protectedPaths) ||
-            (await overlaps(tx)) ||
-            (await readStaged(tx)).some((decision) => decision.file_id === fileId)
-          )
-            return false
-          const existing = await reconciliationById(tx, fileId)
-          const owners = await currentHeadOwners(tx)
-          if (
-            existing &&
-            existing.revision !== intent.restriction &&
-            existing.revision !== owners.get(fileId)
-          )
-            return false
-          const generation = await generationOf(tx)
-          if (priorPeerBase) {
-            const current = await tx.byFileId(fileId)
-            if (current?.path !== entry?.path || current?.versionId !== entry?.versionId)
-              return false
-            await tx.put(priorPeerBase.entry)
-            await recordKnown(
-              tx,
-              {
-                file_id: fileId,
-                seq: priorPeerBase.seq,
-                version_id: priorPeerBase.entry.versionId,
-              },
-              generation
-            )
-          }
-          const revision = existing?.revision ?? crypto.randomUUID()
-          await writeReconciliation(tx, fileId, {
-            schema: 1,
-            connection: existing?.connection ?? connection ?? peers?.reconciliationOwner ?? 'local',
-            generation,
-            revision,
-            fileId,
-            paths: [
-              ...new Set([
-                ...(existing?.paths ?? []),
-                intent.target,
-                ...(intent.from === null ? [] : [intent.from]),
-                ...(intent.base ? [intent.base.path] : []),
-              ]),
-            ],
-            ...(intent.from !== null ||
-            (intent.base !== null && intent.base.path !== intent.target) ||
-            existing?.interruptedMove
-              ? { interruptedMove: true as const }
-              : {}),
-            ...(intent.from !== null && intent.sourceIdentity
-              ? { movedObject: { target: intent.target, identity: intent.sourceIdentity } }
-              : existing?.movedObject
-                ? { movedObject: existing.movedObject }
-                : {}),
-            ...(existing?.preservedCopies ? { preservedCopies: existing.preservedCopies } : {}),
-            ...(uninstalledCreate ? { uninstalledCreate: true } : {}),
-            ...(intent.from === null && intent.sourceIdentity !== undefined
-              ? { baselineIdentity: intent.sourceIdentity }
-              : {}),
-            baseline: intent.base,
-            incoming:
-              intent.sha === null || intent.size === null
-                ? null
-                : { versionId: intent.versionId, sha: intent.sha, size: intent.size },
-            artifacts: [
-              ...(intent.stageId ? [{ kind: 'stage' as const, id: intent.stageId }] : []),
-              ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
-            ],
-          })
-          owners.set(fileId, revision)
-          await saveCurrentHeadOwners(tx, owners)
-          if (intent.stageId || (intent.format === undefined && intent.from !== null)) {
-            // Keep a resumable stage and the released scanner's move guard.
-            // Neither authorizes placement before current-head selection.
-            await tx.setMeta(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
-          } else {
-            await placer.pending.publishCleanup(tx, change, true, 'retain')
-            if ((await tx.getMeta(owner)) !== null)
-              throw new EngineError('conflict', 'pull intent changed during handoff')
-          }
-          await clearRetries(tx)
-          return true
-        })
-        if (!converted) report.held.push(change)
-        else opts.log?.(`pull: handed ${path} to current-head recovery`)
+      }
+      if (!priorPeerBase && (await placer.adopt(change, entry, true))) {
+        await placer.pending.flushCleanup()
+        await transact(state, clearRetries)
         continue
       }
-
-      if (peers && entry === null) {
-        const key = { fileId }
-        const proof = await peers.lookup(key)
+      const uninstalledCreate =
+        intent.base === null && intent.from === null && (await provenUninstalled(fs, intent))
+      const converted = await transact(state, async (tx) => {
+        if (!tx.getMeta || !tx.setMeta)
+          throw new EngineError('io', 'reconciliation storage unavailable')
         if (
-          proof.status === 'removed' &&
-          proof.seq > change.seq &&
-          proof.generation === (await generationOf(state))
-        ) {
-          // A pending create can have neither a public path nor a ledger row.
-          // Reconcile its tombstone by identity before replaying a sealed stage.
-          const baselines = new PeerBaselines(
-            peers,
-            fs,
-            state,
-            opts.filter ?? { excluded: () => false },
-            opts.signal
+          (await tx.getMeta(owner)) !== raw ||
+          (await journalRecoveryRestrictions(tx))(fileId, protectedPaths) ||
+          (await overlaps(tx)) ||
+          (await readStaged(tx)).some((decision) => decision.file_id === fileId)
+        )
+          return false
+        const existing = await reconciliationById(tx, fileId)
+        const owners = await currentHeadOwners(tx)
+        if (
+          existing &&
+          existing.revision !== intent.restriction &&
+          existing.revision !== owners.get(fileId)
+        )
+          return false
+        const generation = await generationOf(tx)
+        if (priorPeerBase) {
+          const current = await tx.byFileId(fileId)
+          if (current?.path !== entry?.path || current?.versionId !== entry?.versionId) return false
+          await tx.put(priorPeerBase.entry)
+          await recordKnown(
+            tx,
+            {
+              file_id: fileId,
+              seq: priorPeerBase.seq,
+              version_id: priorPeerBase.entry.versionId,
+            },
+            generation
           )
-          await baselines.reconcile(key)
-          if ((await state.getMeta?.(owner)) === null) await transact(state, clearRetries)
-          else {
-            report.held.push(change)
-            opts.log?.(`pull: ${path} awaits proof that its private write can be retired`)
-          }
-          continue
         }
-      }
-      if (peers && (await placer.pending.retireUnwrittenCreate(fileId))) {
-        await opts.retries?.succeeded(path, 'recovery')
-        await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
+        const revision = existing?.revision ?? crypto.randomUUID()
+        await writeReconciliation(tx, fileId, {
+          schema: 1,
+          connection: existing?.connection ?? connection ?? peers?.reconciliationOwner ?? 'local',
+          generation,
+          revision,
+          fileId,
+          paths: [
+            ...new Set([
+              ...(existing?.paths ?? []),
+              intent.target,
+              ...(intent.from === null ? [] : [intent.from]),
+              ...(intent.base ? [intent.base.path] : []),
+            ]),
+          ],
+          ...(intent.from !== null ||
+          (intent.base !== null && intent.base.path !== intent.target) ||
+          existing?.interruptedMove
+            ? { interruptedMove: true as const }
+            : {}),
+          ...(intent.from !== null && intent.sourceIdentity
+            ? { movedObject: { target: intent.target, identity: intent.sourceIdentity } }
+            : existing?.movedObject
+              ? { movedObject: existing.movedObject }
+              : {}),
+          ...(existing?.preservedCopies ? { preservedCopies: existing.preservedCopies } : {}),
+          ...(uninstalledCreate ? { uninstalledCreate: true } : {}),
+          ...(intent.from === null && intent.sourceIdentity !== undefined
+            ? { baselineIdentity: intent.sourceIdentity }
+            : {}),
+          baseline: intent.base,
+          incoming:
+            intent.sha === null || intent.size === null
+              ? null
+              : { versionId: intent.versionId, sha: intent.sha, size: intent.size },
+          artifacts: [
+            ...(intent.stageId ? [{ kind: 'stage' as const, id: intent.stageId }] : []),
+            ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
+          ],
+        })
+        owners.set(fileId, revision)
+        await saveCurrentHeadOwners(tx, owners)
+        if (intent.stageId || (intent.format === undefined && intent.from !== null)) {
+          // Keep a resumable stage and the released scanner's move guard.
+          // Neither authorizes placement before current-head selection.
+          await tx.setMeta(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
+        } else {
+          await placer.pending.publishCleanup(tx, change, true, 'retain')
+          if ((await tx.getMeta(owner)) !== null)
+            throw new EngineError('conflict', 'pull intent changed during handoff')
+        }
+        await clearRetries(tx)
+        return true
+      })
+      if (!converted) report.held.push(change)
+      else opts.log?.(`pull: handed ${path} to current-head recovery`)
+      continue
+    } catch (error) {
+      await failed(error)
+    }
+  }
+  return report
+}
+
+async function recoverStandalonePullWrites(
+  fs: FileSystem,
+  state: StateStore,
+  fileIds: readonly string[],
+  client?: Pick<EngineClient, 'getBlob' | 'openVersion' | 'pathRefusal' | 'includes'>,
+  opts: PullRecoveryOptions = {}
+): Promise<{ held: ChangeItem[] }> {
+  const report: { held: ChangeItem[] } = { held: [] }
+  const cleanup = new PendingPullWrites(state, fs, true, client, opts.signal)
+  await cleanup.recoverCleanup()
+  checkCancellation(opts.signal)
+  await cleanup.flushCleanup()
+  const placerFor = (sequenceKnown: boolean) =>
+    new PullPlacer(
+      client ?? {
+        getBlob: async () => {
+          throw new ExternalStateError('recovery-required')
+        },
+      },
+      fs,
+      state,
+      {
+        signal: opts.signal,
+        expected: opts.expected ?? new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        log: opts.log,
+      },
+      sha256,
+      sequenceKnown
+    )
+  for (const fileId of fileIds) {
+    checkCancellation(opts.signal)
+    const raw = await state.getMeta?.(`pull-write:${fileId}`)
+    if (raw == null) {
+      opts.absentIntents?.add(fileId)
+      continue
+    }
+    let path = `pull-write:${fileId}`
+    const owner = path
+    if (opts.retries && !opts.retries.ready(path) && !opts.retries.retriesAtStart(path)) continue
+    // A broken record may have displaced its original name. Keep that ledger
+    // base protected as well as the destination until recovery settles.
+    const entry = await state.byFileId(fileId)
+    const protectedPaths = new Set(entry ? [entry.wirePath] : [])
+    try {
+      const intent = decodePullIntent(raw, fileId)
+      if (intent.compatibilityHandoff) continue
+      if (
+        intent.rollback ||
+        touchesDeferred(opts.defer, intent.wirePath, intent.base?.wirePath) ||
+        opts.filter?.excluded(intent.wirePath, intent.size!) ||
+        (intent.base && opts.filter?.excluded(intent.base.wirePath, intent.base.size)) ||
+        (await readStaged(state)).some((decision) => decision.file_id === fileId)
+      ) {
+        const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+        report.held.push(...converted.held)
         continue
       }
-      const peerAuthority = () =>
-        !opts.peerPublications ||
-        peerPullAllowed(opts.peerPublications, state, change, entry, intent.target)
-      const handoff = async () => {
-        const converted = await recoverPullIntents(fs, state, [fileId], client, opts)
-        report.held.push(...converted.held)
-        // A compatibility caller may be finishing an earlier stage decision.
-        // Reload the committed cleanup owner before acknowledging its bytes.
-        await cleanup.recoverCleanup(false)
-        await cleanup.flushCleanup()
+      const placer = placerFor(intent.seq !== undefined)
+      path = intent.wirePath
+      protectedPaths.add(path)
+      if (opts.retries && !opts.retries.ready(path) && !opts.retries.retriesAtStart(path)) continue
+      const change: ChangeItem = {
+        seq: intent.seq ?? 1,
+        file_id: fileId,
+        version_id: intent.versionId,
+        path: intent.wirePath,
+        op: intent.from === null ? 'modify' : 'move',
+        prev_path: intent.from,
+        sha: intent.sha,
+        size: intent.size,
+        mtime: intent.mtime,
+        kind: 'attachment',
+        actor: { kind: 'system', id: 'recovery', name: 'recovery' },
+        at: '',
       }
-      if (!(await peerAuthority())) {
+      if (await placer.refusal(change, entry)) {
         report.held.push(change)
+        continue
+      }
+      if (intent.retiring) {
+        await placer.pending.recoverRetirement(fileId, raw)
         continue
       }
       await placer.pending.superseded(change)
@@ -932,53 +758,53 @@ async function recoverPullWrites(
         for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
         continue
       }
-      const from = intent.base === null ? null : intent.from
-      const move = from !== null
-      const sourcePresent = from !== null && (await fs.stat(from)) !== null
-      const targetAbsent = move && (await fs.stat(intent.target)) === null
-      const pathsAbsent = move && !sourcePresent && targetAbsent
-      // A completed rename marker with only the source present owns no destination.
+      const move = intent.from !== null && intent.base !== null
       if (
         intent.moveCompleted &&
-        sourcePresent &&
-        targetAbsent &&
-        (await placer.pending.matching(change, entry)) !== null
+        intent.from !== null &&
+        intent.base !== null &&
+        (await placer.pending.matching(change, entry)) !== null &&
+        (await fs.stat(intent.from)) === null &&
+        (await fs.stat(intent.target)) === null
       ) {
         await placer.pending.retireDecision(change)
         for (const name of [...protectedPaths, `pull-write:${fileId}`])
           await opts.retries?.succeeded(name, 'recovery')
         continue
       }
-      // Legacy standalone moves can settle from the exact durable destination
-      // fingerprint. Ledger adoption leaves any recreated source on disk.
-      const adopted =
-        move &&
-        (await placer.adopt(
-          change,
-          entry,
-          true,
-          !peers &&
-            intent.seq === undefined &&
-            intent.heldOrder === undefined &&
-            caseKey(from) !== caseKey(intent.target)
-        ))
-      // Installation may have committed the ledger before retiring a formerly
-      // held stage. Only unresolved refusals remain available to scan/push.
-      if (!adopted && !pathsAbsent && intent.heldOrder !== undefined) {
+      let adopted = move && (await placer.adopt(change, entry, true))
+      const unchangedNote =
+        intent.sha === intent.base?.sha && kindOf(intent.wirePath, '') === 'note'
+      const canRebindStage =
+        move && intent.stageId !== undefined && (!unchangedNote || intent.heldOrder === undefined)
+      const retainHeld = async () => {
         report.held.push(change)
         await placer.pending.retain(fileId, undefined, opts.log)
         for (const name of [...protectedPaths, `pull-write:${fileId}`])
           await opts.retries?.succeeded(name, 'recovery')
+      }
+      // Private stages can stay held without probing or replaying their bytes.
+      // Once a move reached the filesystem, settle its destination before scan.
+      if (!adopted && intent.heldOrder !== undefined && !intent.moveCompleted && !canRebindStage) {
+        await retainHeld()
         continue
       }
       if (!adopted && (await placer.pending.matching(change, entry)) === null)
         throw new ExternalStateError('recovery-required')
       let matchesOnlyBase = false
+      let recreatedSource = false
+      let preservedTarget: (FileInfo & { sha: string }) | undefined
+      let ensureCopy: (() => Promise<void>) | undefined
       if (
         !adopted &&
-        intent.from !== null &&
+        move &&
         intent.base !== null &&
-        (await pathOccupant(fs, state, intent.target, fileId)) === null
+        replayAuthority(
+          fileId,
+          intent.base,
+          entry,
+          await pathOccupant(fs, state, intent.target, fileId)
+        )
       ) {
         if ((await fs.stat(intent.target)) !== null) {
           let proven
@@ -997,104 +823,464 @@ async function recoverPullWrites(
             if (opts.retries) throw new FileOperationError(intent.target, error)
             continue
           }
-          matchesOnlyBase = proven.sha === intent.base.sha && proven.sha !== intent.sha
-          if (proven.sha !== intent.base.sha && proven.sha !== intent.sha) {
+          const { stat: target, identity, sha, size } = proven
+          const content = { sha, size }
+          let renamedAlias = false
+          if (
+            intent.from !== null &&
+            intent.from !== intent.target &&
+            caseKey(intent.from) === caseKey(intent.target)
+          ) {
+            let listedSource = false
+            let listedTarget = false
+            for await (const file of fs.list()) {
+              listedSource ||= file.path === intent.from
+              listedTarget ||= file.path === intent.target
+            }
+            renamedAlias = listedTarget && !listedSource
             if (
-              !peers &&
-              entry &&
-              client &&
-              fs.conditionalFile &&
-              !intent.stageId &&
-              intent.sourceIdentity !== undefined &&
-              intent.sha !== null &&
-              intent.size !== null &&
-              intent.size <= EAGER_READ_CAP &&
-              kindOf(intent.wirePath, '') === 'attachment' &&
-              caseKey(intent.from) !== caseKey(intent.target) &&
-              !opts.filter?.excluded(intent.wirePath, intent.size) &&
-              (await fs.stat(intent.from)) === null
+              listedSource &&
+              (!listedTarget ||
+                (!intent.stageId && (content.sha !== intent.sha || intent.receiptId))) &&
+              !(
+                intent.stageId &&
+                content.sha === intent.base.sha &&
+                (intent.sourceIdentity === undefined || intent.sourceIdentity === identity)
+              )
             ) {
-              const target = await fs.stat(intent.target)
-              if (target && (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity) {
-                const bytes = await client.getBlob(intent.sha).catch((error: unknown) => {
-                  if (error instanceof AbeleError && error.code === 'not_found') return null
-                  throw error
-                })
-                if (bytes && bytes.length === intent.size && (await sha256(bytes)) === intent.sha) {
-                  const copy = await keepCopy(
-                    {},
+              await placer.pending.retireDecision(change)
+              continue
+            }
+            recreatedSource = listedTarget && (renamedAlias || content.sha === intent.base.sha)
+          }
+          if (
+            (renamedAlias ||
+              (intent.seq !== undefined &&
+                intent.stageId !== undefined &&
+                intent.from !== null &&
+                intent.from !== intent.target &&
+                caseKey(intent.from) === caseKey(intent.target))) &&
+            identity == null &&
+            (!intent.moveCompleted ||
+              intent.stageId !== undefined ||
+              intent.receiptId !== undefined ||
+              kindOf(intent.wirePath, '') === 'note') &&
+            content.sha !== intent.base.sha &&
+            content.sha !== intent.sha &&
+            entry &&
+            (intent.seq !== undefined ||
+              intent.stageId === undefined ||
+              (await fs.stat(entry.path)) === null)
+          ) {
+            const retired = await placer.pending.retireDecisions(
+              [change],
+              undefined,
+              undefined,
+              async (tx) => {
+                if ((await tx.byFileId(fileId))?.versionId !== entry.versionId)
+                  throw new ExternalStateError('recovery-required')
+                await tx.delete(entry.path)
+                await tx.setMeta?.(
+                  pullDepartureAliasKey(fileId),
+                  JSON.stringify([(await tx.getMeta?.(GENERATION_KEY)) ?? null, intent.wirePath])
+                )
+              }
+            )
+            if (retired.held.length) throw new ExternalStateError('recovery-required')
+            continue
+          }
+          if (
+            intent.sourceIdentity !== undefined &&
+            identity != null &&
+            identity !== intent.sourceIdentity &&
+            content.sha !== intent.sha
+          ) {
+            if (kindOf(intent.wirePath, '') === 'attachment' && entry && intent.from !== null) {
+              const missingSource = renamedAlias || (await fs.stat(intent.from)) === null
+              const retired = await placer.pending.retireDecisions(
+                [change],
+                undefined,
+                undefined,
+                missingSource
+                  ? async (tx) => {
+                      if ((await tx.byFileId(fileId))?.versionId !== entry.versionId)
+                        throw new ExternalStateError('recovery-required')
+                      await tx.delete(entry.path)
+                    }
+                  : undefined
+              )
+              if (retired.held.length) throw new ExternalStateError('recovery-required')
+              continue
+            }
+            if (renamedAlias || (intent.from !== null && (await fs.stat(intent.from)) !== null)) {
+              await placer.pending.retireDecision(change)
+              continue
+            }
+            throw new ExternalStateError('recovery-required')
+          }
+          matchesOnlyBase =
+            intent.from !== null && content.sha === intent.base.sha && content.sha !== intent.sha
+          if (move && entry && content.sha === intent.sha && content.size === intent.size) {
+            adopted = await placer.settleVerifiedMove(
+              change,
+              entry,
+              target,
+              !touchesDeferred(opts.defer, intent.base.wirePath, intent.wirePath)
+            )
+          } else if (
+            content.sha === intent.base.sha &&
+            intent.from !== null &&
+            caseKey(intent.from) !== caseKey(intent.target) &&
+            (await fs.stat(intent.from)) !== null
+          ) {
+            // The base is already at the destination. A source at a separate
+            // name without matching object identity belongs to the person.
+            recreatedSource = true
+          }
+          if (matchesOnlyBase && (!intent.stageId || renamedAlias))
+            preservedTarget = { ...target, sha: content.sha }
+          // A copy with exactly the old base's bytes is equivalent to that base.
+          if (content.sha !== intent.base.sha && content.sha !== intent.sha) {
+            const kind = kindOf(intent.wirePath, '')
+            const restoreNewerSource =
+              kind === 'attachment' &&
+              !renamedAlias &&
+              (intent.seq === undefined || intent.sha === intent.base.sha) &&
+              intent.stageId === undefined &&
+              intent.receiptId === undefined &&
+              identity != null &&
+              identity === intent.sourceIdentity &&
+              target.mtime > (intent.mtime ?? 0) &&
+              !touchesDeferred(opts.defer, intent.base.wirePath, intent.wirePath) &&
+              !opts.filter?.excluded(intent.wirePath, target.size)
+            if (
+              renamedAlias &&
+              kind === 'attachment' &&
+              entry &&
+              identity != null &&
+              identity === intent.sourceIdentity
+            ) {
+              const retired = await placer.pending.retireDecisions(
+                [change],
+                undefined,
+                undefined,
+                async (tx) => {
+                  if ((await tx.byFileId(fileId))?.versionId !== entry.versionId)
+                    throw new ExternalStateError('recovery-required')
+                  await tx.delete(entry.path)
+                  await tx.put({ ...entry, path: intent.target, wirePath: intent.wirePath })
+                }
+              )
+              if (retired.held.length) throw new ExternalStateError('recovery-required')
+              continue
+            }
+            if (
+              client &&
+              kind !== 'settings' &&
+              kind !== 'note' &&
+              !restoreNewerSource &&
+              !touchesDeferred(opts.defer, intent.base.wirePath, intent.wirePath) &&
+              !opts.filter?.excluded(intent.wirePath, target.size) &&
+              !opts.filter?.excluded(intent.wirePath, intent.size!)
+            ) {
+              // Publication may have replaced the moved object before crashing.
+              // The move marker alone cannot identify the current object.
+              const movedByPull = fs.fileIdentity
+                ? identity != null && identity === intent.sourceIdentity
+                : intent.moveCompleted === true &&
+                  intent.stageId === undefined &&
+                  intent.receiptId === undefined
+              if (!movedByPull) {
+                if (renamedAlias || intent.from === null)
+                  throw new ExternalStateError('recovery-required')
+                if ((await fs.stat(intent.from)) === null) {
+                  if (!entry || intent.seq === undefined)
+                    throw new ExternalStateError('recovery-required')
+                  if (intent.sha !== intent.base.sha) {
+                    // Preserve the unclaimed bytes before ordinary pull can replace them.
+                    try {
+                      await keepCopy(
+                        client,
+                        fs,
+                        opts.filter,
+                        {
+                          path: intent.target,
+                          label: '',
+                          content: {
+                            ...content,
+                            mtime: target.mtime,
+                            identity: identity ?? undefined,
+                          },
+                        },
+                        {
+                          state,
+                          authorize: async () => (await state.getMeta?.(owner)) === raw,
+                          signal: opts.signal,
+                        }
+                      )
+                    } catch (error) {
+                      checkCancellation(opts.signal)
+                      if (!(error instanceof ConflictCopyError) && !isFileFailure(error))
+                        throw error
+                      throw new FileOperationError(intent.target, error)
+                    }
+                  }
+                  // No proof identifies the destination as the moved object.
+                  // Release the missing source without offering a remote delete.
+                  const retired = await placer.pending.retireDecisions(
+                    [change],
+                    undefined,
+                    undefined,
+                    async (tx) => {
+                      if ((await tx.byFileId(fileId))?.versionId !== entry.versionId)
+                        throw new ExternalStateError('recovery-required')
+                      await tx.delete(entry.path)
+                    }
+                  )
+                  if (retired.held.length) throw new ExternalStateError('recovery-required')
+                } else await placer.pending.retireDecision(change)
+                continue
+              }
+              if (
+                !renamedAlias &&
+                entry &&
+                intent.sha === intent.base.sha &&
+                (!fs.fileIdentity || intent.seq !== undefined)
+              ) {
+                // A completed pure rename has no incoming content to install.
+                // Publish its name and let scan offer the bytes now at that path.
+                if (!(await placer.settleVerifiedMove(change, entry, target, false, true)))
+                  throw new ExternalStateError('recovery-required')
+                continue
+              }
+              if (
+                !fs.conditionalFile &&
+                !(fs.beginAtomicWrite && fs.reopenStage && client.openVersion)
+              )
+                throw new FileOperationError(intent.target, 'host cannot publish a recovered file')
+              ensureCopy = async () => {
+                try {
+                  await keepCopy(
+                    client,
                     fs,
                     opts.filter,
                     {
                       path: intent.target,
                       label: '',
-                      content: { ...proven, mtime: target.mtime, identity: intent.sourceIdentity },
+                      content: { ...content, mtime: target.mtime, identity: identity ?? undefined },
                     },
-                    { state, authorize: async () => (await state.getMeta?.(owner)) === raw }
+                    {
+                      state,
+                      authorize: async () =>
+                        (await placer.pending.matching(change, entry)) !== null,
+                      signal: opts.signal,
+                    }
                   )
-                  const retained = await proveMoveTarget(fs, copy, proven, null, opts.signal)
+                } catch (error) {
+                  checkCancellation(opts.signal)
                   if (
-                    retained.sha === proven.sha &&
-                    retained.size === proven.size &&
-                    (await state.getMeta?.(owner)) === raw &&
-                    (await fs.stat(intent.from)) === null &&
-                    (await fs.conditionalFile({
-                      path: intent.target,
-                      expected: { ...proven, mtime: target.mtime, identity: intent.sourceIdentity },
-                      effect: { kind: 'remove' },
-                    })) &&
-                    (await placer.place(
-                      change,
-                      intent.sha,
-                      entry,
-                      new Map([[intent.sha, bytes]]),
-                      new Map()
-                    )) === true
-                  ) {
-                    await transact(state, clearRetries)
-                    continue
-                  }
+                    !(error instanceof ConflictCopyError) &&
+                    !isFileFailure(error) &&
+                    !(
+                      error instanceof EngineError &&
+                      (error.code === 'io' || error.code === 'conflict')
+                    )
+                  )
+                    throw error
+                  throw new FileOperationError(intent.target, error)
                 }
               }
+              if (intent.stageId) await discardPullStage(fs, intent.stageId)
+              await placer.pending.prepare(change, entry, intent.target, intent.from)
+              preservedTarget = { ...target, sha: content.sha }
+              recreatedSource = intent.from !== null && (await fs.stat(intent.from)) !== null
+            } else if (kind === 'settings' || kind === 'note' || restoreNewerSource) {
+              if (
+                restoreNewerSource &&
+                client &&
+                intent.sha !== null &&
+                intent.size !== null &&
+                intent.size <= EAGER_READ_CAP
+              ) {
+                try {
+                  await client.getBlob(intent.sha)
+                } catch (error) {
+                  if (!(error instanceof AbeleError && error.code === 'not_found')) throw error
+                  const converted = await recoverPullWrites(
+                    fs,
+                    state,
+                    [fileId],
+                    client,
+                    opts,
+                    'local'
+                  )
+                  report.held.push(...converted.held)
+                  continue
+                }
+              }
+              const movedByPull = fs.fileIdentity
+                ? identity != null && identity === intent.sourceIdentity
+                : intent.moveCompleted === true &&
+                  target.size === intent.base.size &&
+                  target.mtime === intent.base.mtime
+              if (intent.from !== null && (await fs.stat(intent.from)) === null) {
+                if (!movedByPull) throw new ExternalStateError('recovery-required')
+                if (
+                  !(await fs.conditionalFile?.({
+                    path: intent.target,
+                    expected: {
+                      ...content,
+                      mtime: target.mtime,
+                      ...(identity == null ? {} : { identity }),
+                    },
+                    effect: { kind: 'move', to: intent.from },
+                  }))
+                )
+                  throw new FileOperationError(intent.target, 'edited source could not be restored')
+              }
+              await placer.pending.retireDecision(change)
+              continue
             }
-            await handoff()
+          }
+        } else if (client && (!intent.stageId || canRebindStage) && intent.from !== null) {
+          const source = await fs.stat(intent.from)
+          if (
+            source &&
+            caseKey(intent.from) === caseKey(intent.target) &&
+            (!intent.stageId ||
+              (!intent.moveCompleted &&
+                intent.heldOrder === undefined &&
+                intent.sourceIdentity !== undefined &&
+                (await fs.fileIdentity?.(intent.from)) === intent.sourceIdentity))
+          ) {
+            await placer.pending.retireDecision(change)
             continue
+          }
+          const unprovenStageSource = canRebindStage && intent.sourceIdentity === undefined
+          recreatedSource =
+            source !== null &&
+            (unprovenStageSource ||
+              (intent.sourceIdentity !== undefined &&
+                (await fs.fileIdentity?.(intent.from)) !== intent.sourceIdentity) ||
+              (
+                await freshFingerprintFile(fs, intent.from, sha256, opts.signal).catch((error) => {
+                  if (
+                    !changedUnderRead(error) &&
+                    !(error instanceof EngineError && error.code === 'io')
+                  )
+                    throw error
+                  return null
+                })
+              )?.sha !== intent.base.sha)
+          if (recreatedSource || (canRebindStage && source === null)) {
+            // This stage expected the base after a move. Publish against the
+            // empty destination without consuming an unproven source object.
+            if (intent.stageId) {
+              if (unchangedNote) {
+                try {
+                  const stage = await fs.reopenStage?.(intent.stageId)
+                  if (!stage || stage.offset !== intent.size)
+                    throw new ExternalStateError('recovery-required')
+                  await stage.seal({ sha: intent.sha!, size: intent.size! })
+                } catch (error) {
+                  if (error instanceof EngineError && error.code === 'conflict')
+                    throw new ExternalStateError('recovery-required')
+                  if (!stageMissing(error)) throw error
+                }
+              }
+              await discardPullStage(fs, intent.stageId)
+            }
+            await placer.pending.prepare(change, entry, intent.target, intent.from)
+            recreatedSource = true
           }
         }
       }
-      if (!adopted && !matchesOnlyBase && !pathsAbsent) await placer.adopt(change, entry)
+      if (
+        !adopted &&
+        intent.heldOrder !== undefined &&
+        !intent.moveCompleted &&
+        !recreatedSource &&
+        !preservedTarget
+      ) {
+        await retainHeld()
+        continue
+      }
+      if (
+        !adopted &&
+        (!move || !client) &&
+        !matchesOnlyBase &&
+        !preservedTarget &&
+        !recreatedSource
+      )
+        await placer.adopt(change, entry)
       // Adoption may have settled the ledger and discarded the stage. Retire
       // its acknowledged alias before deciding whether installation needs replay.
       await placer.pending.flushCleanup()
-      const finish = async () => {
-        await placer.pending.flushCleanup()
-        const remaining = await state.getMeta?.(`pull-write:${fileId}`)
-        if (
-          remaining != null &&
-          (!(await peerAuthority()) ||
-            (intent.from !== null &&
-              intent.sourceIdentity !== undefined &&
-              (await fs.stat(intent.from)) === null &&
-              (await fs.stat(intent.target)) !== null &&
-              (await fs.fileIdentity?.(intent.target)) !== intent.sourceIdentity))
-        ) {
-          report.held.push(change)
-          return
-        }
-        if (remaining != null && decodePullIntent(remaining, fileId).heldOrder === undefined)
-          throw new ExternalStateError('recovery-required')
-        await opts.retries?.succeeded(path, 'recovery')
-        await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
-        for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
-      }
       if (
-        (intent.stageId !== undefined || (intent.from !== null && client !== undefined)) &&
-        (await state.getMeta?.(owner)) != null
+        (preservedTarget ||
+          intent.stageId !== undefined ||
+          (intent.from !== null && client !== undefined)) &&
+        (await state.getMeta?.(`pull-write:${fileId}`)) != null
       ) {
-        await handoff()
-      } else await finish()
+        if (intent.stageId !== undefined && (!client?.openVersion || !fs.reopenStage))
+          throw new ExternalStateError('recovery-required')
+        try {
+          await placer.place(change, intent.sha!, entry, new Map(), new Map(), false, {
+            recreatedSource,
+            preservedTarget,
+            ensureCopy,
+          })
+        } catch (error) {
+          const gone = error instanceof AbeleError && error.code === 'not_found'
+          if (gone) {
+            const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+            report.held.push(...converted.held)
+            continue
+          } else if (!stageMissing(error) || intent.stageId === undefined) throw error
+          const current = await state.getMeta?.(`pull-write:${fileId}`)
+          const stages = [intent.stageId, current && decodePullIntent(current, fileId).stageId]
+          for (const id of new Set(stages)) if (id) await discardPullStage(fs, id)
+          await placer.pending.clear(fileId)
+        }
+      }
+      // adopt either recorded the completed installation or preserved both local bytes
+      // and the earlier base, retiring only a definite not-written intent.
+      await placer.pending.flushCleanup()
+      const remaining = await state.getMeta?.(`pull-write:${fileId}`)
+      if (remaining != null && decodePullIntent(remaining, fileId).heldOrder === undefined)
+        throw new ExternalStateError('recovery-required')
+      await opts.retries?.succeeded(path, 'recovery')
+      await opts.retries?.succeeded(`pull-write:${fileId}`, 'recovery')
+      for (const name of protectedPaths) await opts.retries?.succeeded(name, 'recovery')
     } catch (error) {
-      await failed(error)
+      checkCancellation(opts.signal)
+      if (
+        !opts.retries ||
+        !(
+          isFileFailure(error) ||
+          error instanceof ExternalStateError ||
+          (error instanceof EngineError && (error.code === 'io' || error.code === 'conflict'))
+        )
+      )
+        throw error
+      await opts.retries.failed(
+        path,
+        'recovery',
+        error,
+        error instanceof ExternalStateError,
+        state,
+        owner
+      )
+      for (const name of protectedPaths)
+        if (name !== path)
+          await opts.retries.failed(
+            name,
+            'recovery',
+            error,
+            error instanceof ExternalStateError,
+            state,
+            owner
+          )
     }
   }
   return report

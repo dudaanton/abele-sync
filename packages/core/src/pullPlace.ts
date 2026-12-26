@@ -75,6 +75,12 @@ export function bindRemovalCohort(placer: PullPlacer, cohort: RemovalCohort | un
 }
 
 /** The disk half of one pull: the adapters and the options it runs over. */
+interface RecoveryPlacement {
+  recreatedSource: boolean
+  preservedTarget?: FileInfo & { sha: string }
+  ensureCopy?: () => Promise<void>
+}
+
 export class PullPlacer {
   private readonly budget: TransferBudget
   /** Shas the server answered with bytes that do not hash to them; nothing of theirs is written. */
@@ -193,8 +199,7 @@ export class PullPlacer {
   async adopt(
     change: ChangeItem,
     entry: StateEntry | null,
-    evidenceOnly = false,
-    exactPendingDestination = false
+    evidenceOnly = false
   ): Promise<boolean> {
     if (await this.refusal(change, entry)) return false
     if (change.op === 'delete' || change.sha === null) return false
@@ -247,14 +252,12 @@ export class PullPlacer {
     // A moved source recreated since the crash belongs to the user; do not remove it.
     if (
       !installed &&
-      !exactPendingDestination &&
       !moved &&
       pending.from !== null &&
       (await this.fs.stat(pending.from)) !== null
     )
       return notWritten()
-    if (evidenceOnly && ((!installed && !exactPendingDestination) || have.size !== change.size))
-      return false
+    if (evidenceOnly && (!installed || have.size !== change.size)) return false
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
     const fingerprint =
@@ -268,7 +271,7 @@ export class PullPlacer {
     if (sha !== change.sha && pending.from !== null && pending.base?.sha === sha) return false
     if (sha !== change.sha || fingerprint.size !== have.size || have.size !== change.size)
       return notWritten()
-    if (!installed && !moved && !exactPendingDestination) return notWritten()
+    if (!installed && !moved) return notWritten()
     const after = await this.fs.stat(pending.target)
     if (
       !sameStat(have, after) ||
@@ -285,6 +288,59 @@ export class PullPlacer {
       null,
       undefined,
       sameIndexedStat(have, after) ? have : null
+    )
+  }
+
+  async settleVerifiedMove(
+    change: ChangeItem,
+    entry: StateEntry,
+    target: FileInfo,
+    allowRespelling: boolean,
+    destinationEdited = false
+  ): Promise<boolean> {
+    if (await this.refusal(change, entry)) return false
+    const pending = await this.pending.matching(change, entry)
+    if (
+      !pending?.from ||
+      pending.target !== target.path ||
+      change.sha === null ||
+      !(await this.pending.authorizes(change, entry, target.path))
+    )
+      return false
+    if (!sameIndexedStat(target, await this.fs.stat(target.path))) return false
+    // Stat can address the same object through either spelling. Resolve that
+    // ambiguity before publishing the destination name to the ledger.
+    if (caseKey(pending.from) === caseKey(target.path) && pending.from !== target.path) {
+      let actualTarget = false
+      let actualSource = false
+      for await (const file of this.fs.list()) {
+        actualTarget ||= file.path === target.path
+        actualSource ||= file.path === pending.from
+      }
+      if (
+        !actualTarget &&
+        (!allowRespelling ||
+          !actualSource ||
+          !(await this.effect({
+            path: pending.from,
+            expected: { sha: change.sha, size: target.size, mtime: target.mtime },
+            effect: { kind: 'move', to: target.path },
+          })))
+      )
+        return false
+    }
+    return this.remember(
+      change,
+      change.sha,
+      target.path,
+      // The rename was installed but these are no longer the installed bytes.
+      // Force scan to fingerprint the destination even after a same-stat save.
+      destinationEdited ? { size: target.size, mtime: target.mtime === 0 ? 1 : 0 } : target,
+      pending.from,
+      entry,
+      null,
+      undefined,
+      destinationEdited ? null : target
     )
   }
 
@@ -656,7 +712,8 @@ export class PullPlacer {
     entry: StateEntry | null,
     fetched: Map<string, Uint8Array>,
     local: Map<string, StateEntry>,
-    moveOnly = false
+    moveOnly = false,
+    recovery?: RecoveryPlacement
   ): Promise<boolean | 'aside'> {
     if (await this.refusal(change, entry)) return false
     // The spelling on disk: the entry's own where it is the same path — an NFD disk keeps
@@ -715,7 +772,13 @@ export class PullPlacer {
     // The first snapshot precedes the decision. A file created or edited during clear()
     // must not become the new baseline merely because the download has not begun yet.
     const firstTarget = await this.fs.stat(target)
-    const beforeFrom = from === null ? null : await this.fs.stat(from)
+    const fromStat = () => (from === null || recovery?.recreatedSource ? null : this.fs.stat(from))
+    const beforeFrom = await fromStat()
+    const edited = () =>
+      !recovery?.preservedTarget &&
+      !recovery?.recreatedSource &&
+      entry !== null &&
+      this.edited(entry, target)
     if (
       moveOnly &&
       (!this.fs.conditionalFile ||
@@ -781,9 +844,20 @@ export class PullPlacer {
         return hold()
       }
       if (!this.client.openVersion) return hold()
-      return this.streamPlace(change, sha, entry, target, from, firstTarget, beforeFrom, local)
+      return this.streamPlace(
+        change,
+        sha,
+        entry,
+        target,
+        from,
+        firstTarget,
+        beforeFrom,
+        local,
+        recovery
+      )
     }
     if (
+      !recovery?.preservedTarget &&
       pending?.sourceIdentity !== undefined &&
       entry !== null &&
       from !== null &&
@@ -808,7 +882,7 @@ export class PullPlacer {
               current,
               await pathOccupant(this.fs, this.state, target, change.file_id)
             ) ||
-            (await this.fs.stat(from)) !== null
+            (await fromStat()) !== null
           )
             return null
           return moveToCopy(
@@ -848,7 +922,7 @@ export class PullPlacer {
         }
       }
     }
-    if (entry !== null && (await this.edited(entry, target))) {
+    if (entry !== null && (await edited())) {
       // A recreated source still needs its original ledger so scan can classify
       // the offline move and the independent create. Do not split that evidence.
       if (
@@ -887,9 +961,12 @@ export class PullPlacer {
     const movedBase = movedBaseCandidate && sameStat(firstTarget, movedBaseAfter)
     const movedBaseVerified =
       movedBase && sameIndexedStat(firstTarget, movedBaseAfter) ? firstTarget : null
-    const state = movedBase
-      ? { free: firstTarget }
-      : await this.clear(target, from, change, sha, firstTarget)
+    if (recovery?.preservedTarget && !sameIndexedStat(firstTarget, recovery.preservedTarget))
+      return false
+    const state =
+      movedBase || recovery?.preservedTarget
+        ? { free: firstTarget }
+        : await this.clear(target, from, change, sha, firstTarget)
     if (state === 'held') return false
     if (state === 'aside') {
       await this.settlement()
@@ -964,7 +1041,17 @@ export class PullPlacer {
       change.size! <= this.bufferedLimit &&
       this.fs.conditionalFile !== undefined
     if (streaming && bytes === null && !bufferVersion) {
-      return this.streamPlace(change, sha, entry, target, from, beforeTarget, beforeFrom, local)
+      return this.streamPlace(
+        change,
+        sha,
+        entry,
+        target,
+        from,
+        beforeTarget,
+        beforeFrom,
+        local,
+        recovery
+      )
     }
     // One acknowledged preparation contains the exact base and installation
     // receipt. A move still has separate source/destination effect boundaries.
@@ -1011,9 +1098,9 @@ export class PullPlacer {
     }
     if (this.opts.validatePreparedHead && !(await this.opts.validatePreparedHead())) return false
     if (!sameStat(beforeTarget, await this.fs.stat(target))) return false
-    if (from !== null && !sameStat(beforeFrom, await this.fs.stat(from))) return false
+    if (from !== null && !sameStat(beforeFrom, await fromStat())) return false
     // Even a same-size, same-mtime write while the download was in flight is local work.
-    if (entry !== null && (await this.edited(entry, target))) return false
+    if (await edited()) return false
 
     const install = async () => {
       if ((await this.opts.validatePreparedAuthority?.(change.file_id)) === false) return false
@@ -1021,7 +1108,7 @@ export class PullPlacer {
         if (
           !(await peerAuthority?.()) ||
           !sameStat(beforeTarget, await this.fs.stat(target)) ||
-          (from !== null && !sameStat(beforeFrom, await this.fs.stat(from))) ||
+          (from !== null && !sameStat(beforeFrom, await fromStat())) ||
           !replayAuthority(
             change.file_id,
             entry,
@@ -1060,7 +1147,7 @@ export class PullPlacer {
             sourceRecreationKey(change.file_id),
             JSON.stringify({ base: entry, target })
           )
-        if (!moveCompleted || (from !== null && (await this.fs.stat(from)) !== null))
+        if (!moveCompleted || (from !== null && (await fromStat()) !== null))
           await this.pending.clear(
             change.file_id,
             !!this.opts.peerPublications?.reconciliationOwner
@@ -1069,7 +1156,7 @@ export class PullPlacer {
       }
       checkCancellation(this.opts.signal)
       try {
-        if (from !== null && (await this.fs.stat(from)) !== null) {
+        if (from !== null && (await fromStat()) !== null) {
           sourceIdentity = (await this.fs.fileIdentity?.(from)) ?? undefined
           if (this.fs.fileIdentity && sourceIdentity === undefined) return refuse()
           await this.pending.prepare(
@@ -1084,9 +1171,9 @@ export class PullPlacer {
             peers?.reconciliationOwner
           )
           if (
-            !sameStat(beforeFrom, await this.fs.stat(from)) ||
+            !sameStat(beforeFrom, await fromStat()) ||
             !sameStat(beforeTarget, await this.fs.stat(target)) ||
-            (entry !== null && (await this.edited(entry, target)))
+            (await edited())
           ) {
             await this.pending.clear(
               change.file_id,
@@ -1122,16 +1209,16 @@ export class PullPlacer {
         }
         // A host move can yield while an editor saves at the destination, including
         // when the remote version carries the old bytes and no replacement is planned.
-        if (entry !== null && (await this.edited(entry, target))) return refuse()
+        if (await edited()) return refuse()
         if (
           sourceIdentity !== undefined &&
           (await this.fs.fileIdentity?.(target)) !== sourceIdentity
         )
           return refuse()
         const have = await this.fs.stat(target)
-        if (recoveringAbsence && (have !== null || (await this.fs.stat(from!)) !== null))
-          return false
+        if (recoveringAbsence && (have !== null || (await fromStat()) !== null)) return false
         const current =
+          !recovery?.preservedTarget &&
           entry !== null &&
           entry.sha === sha &&
           have !== null &&
@@ -1148,11 +1235,7 @@ export class PullPlacer {
           // The fallback above can await a download too, after a move. A newly
           // created or edited target belongs to the user, not to this old plan.
           // Saving intent is awaited too; a local edit made during it is not ours to overwrite.
-          if (
-            !sameStat(have, await this.fs.stat(target)) ||
-            (entry !== null && (await this.edited(entry, target)))
-          )
-            return refuse()
+          if (!sameStat(have, await this.fs.stat(target)) || (await edited())) return refuse()
           await this.recheckTarget(change.path, target)
           if (from !== null)
             await this.pending.prepare(
@@ -1166,20 +1249,22 @@ export class PullPlacer {
               moveCompleted,
               peers?.reconciliationOwner
             )
+          if (recovery?.ensureCopy) await recovery.ensureCopy()
           this.opts.expected.expect(target, sha)
           if (
             !(await this.effect(
               {
                 path: target,
                 expected:
-                  have === null
+                  recovery?.preservedTarget ??
+                  (have === null
                     ? null
                     : {
                         size: have.size,
                         mtime: have.mtime,
                         sha: entry?.sha ?? sha,
                         ...(sourceIdentity === undefined ? {} : { identity: sourceIdentity }),
-                      },
+                      }),
                 effect: { kind: 'write', bytes, mtime: change.mtime ?? 0, receipt },
               },
               from === null,
@@ -1259,7 +1344,8 @@ export class PullPlacer {
     from: string | null,
     beforeTarget: FileInfo | null,
     beforeFrom: FileInfo | null,
-    local: Map<string, StateEntry>
+    local: Map<string, StateEntry>,
+    recovery?: RecoveryPlacement
   ): Promise<boolean> {
     const identity = { sha, size: change.size! }
     const pending = await this.pending.matching(change, entry)
@@ -1273,9 +1359,10 @@ export class PullPlacer {
     // Persist authority from the ledger, never a fresh read that could already
     // contain an edit made after our inspection and before stage allocation.
     const base =
-      entry !== null && (beforeTarget !== null || beforeFrom !== null)
+      recovery?.preservedTarget ??
+      (entry !== null && (beforeTarget !== null || beforeFrom !== null)
         ? { sha: entry.sha, size: entry.size, mtime: entry.mtime }
-        : null
+        : null)
     const privateStage = withTurn !== undefined && pending === null
     if (!privateStage) {
       await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base }))
@@ -1383,8 +1470,13 @@ export class PullPlacer {
             beforeTarget !== null &&
             sourceIdentity !== undefined &&
             (await this.fs.fileIdentity?.(target)) !== sourceIdentity) ||
-          !same(beforeFrom, from === null ? null : await this.fs.stat(from)) ||
-          (!privateStage &&
+          !same(
+            beforeFrom,
+            from === null || recovery?.recreatedSource ? null : await this.fs.stat(from)
+          ) ||
+          (!recovery?.preservedTarget &&
+            !recovery?.recreatedSource &&
+            !privateStage &&
             !pending?.stageId &&
             entry !== null &&
             (await this.edited(entry, target)))
@@ -1445,6 +1537,7 @@ export class PullPlacer {
         moved = from !== null && beforeFrom !== null
         if (moved && !(await this.pending.markMoveCompleted(change, entry)))
           throw new EngineError('conflict', 'pull move intent changed before installation')
+        if (recovery?.ensureCopy) await recovery.ensureCopy()
         this.opts.expected.expect(target, sha)
       }
       const remember = async () =>

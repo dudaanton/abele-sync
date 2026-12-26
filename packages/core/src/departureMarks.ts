@@ -73,3 +73,5 @@ export async function loadDepartureMarks(state: StateStore, prefix: string, path
     else paths.delete(path)
   }
 }
+
+export const pullDepartureAliasKey = (fileId: string): string => `pull-departure-alias:${fileId}`

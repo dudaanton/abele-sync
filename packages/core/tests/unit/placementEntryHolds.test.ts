@@ -112,6 +112,7 @@ const placerEffects = {
   dropCoveredUntracked: true,
   adopt: true,
   adoptExisting: true,
+  settleVerifiedMove: true,
   settled: true,
   edited: true,
 } satisfies Record<
@@ -154,6 +155,8 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   dropChange: (f) => f.placer.drop(f.entry, { ...f.change, op: 'delete', sha: null }),
   adopt: (f) => f.placer.adopt(f.change, f.entry),
   adoptExisting: (f) => f.placer.adoptExisting(f.change, f.entry),
+  settleVerifiedMove: async (f) =>
+    f.placer.settleVerifiedMove(f.change, f.entry, (await f.fs.stat(f.entry.path))!, false),
   settled: (f) => f.placer.settled(f.change),
   edited: (f) => f.placer.edited(f.entry),
   markMoveCompleted: (f) => f.pending.markMoveCompleted(f.change, f.entry),

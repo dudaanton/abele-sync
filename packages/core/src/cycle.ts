@@ -36,7 +36,7 @@ import { followedTo, resumesScopeRecheck } from './pullRun.js'
 import { importLegacyPullHolds } from './pullHolds.js'
 import { scanSnapshot } from './scanSnapshot.js'
 import { readReconciliation } from './reconciliation.js'
-import { recoverPullIntents } from './pullRecovery.js'
+import { recoverPendingPullWrites, recoverPullIntents } from './pullRecovery.js'
 import { recoverOrphanStages } from './stageRecovery.js'
 import { runPeerRecovery, runPeerStartup } from './peerEffectQueue.js'
 import { recoverPullEvictions } from './pullEvictions.js'
@@ -384,8 +384,10 @@ export class SyncCycle {
           pendingFiles.add(entry.fileId)
         }
       noStartupIntents = !!state.metadataKeys && pendingFiles.size === 0
-      await recoverPullIntents(fs, state, await work.collect(pendingFiles), client, {
+      const recover = recoveryPeers ? recoverPullIntents : recoverPendingPullWrites
+      await recover(fs, state, await work.collect(pendingFiles), client, {
         filter: this.filter,
+        defer: this.ctx.opts.defer,
         absentIntents,
         peerPublications: recoveryPeers,
         log,

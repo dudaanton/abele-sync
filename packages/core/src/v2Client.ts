@@ -86,6 +86,7 @@ import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
 import {
   AUTHORED_MARK,
+  pullDepartureAliasKey,
   DEPARTURE_MARK,
   writeDepartureMark,
   loadDepartureMarks,
@@ -1257,7 +1258,15 @@ export class V2EngineClient implements EngineClient {
         !(await reconciliationById(tx, event.file_id)) &&
         (await tx.getMeta?.(pullHistoryKey(event.file_id))) == null &&
         (await tx.getMeta?.(`pull-write:${event.file_id}`)) == null
+      const aliasKey = pullDepartureAliasKey(event.file_id)
+      const releasedAlias =
+        base === null &&
+        !retain &&
+        this.connectionInfo?.scope.kind === 'folder' &&
+        (await tx.getMeta?.(aliasKey)) === JSON.stringify([row.generation, event.path])
+      if (releasedAlias) await tx.setMeta?.(aliasKey, null)
       const keepLocal =
+        releasedAlias ||
         untrackedFolderPath ||
         recreated ||
         (recreatedSource &&

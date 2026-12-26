@@ -1,3 +1,5 @@
+import { sourceRecreation } from './sourceRecreation.js'
+import type { FileSystem } from './fs.js'
 import { caseKey } from '@abele/sync-protocol'
 import type { StateEntry, StateStore } from './state.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
@@ -251,7 +253,8 @@ export async function currentHeadOwners(state: StateStore): Promise<Map<string, 
 /** Names reserved by unfinished local effects, read without inspecting file bodies. */
 export async function recoveryScanPaths(
   state: StateStore,
-  noPullIntents = false
+  noPullIntents = false,
+  heldSources?: { fs: FileSystem; paths: Set<string> }
 ): Promise<Set<string>> {
   const paths = new Set<string>()
   const keys = await state.metadataKeys?.(prefix + 'file:')
@@ -267,11 +270,29 @@ export async function recoveryScanPaths(
   }
   for (const key of noPullIntents ? [] : ((await state.metadataKeys?.('pull-write:')) ?? [])) {
     await work.step()
-    const names = legacyMoveNames(await state.getMeta?.(key))
+    const raw = await state.getMeta?.(key)
+    const names = legacyMoveNames(raw)
     if (!names) continue
     const base = await state.byFileId(key.slice('pull-write:'.length))
-    if (base) paths.add(caseKey(base.wirePath))
-    for (const path of names) paths.add(caseKey(path))
+    let independent: string | undefined
+    if (heldSources && base && raw && !paths.has(caseKey(base.wirePath))) {
+      const intent = names.length ? JSON.parse(raw) : null
+      if (
+        intent?.from === base.path &&
+        typeof intent.target === 'string' &&
+        typeof intent.stageId === 'string' &&
+        intent.heldOrder !== undefined &&
+        intent.sha === base.sha &&
+        caseKey(intent.target) !== caseKey(base.path) &&
+        (await sourceRecreation(state, base))?.target === intent.target &&
+        (await heldSources.fs.stat(intent.target)) === null
+      ) {
+        independent = caseKey(base.wirePath)
+        heldSources.paths.add(base.wirePath)
+      }
+    }
+    if (base && independent === undefined) paths.add(caseKey(base.wirePath))
+    for (const path of names) if (caseKey(path) !== independent) paths.add(caseKey(path))
   }
   return paths
 }

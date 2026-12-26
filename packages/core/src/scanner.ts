@@ -472,7 +472,9 @@ export async function scan(
     skipped.push({ path, reason })
     opts.log?.(`scan: skipped ${path}: ${reason}`)
   }
-  const protectedPaths = opts.recoveryPaths ?? (await recoveryScanPaths(state))
+  const heldMoveSources = new Set<string>()
+  const protectedPaths =
+    opts.recoveryPaths ?? (await recoveryScanPaths(state, false, { fs, paths: heldMoveSources }))
   if (protectedPaths.size) {
     const previousFilter = filter
     filter = {
@@ -761,6 +763,14 @@ export async function scan(
     ) {
       classified.set(wirePath, target)
     } else {
+      if (heldMoveSources.has(wirePath) && freshPaths.has(wirePath)) {
+        if (!opts.readOnly) await prove(wirePath)
+        const digest = hashes.get(wirePath)
+        if (digest !== undefined && digest !== record.base.sha) {
+          blockedFresh.add(target)
+          continue
+        }
+      }
       for (const path of [wirePath, target]) {
         blockedFresh.add(path)
         skip(path, 'recreated source awaits move classification')
