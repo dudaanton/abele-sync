@@ -1,3 +1,4 @@
+import { releaseReconciliation, writeReconciliation } from '../../src/pullReconciliation.js'
 import { expect, it } from 'vitest'
 import { giveUpCopyMoves, noteCopyMove, recoverCopyMoves } from '../../src/conflictCopy.js'
 import { FileRetries, fileErrors } from '../../src/fileRetry.js'
@@ -287,4 +288,36 @@ it('gives up wholly or not at all', async () => {
   expect(await state.metadataKeys('conflict-copy-move')).toHaveLength(1)
   state.transaction = transaction
   expect(await sync()).toEqual([])
+})
+
+it('keeps copy move records behind overlapping recovery claims or journals', async () => {
+  const { state, retries, recover } = await moved('A', 'B', 'C')
+  await writeReconciliation(state, 'other', {
+    schema: 1,
+    connection: 'local',
+    generation: null,
+    revision: 'move',
+    fileId: 'other',
+    paths: [copyOf('A')],
+    baseline: null,
+    incoming: null,
+    artifacts: [],
+  })
+  await state.setJournal({
+    batchId: 'batch',
+    idempotencyKey: 'key',
+    startedAt: '',
+    ops: [{ op: 'delete', file_id: 'B', base_version_id: 'B-1' }],
+  })
+  await recover()
+  expect(await state.byFileId('A')).toEqual(entry('A'))
+  expect(await state.byFileId('B')).toEqual(entry('B'))
+  expect(await state.byFileId('C')).toBeNull()
+  expect(retries.ready(copyOf('A'), 'scan')).toBe(false)
+  expect(retries.ready(copyOf('B'), 'scan')).toBe(false)
+  await releaseReconciliation(state, 'other', 'move')
+  await state.setJournal(null)
+  await recover()
+  expect(await state.byFileId('A')).toBeNull()
+  expect(await state.byFileId('B')).toBeNull()
 })

@@ -1,5 +1,10 @@
 import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import {
+  journalRecoveryRestrictions,
+  reconciliationById,
+  reconciliationByPath,
+} from './pullReconciliation.js'
+import {
   AbeleError,
   fitGeneratedName,
   normalisePath,
@@ -201,6 +206,14 @@ interface CopyMove {
 const AWAY_MS = 600_000
 const namesOf = ({ path, copy }: CopyMove) => [normalisePath(path), normalisePath(copy)]
 
+async function copyRecoveryAllowed(state: StateStore, move: CopyMove): Promise<boolean> {
+  const names = namesOf(move)
+  if ((await journalRecoveryRestrictions(state))(move.fileId, names)) return false
+  if (await reconciliationById(state, move.fileId)) return false
+  for (const name of names) if ((await reconciliationByPath(state, name)).length) return false
+  return true
+}
+
 /** File the move of a synced file to its copy, before it is made; see `settleCopyMove`. */
 export async function noteCopyMove(
   state: StateStore,
@@ -231,7 +244,8 @@ export async function settleCopyMove(
   state: StateStore,
   fileId: string,
   retries?: FileRetries,
-  peers?: PeerPublicationAccess
+  peers?: PeerPublicationAccess,
+  recovering = false
 ): Promise<CopyMoveEnd> {
   const key = copyMoveKey(fileId)
   const raw = await state.getMeta?.(key)
@@ -240,8 +254,9 @@ export async function settleCopyMove(
   const { path, copy } = move
   const names = namesOf(move)
   retries?.holdCopy(fileId, names)
-  const owned = (tx: StateStore) =>
-    peerOwnershipAllowed(peers, tx, [{ path }, { path: copy }, { fileId }])
+  const owned = async (tx: StateStore) =>
+    (!recovering || (await copyRecoveryAllowed(tx, move))) &&
+    (await peerOwnershipAllowed(peers, tx, [{ path }, { path: copy }, { fileId }]))
   if (!(await owned(state))) return 'waiting'
   let stayed = false
   try {
@@ -256,6 +271,7 @@ export async function settleCopyMove(
     return error instanceof AtNeitherName ? 'missing' : 'waiting'
   }
   const settled = await transact(state, async (tx) => {
+    if ((await tx.getMeta?.(key)) !== raw) return false
     if (!(await owned(tx))) return false
     if (!stayed && (await tx.byFileId(fileId))?.path === path) await tx.delete(path)
     await tx.setMeta?.(key, null)
@@ -336,7 +352,7 @@ export async function recoverCopyMoves(
   retries.releaseCopies()
   const gone: string[] = []
   for (const fileId of ids) {
-    const end = await settleCopyMove(fs, state, fileId, retries, peers)
+    const end = await settleCopyMove(fs, state, fileId, retries, peers, true)
     if (typeof end === 'object') log(`push: finished moving a file to its copy ${end.copy}`)
     else if (
       !again &&
@@ -368,6 +384,7 @@ export async function giveUpCopyMoves(
       const raw = await tx.getMeta?.(key)
       if (raw == null) continue
       const move = JSON.parse(raw) as CopyMove
+      if (!(await copyRecoveryAllowed(tx, move))) continue
       if (given.push(move) === 1) await rewind(tx)
       if ((await tx.byFileId(fileId))?.path === move.path) await tx.delete(move.path)
       await tx.setMeta?.(key, null)
