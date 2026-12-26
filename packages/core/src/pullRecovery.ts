@@ -1275,7 +1275,24 @@ async function recoverStandalonePullWrites(
                 if ((await fs.stat(intent.from)) === null) {
                   if (!entry || intent.seq === undefined)
                     throw new ExternalStateError('recovery-required')
-                  if (intent.sha !== intent.base.sha) {
+                  let targetStillNeeded = true
+                  if (intent.sha !== intent.base.sha && client.state && client.manifest) {
+                    const { head_seq: head } = await client.state()
+                    const selected = await readCurrentHeads(
+                      { state: client.state.bind(client), manifest: client.manifest.bind(client) },
+                      new Set([fileId]),
+                      head,
+                      opts.signal,
+                      undefined,
+                      { skipDirectoryEffects: true }
+                    )
+                    if (selected) {
+                      const then = selected.get(fileId)
+                      targetStillNeeded =
+                        then !== undefined && caseKey(then.path) === caseKey(intent.wirePath)
+                    }
+                  }
+                  if (intent.sha !== intent.base.sha && targetStillNeeded) {
                     // Preserve the unclaimed bytes before ordinary pull can replace them.
                     try {
                       await keepCopy(
