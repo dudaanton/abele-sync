@@ -1947,6 +1947,19 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         ).toEqual(written)
       }
 
+      const departed = new Set<string>()
+      for (const state of ledgers) await loadDepartureMarks(state, DEPARTURE_MARK, departed)
+      const markedDeparture = (path: string) =>
+        [...departed].some((name) => fs.pathKey(name) === fs.pathKey(path))
+      const visibleDepartedWrite = (
+        await Promise.all(
+          liveBytes.map(
+            async ([path]) =>
+              markedDeparture(path) && (await fs.fileIdentity(path)) === writtenIdentity
+          )
+        )
+      ).some(Boolean)
+
       // An independent write needs its own outcome. Equal bytes already in
       // the original version are insufficient evidence of recovery.
       const independent =
@@ -1963,7 +1976,9 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           ({ content, identity: object }) =>
             hasBytes(content) && (digest !== first.sha || object === writtenIdentity)
         )
-        expect(represented || retainedWrite || acceptedIntoHistory).toBe(true)
+        expect(represented || retainedWrite || acceptedIntoHistory || visibleDepartedWrite).toBe(
+          true
+        )
       }
       if (recreatedSeparateSource) {
         expect(uploadedWrite).toContainEqual(
@@ -1987,17 +2002,17 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       ) {
         expect(uploadedWrite).toContainEqual(expect.objectContaining({ path: renamed.path }))
       }
-      // A file outside the share may still occupy a departed name locally.
-      // It cannot count as a second upload or as proof of the local write.
-      const departed = new Set<string>()
-      for (const state of ledgers) await loadDepartureMarks(state, DEPARTURE_MARK, departed)
+
+      // A marked departed path may retain either the former baseline or the
+      // person’s verified replacement in the public folder.
       for (const [path, content] of visible) {
         if (excluded(path) || live.some((row) => fs.pathKey(path) === fs.pathKey(row.path)))
           continue
         const remoteHead = files.find((row) => row.file_id === first.file_id)
         expect(remoteHead && !live.some((row) => row.file_id === first.file_id)).toBeTruthy()
-        expect([...departed].some((name) => fs.pathKey(name) === fs.pathKey(path))).toBe(true)
-        expect(await sha256(content)).toBe(first.sha)
+        expect(markedDeparture(path)).toBe(true)
+        if (!hasBytes(content) || (await fs.fileIdentity(path)) !== writtenIdentity)
+          expect(await sha256(content)).toBe(first.sha)
       }
     }
     if (expectRestore) expect(restoredHolds).not.toHaveLength(0)
@@ -2479,6 +2494,14 @@ it(
   () => recoveryMutationStory(2205),
   120_000
 )
+it('settles a same-content staged move when only its destination survives', () =>
+  recoveryMutationStory(14277))
+it('retries an unwritten in-place stage after an equal-byte replacement', () =>
+  recoveryMutationStory(15271))
+it('preserves an untracked edited alias while settling the server spelling', () =>
+  recoveryMutationStory(16423))
+it('accounts for the visible replacement at a marked departed alias', () =>
+  recoveryMutationStory(16652))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
