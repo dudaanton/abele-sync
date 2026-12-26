@@ -1,3 +1,4 @@
+import { PullPlacer } from '../../src/pullPlace.js'
 import { retentionSnapshot } from '../../src/removalRetention.js'
 import { expect, it } from 'vitest'
 import { GENERATION_KEY, reconcileGeneration } from '../../src/restoreGeneration.js'
@@ -1042,4 +1043,56 @@ it('preserves an edited move destination before retiring an absent head without 
     status: 'none',
   })
   expect(await f.fs.read(`file (Conflicted copy local ${f.sha.slice(0, 16)}).bin`)).toEqual(f.bytes)
+})
+
+it('rechecks prepared removal authority inside the effect turn before capture', async () => {
+  const f = await fixture()
+  const base = {
+    fileId: f.change.file_id,
+    versionId: 'old',
+    path: f.change.path,
+    wirePath: f.change.path,
+    sha: f.sha,
+    size: f.bytes.length,
+    mtime: 1,
+  }
+  await f.fs.writeAtomic(base.path, f.bytes, base.mtime)
+  await f.state.put(base)
+  let inTurn = false
+  let checks = 0
+  const withTurn = peerEffectQueue()
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+      validatePreparedAuthority: async (id) => {
+        expect(id).toBe(base.fileId)
+        expect(inTurn).toBe(true)
+        checks++
+        return false
+      },
+      peerPublications: {
+        lookup: async () => ({ status: 'none' as const }),
+        withEffectTurn: (work, signal) =>
+          withTurn(async () => {
+            inTurn = true
+            try {
+              return await work()
+            } finally {
+              inTurn = false
+            }
+          }, signal),
+      },
+    },
+    sha256
+  )
+  expect(await placer.drop(base, { ...f.change, op: 'delete', sha: null })).toBe(false)
+  expect(checks).toBe(1)
+  expect(await f.fs.read(base.path)).toEqual(f.bytes)
+  expect(await f.state.byFileId(base.fileId)).toEqual(base)
+  expect(await retentionSnapshot(f.fs)).toEqual([])
 })

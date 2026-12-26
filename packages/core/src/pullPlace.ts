@@ -431,6 +431,7 @@ export class PullPlacer {
     await this.settlement()
     if ((await LocalPaths.forFile(this.fs, entry.wirePath, this.state)).blocked(entry.wirePath))
       return false
+    if ((await this.opts.validatePreparedHead?.()) === false) return false
     const peers = this.opts.peerPublications
     const ownsTurn = peers?.withEffectTurn !== undefined
     const authorized = async (tx: StateStore, checkPeer = true) => {
@@ -456,6 +457,7 @@ export class PullPlacer {
       )
     }
     const remove = async () => {
+      if ((await this.opts.validatePreparedAuthority?.(entry.fileId)) === false) return false
       if (!(await authorized(this.state))) return false
       if (!(await this.clearPath(entry.path, entry, () => authorized(this.state)))) return false
       if (!ownsTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
