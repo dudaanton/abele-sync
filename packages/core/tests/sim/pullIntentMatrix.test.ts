@@ -1481,12 +1481,26 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             movesSource &&
             local === 'recreate equal' &&
             (event === 'update' || event === 'withdrawal')
-          )
-            expect(
-              [...fs.snapshot()]
-                .filter(([name]) => !name.startsWith('.abele-sync/'))
-                .map(([, body]) => body)
-            ).toContainEqual(bytes(equal))
+          ) {
+            const recreated = bytes(equal)
+            // A rename records these exact bytes at its pending destination.
+            // A later head can replace them if the tracked bytes remain in history.
+            if (
+              interrupted.path === target &&
+              interrupted.size === recreated.length &&
+              interrupted.sha === (await sha256(recreated))
+            ) {
+              expect(
+                new Uint8Array(await makeClient().versionBytes(id, original.version_id))
+              ).toEqual(recreated)
+            } else {
+              expect(
+                [...fs.snapshot()]
+                  .filter(([name]) => !name.startsWith('.abele-sync/'))
+                  .map(([, body]) => body)
+              ).toContainEqual(recreated)
+            }
+          }
           if (local === 'edit' || local === 'recreate different' || beforeMove) {
             const bodies = []
             for (const [name, body] of fs.snapshot()) {
