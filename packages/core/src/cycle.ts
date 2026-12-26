@@ -109,6 +109,7 @@ export class SyncCycle {
   private serverCap: number | null = null
   /** What the scans take in: the scope, less the files busy for the moment. */
   private readonly scanFilter: ScanFilter
+  private readonly connectionDecisions = new Map<string, boolean>()
   private readonly localDecisions = new Map<string, Map<number, boolean>>()
   private readonly scopedDecisions = new Map<string, Map<number, boolean>>()
   /** sha → the refusal the server gave it for good, until the cap or the quota change. */
@@ -166,7 +167,15 @@ export class SyncCycle {
         ),
     }
     // Pull can change connection membership without applying any file effects.
-    const outsideConnection = (path: string) => opts.client.includes?.(path) === false
+    const outsideConnection = (path: string) => {
+      if (opts.client.readEffects) return opts.client.includes?.(path) === false
+      if (!opts.client.includes) return false
+      const cached = this.connectionDecisions.get(path)
+      if (cached !== undefined) return cached
+      const excluded = opts.client.includes(path) === false
+      this.connectionDecisions.set(path, excluded)
+      return excluded
+    }
     this.filter = {
       excluded: (path, size) =>
         outsideConnection(path) ||
@@ -290,6 +299,7 @@ export class SyncCycle {
    * `again` when one sync starts over.
    */
   async cycle(again = false): Promise<SyncReport> {
+    this.connectionDecisions.clear()
     this.localDecisions.clear()
     this.scopedDecisions.clear()
     const { client, fs, state } = this.ctx.opts

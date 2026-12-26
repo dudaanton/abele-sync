@@ -95,7 +95,7 @@ export interface EngineClient {
   restoreDeleted(fileId: string, key?: string): Promise<CommitOpResult>
   restoreDeletedMany(fileIds: string[], key?: string): Promise<CommitOpResult[]>
   subscribe(onSeq: (seq: number) => void, onClose: (why: string) => void): () => void
-  /** Read decoding may apply durable directory and scope-departure effects. */
+  /** Read decoding may apply durable directory effects or change connection membership. */
   readonly readEffects?: true
   /** Report oversized local files as upload refusals instead of excluding them silently.
    * Remote files above the server limit remain excluded from pulls. */
