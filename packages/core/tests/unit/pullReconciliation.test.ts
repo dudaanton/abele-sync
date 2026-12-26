@@ -16,6 +16,7 @@ import {
 } from '../../src/pullReconciliation.js'
 import {
   classifyReconciliation,
+  planRecovery,
   type ReconciliationEvidence,
 } from '../../src/pullReconciliation.js'
 
@@ -199,4 +200,57 @@ it('fences scanner and fresh pushes using a stopped ledger', async () => {
   ).toBe(false)
   expect(await lookupReconciliation([null], { path: 'new.bin' })).toEqual({ status: 'unavailable' })
   expect(await hasUnresolvedReconciliation([null])).toBe(true)
+})
+
+it.each([
+  ['unobserved', 'retry'],
+  ['unreadable', 'retry'],
+  ['absent', 'restore head'],
+] as const)('distinguishes %s disk evidence during a move', (kind, action) => {
+  expect(
+    planRecovery({
+      evidence: 'pending',
+      scope: 'included',
+      head: 'live',
+      source: { kind },
+      target: { kind },
+      absenceExplained: true,
+    })
+  ).toBe(action)
+})
+
+it.each([
+  ['pending', 'included', 'separate', 'preserve'],
+  ['pending', 'included', 'alias', 'resume'],
+  ['stale peer', 'included', 'alias', 'retry'],
+  ['changed generation', 'included', 'alias', 'retry'],
+  ['pending', 'excluded', 'alias', 'respect scope'],
+] as const)(
+  'plans recovery from %s evidence, %s scope and %s names',
+  (evidence, scope, names, action) => {
+    const owned = { kind: 'present', ownership: 'baseline' } as const
+    expect(
+      planRecovery({
+        evidence,
+        scope,
+        names,
+        head: 'live',
+        exactAttempt: true,
+        source: owned,
+        target: owned,
+      })
+    ).toBe(action)
+  }
+)
+
+it('preserves a replacement before considering a committed settlement', () => {
+  expect(
+    planRecovery({
+      evidence: 'committed',
+      scope: 'included',
+      head: 'live',
+      source: { kind: 'absent' },
+      target: { kind: 'present', ownership: 'independent' },
+    })
+  ).toBe('preserve')
 })

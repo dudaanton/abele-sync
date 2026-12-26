@@ -3,7 +3,7 @@ import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconcili
 import { TransferBudget, type AtomicStage } from '../../src/streaming.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { expect, it } from 'vitest'
-import type { CommitOp } from '@abele/sync-protocol'
+import type { CommitOp, V2CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
   SyncEngine,
@@ -711,7 +711,7 @@ async function concurrentStory(
     if (result.status !== 'applied') throw new Error('test create failed')
     return result.file_id
   }
-  const commit = async (op: CommitOp) => {
+  const commit = async (op: V2CommitOp) => {
     const result = await remote.commit([op])
     expect(result.results[0]?.status).toBe('applied')
   }
@@ -1167,7 +1167,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
   ])
   const settings = selectiveDefaults()
   const bytes = (value: string) => new TextEncoder().encode(value)
-  const commit = async (op: CommitOp) => {
+  const commit = async (op: V2CommitOp) => {
     const row = (await remote.commit([op])).results[0]!
     if (row.status !== 'applied') throw new Error(JSON.stringify({ op, row }))
     return row

@@ -262,3 +262,55 @@ export async function transferGenerationRestrictions(tx: StateStore, ids: Iterab
   }
   if (owners.size) await saveCurrentHeadOwners(tx, owners)
 }
+
+type RecoveryName =
+  | { kind: 'unobserved' | 'unreadable' | 'absent' }
+  | { kind: 'present'; ownership: 'baseline' | 'installation' | 'independent' }
+
+export interface RecoveryFacts {
+  evidence:
+    'pending' | 'committed' | 'corrupt' | 'conflicting' | 'stale peer' | 'changed generation'
+  scope: 'included' | 'deferred' | 'excluded' | 'refused' | 'host managed'
+  head: 'unknown' | 'changing' | 'live' | 'absent' | 'sequenced removal'
+  source: RecoveryName
+  target: RecoveryName
+  victim?: RecoveryName
+  names?: 'alias' | 'separate' | 'unresolved'
+  absenceExplained?: boolean
+  exactAttempt?: boolean
+  sourceAccountedFor?: boolean
+}
+
+/** Decide from observations already verified by the caller under the recovery turn. */
+export function planRecovery(facts: RecoveryFacts) {
+  const { evidence, scope, head, source, target, victim, names } = facts
+  if (evidence !== 'pending' && evidence !== 'committed') return 'retry'
+  if (scope !== 'included') return 'respect scope'
+  if (head === 'unknown' || head === 'changing' || names === 'unresolved') return 'retry'
+
+  const observed = victim ? [source, target, victim] : [source, target]
+  if (observed.some((name) => name.kind === 'unobserved' || name.kind === 'unreadable'))
+    return 'retry'
+  if (observed.some((name) => name.kind === 'present' && name.ownership === 'independent'))
+    return 'preserve'
+  if (names === 'separate' && source.kind === 'present' && target.kind === 'present')
+    return 'preserve'
+
+  if (evidence === 'committed') return 'cleanup'
+  if (head === 'absent') return 'retire private work'
+  if (head === 'sequenced removal')
+    return observed.some((name) => name.kind === 'present' && name.ownership === 'baseline')
+      ? 'retain and remove'
+      : 'review'
+
+  if (
+    target.kind === 'present' &&
+    target.ownership === 'installation' &&
+    facts.exactAttempt &&
+    facts.sourceAccountedFor
+  )
+    return 'adopt'
+  if (source.kind === 'absent' && target.kind === 'absent')
+    return facts.absenceExplained ? 'restore head' : 'review'
+  return facts.exactAttempt ? 'resume' : 'prepare current head'
+}

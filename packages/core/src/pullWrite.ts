@@ -553,7 +553,11 @@ export class PendingPullWrites {
   }
 
   async resumeCurrentHeadStage(change: ChangeItem, revision: string): Promise<void> {
-    if (!this.fs?.reopenStage) return
+    if (
+      !this.fs?.reopenStage ||
+      (await this.refused(change.file_id, [change.path, change.prev_path]))
+    )
+      return
     await transact(this.state, async (tx) => {
       if ((await currentHeadOwners(tx)).get(change.file_id) !== revision) return
       const current = new PendingPullWrites(tx)
@@ -575,6 +579,7 @@ export class PendingPullWrites {
   }
 
   async retireSupersededHandoff(change: ChangeItem, revision: string): Promise<void> {
+    if (await this.refused(change.file_id, [change.path, change.prev_path])) return
     const retired = await transact(this.state, async (tx) => {
       if ((await currentHeadOwners(tx)).get(change.file_id) !== revision) return false
       const saved = await new PendingPullWrites(tx).read(change.file_id, true)
