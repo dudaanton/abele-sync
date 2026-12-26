@@ -41,6 +41,7 @@ it.each([
   'unproven binary move',
   'unproven edited buffered publication',
   'unproven case alias',
+  'unproven staged case move on a case-sensitive filesystem',
   'unproven buffered case alias',
   'edited case-only buffered publication',
   'edited pure move',
@@ -53,6 +54,7 @@ it.each([
   const unexecutedRename = scenario === 'unexecuted case rename'
   const aliasEdit = scenario === 'edit to a moved case alias'
   const editedPublication = scenario === 'edited case-only buffered publication'
+  const distinctCaseNames = scenario === 'unproven staged case move on a case-sensitive filesystem'
   const pureMove = scenario === 'edited pure move'
   const editedMove = pureMove || scenario === 'edited move before new bytes'
   const separateNames = scenario.startsWith('case move with') || editedPublication
@@ -63,6 +65,7 @@ it.each([
     unexecutedRename ||
     separateNames ||
     aliasEdit ||
+    distinctCaseNames ||
     scenario === 'replacement at a case alias' ||
     scenario === 'unproven case alias' ||
     scenario === 'unproven buffered case alias'
@@ -70,7 +73,7 @@ it.each([
   const recreated =
     (separateNames && !editedPublication) || scenario === 'replacement note with a recreated source'
   const unproven = scenario.startsWith('unproven') || editedPublication
-  const fs = sealed
+  const fs = sealed || distinctCaseNames
     ? new MemoryStreamingFS(new SimScheduler(1))
     : new MemoryFileSystem({ caseInsensitive: alias && !separateNames })
   if (unproven) Object.defineProperty(fs, 'fileIdentity', { value: undefined })
@@ -145,11 +148,18 @@ it.each([
     recreated ||
     editedPublication ||
     editedMove ||
+    distinctCaseNames ||
     scenario === 'unproven buffered case alias'
   ) {
     await replay
     expect(await state.metadataKeys('pull-write:')).toEqual([])
-  } else await expect(replay).rejects.toMatchObject({ reason: 'recovery-required' })
+  } else {
+    await expect(replay).rejects.toMatchObject({ reason: 'recovery-required' })
+    if (scenario === 'unproven case alias') {
+      expect(await state.metadataKeys('pull-write:')).toEqual(['pull-write:file'])
+      expect(await state.byFileId('file')).toEqual(base)
+    }
+  }
   expect([...fs.snapshot()]).toEqual([
     ...(separateNames && !bothNames && !editedPublication
       ? []

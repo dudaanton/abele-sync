@@ -1046,8 +1046,11 @@ async function recoverStandalonePullWrites(
           }
           const { stat: target, identity, sha, size } = proven
           const content = { sha, size }
+          // Current-head recovery needs the sequence of the interrupted move.
+          // A legacy alias alone cannot authorize releasing its pending stage.
           if (
             intent.stageId &&
+            intent.seq !== undefined &&
             intent.heldOrder === undefined &&
             intent.from !== null &&
             intent.from !== intent.target &&
