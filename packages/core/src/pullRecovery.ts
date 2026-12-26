@@ -471,6 +471,61 @@ async function recoverPullWrites(
           }
         }
       }
+      // The completed effect for a pure rename is the name itself. There is
+      // no incoming body to overwrite an edit made at the new spelling.
+      if (
+        connection === null &&
+        !peers &&
+        intent.moveCompleted &&
+        !intent.stageId &&
+        !intent.receiptId &&
+        !intent.rollback &&
+        intent.seq !== undefined &&
+        entry?.path === intent.from &&
+        entry.versionId === intent.base?.versionId &&
+        intent.sha === entry.sha &&
+        intent.size === entry.size &&
+        caseKey(entry.path) !== caseKey(intent.target) &&
+        (await fs.stat(intent.target)) !== null &&
+        (!fs.fileIdentity ||
+          (intent.sourceIdentity !== undefined &&
+            (await fs.fileIdentity(intent.target)) === intent.sourceIdentity))
+      ) {
+        const retired = await placer.pending.retireDecisions(
+          [change],
+          undefined,
+          undefined,
+          async (tx) => {
+            const target = await fs.stat(intent.target)
+            if (
+              target === null ||
+              (fs.fileIdentity &&
+                (await fs.fileIdentity(intent.target)) !== intent.sourceIdentity) ||
+              (await tx.getMeta?.(owner)) !== raw ||
+              (await tx.byFileId(fileId))?.versionId !== entry.versionId ||
+              (await pathOccupant(fs, tx, intent.target, fileId)) !== null ||
+              (await overlaps(tx)) ||
+              (await journalRecoveryRestrictions(tx))(fileId, protectedPaths)
+            )
+              throw new ExternalStateError('recovery-required')
+            await tx.delete(entry.path)
+            await tx.put({
+              ...entry,
+              path: intent.target,
+              wirePath: intent.wirePath,
+              versionId: intent.versionId,
+              // The completed rename proves the name, so verify the bytes on the next scan.
+              mtime: target.mtime === 0 ? 1 : 0,
+              ctime: undefined,
+            })
+            await recordKnown(tx, change, await generationOf(tx))
+          }
+        )
+        if (!retired.held.length) {
+          await transact(state, clearRetries)
+          continue
+        }
+      }
       if (connection !== null || intent.rollback) {
         if (
           intent.heldOrder !== undefined ||
