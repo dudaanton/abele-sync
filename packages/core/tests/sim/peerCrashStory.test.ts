@@ -1156,6 +1156,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
   )
   const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []
+  const rejectedMoves: { op: Extract<CommitOp, { op: 'move' }>; message: string }[] = []
   const cuts: string[] = []
   const networkInsideTurn: string[] = []
   const stageSaves = new Set([
@@ -1213,7 +1214,16 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       const commitRaw = client.commitRaw.bind(client)
       client.commitRaw = (...args) => {
         sent.push(...args[0])
-        return commitRaw(...args)
+        const answer = commitRaw(...args)
+        if (local !== 'rename') return answer
+        return answer.then((outcome) => {
+          for (const [index, op] of args[0].entries()) {
+            const result = outcome.body.results[index]
+            if (op.op === 'move' && result?.status === 'rejected' && result.code === 'path_taken')
+              rejectedMoves.push({ op, message: result.message })
+          }
+          return outcome
+        })
       }
       const disk = new Proxy(traceSaves(fs, clock, stageSaves, 'disk', undefined, pushCacheCut), {
         get(target, key) {
@@ -1406,7 +1416,24 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       renamed.sha === (await sha256(written)) &&
       remoteAction === 'restore' &&
       live.some((row) => row.file_id === first.file_id && row.path === renamed?.path)
-    if (written && renamed && restoredRename) {
+    const competingMove =
+      renamed &&
+      rejectedMoves.find(
+        ({ op, message }) =>
+          op.file_id === first.file_id &&
+          op.to_path === renamed?.path &&
+          live.some(
+            (row) =>
+              row.file_id === op.file_id && message === `the file has since moved to ${row.path}`
+          )
+      )
+    if (written && competingMove) {
+      // The server explicitly rejected a divergent rename. Verify the
+      // bytes the person moved are still retrievable from its exact base.
+      expect(
+        new Uint8Array(await scopedRemote.content(first.file_id, competingMove.op.base_version_id))
+      ).toEqual(written)
+    } else if (written && renamed && restoredRename) {
       // A server restore changes the live bytes. Prove the rename reached
       // the original identity and the bytes it moved are still in history.
       expect(new Uint8Array(await scopedRemote.content(first.file_id, renamed.version))).toEqual(
@@ -1539,6 +1566,11 @@ it(
 it(
   'preserves edits at an interrupted move destination that leaves scope (seed 75)',
   () => recoveryMutationStory(75),
+  120_000
+)
+it(
+  'retains the original version after rejecting a competing rename (seed 78)',
+  () => recoveryMutationStory(78),
   120_000
 )
 if (recoveryMutationSeeds.length)
