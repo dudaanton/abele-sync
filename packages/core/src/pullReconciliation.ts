@@ -298,6 +298,19 @@ type RecoveryName =
   | { kind: 'unobserved' | 'unreadable' | 'absent' }
   | { kind: 'present'; ownership: 'baseline' | 'installation' | 'independent' }
 
+/** Classify a stable observed object before deciding which bytes may be moved. */
+export function recoveryObjectOwnership(facts: {
+  installed: boolean
+  independent: boolean
+  matchesHead: boolean
+  matchesBaseline: boolean
+}): Extract<RecoveryName, { kind: 'present' }>['ownership'] | 'equal head' {
+  if (facts.installed) return 'installation'
+  if (facts.independent) return 'independent'
+  if (facts.matchesHead) return 'equal head'
+  return facts.matchesBaseline ? 'baseline' : 'independent'
+}
+
 export interface RecoveryFacts {
   evidence:
     'pending' | 'committed' | 'corrupt' | 'conflicting' | 'stale peer' | 'changed generation'

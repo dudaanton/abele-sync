@@ -470,10 +470,17 @@ it.each(['buffered update', 'staged move'] as const)(
     } as unknown as EngineClient
     await recoverPullIntents(fs, f.state, [base.fileId], client, options)
     expect(lookups).toBeGreaterThan(0)
-    expect(await f.state.getMeta('pull-write:file')).toBeNull()
+    const pending = await f.state.getMeta('pull-write:file')
+    if (moved) {
+      expect(JSON.parse(pending!)).toMatchObject({
+        compatibilityHandoff: true,
+        stageId: 'lost-stage',
+      })
+    } else expect(pending).toBeNull()
     await f.state.setCursor(change.seq)
     await pull(client, fs, f.state, { ...options, dirty: new Set() })
     expect(await fs.read(path)).toEqual(f.bytes)
+    expect(await f.state.getMeta('pull-write:file')).toBeNull()
     expect(await lookupReconciliation([f.state], { fileId: base.fileId })).toEqual({
       status: 'none',
     })
@@ -681,17 +688,30 @@ it('keeps a partial in-place stage owned across restart until cleanup', async ()
   )
   await recoverPullIntents(fs, f.state, [f.change.file_id], undefined, {})
   expect(fs.stages.has(stage.id)).toBe(true)
-  expect(await f.state.getMeta('pull-cleanup-head')).not.toBeNull()
-  expect(await f.state.getMeta('pull-write:file')).toBeNull()
+  expect(JSON.parse((await f.state.getMeta('pull-write:file'))!)).toMatchObject({
+    compatibilityHandoff: true,
+    stageId: stage.id,
+  })
 
-  // A new recovery instance reloads the durable cleanup owner.
-  await recoverPullIntents(fs, f.state, [])
+  // Only a verified head can retire the compatibility handoff and its stage.
+  await recoverPullIntents(fs, f.state, [f.change.file_id])
+  expect(fs.stages.has(stage.id)).toBe(true)
+  await f.state.setCursor(2)
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+    manifest: async () => ({ items: [], next: null, head_seq: 2 }),
+    state: async () => ({ head_seq: 2 }),
+  })
+  await pull(f.client, fs, f.state, {
+    filter: { excluded: () => false },
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+  })
   expect(fs.stages.has(stage.id)).toBe(false)
+  expect(await f.state.getMeta('pull-write:file')).toBeNull()
   expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
   expect(await fs.stat(f.change.path)).toBeNull()
-  expect(await lookupReconciliation([f.state], { path: f.change.path })).toMatchObject({
-    status: 'unresolved',
-  })
+  expect(await lookupReconciliation([f.state], { path: f.change.path })).toEqual({ status: 'none' })
 })
 
 it.each(['absent', 'edited', 'original', 'unproven'] as const)(
@@ -876,4 +896,46 @@ it('records the original object identity before installing a streamed in-place u
   expect(await fs.read(base.path)).toEqual(f.bytes)
   expect(plannedIdentity).toBe(identity)
   expect(restrictedIdentity).toBe(identity)
+})
+
+it('preserves a replaced object even when its bytes match the verified head', async () => {
+  const f = await fixture()
+  const path = f.change.path
+  await f.fs.writeAtomic(path, f.bytes, 1)
+  const identity = await f.fs.fileIdentity?.(path)
+  expect(identity).toBeTruthy()
+  const base = {
+    fileId: f.change.file_id,
+    versionId: 'old',
+    path,
+    wirePath: path,
+    sha: f.sha,
+    size: 1,
+    mtime: 1,
+  }
+  await f.state.put(base)
+  await f.state.setCursor(2)
+  await seedCurrentHeadHandoff(f.state, { [base.fileId]: path })
+  const record = (await reconciliationById(f.state, base.fileId))!
+  await writeReconciliation(f.state, base.fileId, {
+    ...record,
+    baseline: base,
+    baselineIdentity: identity!,
+    incoming: { versionId: f.change.version_id, sha: f.sha, size: 1 },
+  })
+  await f.fs.writeAtomic(path, f.bytes, 1)
+  expect(await f.fs.fileIdentity?.(path)).not.toBe(identity)
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+    state: async () => ({ head_seq: 2 }),
+    manifest: async () => ({ items: [f.change], next: null, head_seq: 2 }),
+    getBlob: async () => f.bytes,
+  })
+  await pull(f.client, f.fs, f.state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+  })
+  expect(await f.fs.read(path)).toEqual(f.bytes)
+  expect(await f.fs.read(`file (Conflicted copy local ${f.sha.slice(0, 16)}).bin`)).toEqual(f.bytes)
 })

@@ -4,6 +4,7 @@ import {
   currentHeadOwners,
   reconciliationById,
   reconciliationByPath,
+  recoveryObjectOwnership,
   releaseReconciliation,
   saveCurrentHeadOwners,
   writeReconciliation,
@@ -1083,8 +1084,7 @@ export class Puller {
           record.baselineIdentity !== undefined &&
           path === record.baseline?.path &&
           identity !== undefined &&
-          identity !== record.baselineIdentity &&
-          (proof.sha !== record.incoming?.sha || proof.size !== record.incoming.size)
+          identity !== record.baselineIdentity
         const recreatedSource =
           record.interruptedMove &&
           path === record.baseline?.path &&
@@ -1093,7 +1093,6 @@ export class Puller {
           (identity !== undefined && record.movedObject
             ? identity !== record.movedObject.identity
             : unprovenStagedSource || (await this.fs.stat(moveTarget)) !== null)
-        if (!recreatedSource && row?.sha === proof.sha && row.size === proof.size) continue
         // A recreated destination can match an old version byte for byte
         // without belonging to the ledger. Preserve it when placing the head
         // would otherwise overwrite that untracked object.
@@ -1110,13 +1109,20 @@ export class Puller {
               record.interruptedMove ? record.incoming : null,
             ]
           : [path === base?.path ? record.baseline : null]
-        if (
-          !recreatedSource &&
-          !replacedBaseline &&
-          !occupiesHead &&
-          knownBytes.some((item) => item?.sha === proof.sha && item.size === proof.size)
-        )
-          continue
+        const matchesHead = row?.sha === proof.sha && row.size === proof.size
+        const ownership = recoveryObjectOwnership({
+          installed:
+            !!matchesHead &&
+            !recreatedSource &&
+            replacedBaseline &&
+            (await this.fs.verifiedInstallation?.(path, proof)) === true,
+          independent: !!(recreatedSource || replacedBaseline),
+          matchesHead: !!matchesHead,
+          matchesBaseline:
+            !occupiesHead &&
+            knownBytes.some((item) => item?.sha === proof.sha && item.size === proof.size),
+        })
+        if (ownership !== 'independent') continue
         const copy = await moveToCopy(
           this.client,
           this.fs,
