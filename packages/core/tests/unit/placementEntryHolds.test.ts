@@ -112,6 +112,7 @@ const placerEffects = {
   dropCoveredUntracked: true,
   adopt: true,
   adoptExisting: true,
+  adoptPage: true,
   settleVerifiedMove: true,
   settled: true,
   edited: true,
@@ -155,6 +156,11 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   dropChange: (f) => f.placer.drop(f.entry, { ...f.change, op: 'delete', sha: null }),
   adopt: (f) => f.placer.adopt(f.change, f.entry),
   adoptExisting: (f) => f.placer.adoptExisting(f.change, f.entry),
+  adoptPage: (f) =>
+    f.placer.adoptPage([
+      { ...f.change, op: 'create', prev_path: null },
+      { ...f.change, op: 'create', prev_path: null, file_id: 'second', path: 'second.bin' },
+    ]),
   settleVerifiedMove: (f) => f.placer.settleVerifiedMove(f.change, f.entry, f.entry, true),
   settled: (f) => f.placer.settled(f.change),
   edited: (f) => f.placer.edited(f.entry),
