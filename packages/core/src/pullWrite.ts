@@ -574,12 +574,16 @@ export class PendingPullWrites {
         pending.mtime !== change.mtime ||
         !sameEntry(pending.base, await tx.byFileId(change.file_id)) ||
         (pending.base === null && (await this.fs!.stat(pending.target)) !== null) ||
-        // A stage cannot publish an unproven move. With a single physical
-        // name, let a fresh conditional placement perform the respelling.
+        // A stage cannot publish an unproven move. A fresh conditional move
+        // can use the one accounted object when it already holds the head.
         (pending.from !== null &&
           pending.sourceIdentity === undefined &&
-          this.fs?.pathKey !== undefined &&
-          this.fs.pathKey(pending.from) === this.fs.pathKey(pending.target))
+          ((this.fs?.pathKey !== undefined &&
+            this.fs.pathKey(pending.from) === this.fs.pathKey(pending.target)) ||
+            (pending.base?.sha === change.sha &&
+              pending.base.size === change.size &&
+              (await this.fs!.stat(pending.from)) !== null &&
+              (await this.fs!.stat(pending.target)) === null)))
       )
         return
       const { compatibilityHandoff: _, ...resumable } = pending

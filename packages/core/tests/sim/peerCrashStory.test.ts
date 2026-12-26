@@ -1850,6 +1850,11 @@ it(
   () => recoveryMutationStory(565),
   120_000
 )
+it(
+  'moves one verified same-content source after abandoning an unproven stage',
+  () => recoveryMutationStory(2105),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

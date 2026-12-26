@@ -1155,7 +1155,9 @@ export class Puller {
         const moveTarget = record.movedObject?.target ?? record.paths[0]
         const unprovenStagedSource =
           identity === undefined &&
-          row?.version_id === record.incoming?.versionId &&
+          row !== null &&
+          row.version_id === record.incoming?.versionId &&
+          (row.sha !== proof.sha || row.size !== proof.size) &&
           record.artifacts.some(({ kind }) => kind === 'stage')
         // Two public names on a host without identity are ambiguous even
         // when they have equal content. Keep the source in a visible copy.
