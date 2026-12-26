@@ -1137,6 +1137,29 @@ export class Puller {
         if (
           identity === undefined &&
           record.interruptedMove &&
+          row?.path === path &&
+          record.paths[0] === path &&
+          record.baseline &&
+          caseKey(record.baseline.path) !== caseKey(path) &&
+          row.sha !== proof.sha &&
+          record.baseline.sha === proof.sha &&
+          record.baseline.size === proof.size &&
+          record.artifacts.some(({ kind }) => kind === 'stage') &&
+          (await this.fs.stat(record.baseline.path)) !== null
+        ) {
+          // Both names survive. Keep the source recreation and retain the
+          // matching old destination body instead of uploading it again.
+          const source = await freshFingerprintFile(
+            this.fs,
+            record.baseline.path,
+            this.hash,
+            this.opts.signal
+          )
+          oneCopyAlreadyPreserved = source.sha === proof.sha && source.size === proof.size
+        }
+        if (
+          identity === undefined &&
+          record.interruptedMove &&
           record.paths[0] === path &&
           row !== null &&
           base?.versionId === row.version_id &&
