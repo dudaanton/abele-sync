@@ -1630,8 +1630,10 @@ async function recoveryMutationStory(
             pending.from === null &&
             pending.versionId === first.version_id &&
             pending.target === path &&
+            pending.sha !== null &&
+            pending.sha === first.sha &&
             pending.receiptId !== undefined &&
-            (await fs.installedFile(pending.receiptId, path, first.sha))
+            (await fs.installedFile(pending.receiptId, path, pending.sha))
         }
         if (!previous && (await fs.stat(path)) === null) {
           const raw = await ledgers[0]!.getMeta(`pull-write:${first.file_id}`)
