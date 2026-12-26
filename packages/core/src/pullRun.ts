@@ -2419,6 +2419,7 @@ export class Puller {
       change.op !== 'delete' &&
       !placeAgain &&
       !this.opts.recheck?.has(entry.fileId) &&
+      !this.opts.filter.excluded(entry.wirePath, entry.size) &&
       (await this.fs.stat(entry.path)) === null &&
       (await attempt.placer.pending.matching(change, entry)) === null
     ) {

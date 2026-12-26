@@ -1601,6 +1601,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it(
+  'follows a move out of an excluded directory after an interrupted move (seed 205)',
+  () => recoveryMutationStory(205),
+  120_000
+)
 it.each([165, 334, 209])(
   'checks recreation against the observed pre-mutation disk (seed %i)',
   (seed) => recoveryMutationStory(seed),

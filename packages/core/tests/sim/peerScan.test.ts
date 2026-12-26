@@ -207,9 +207,13 @@ it('follows a live move even when the first peer excludes its destination', asyn
   }
 })
 
-it.each(['feed', 'manifest'] as const)(
-  'keeps an excluded source when a remote move reaches an included path via %s',
-  async (route) => {
+it.each([
+  ['feed', true],
+  ['manifest', true],
+  ['feed', false],
+] as const)(
+  'moves into an included path via %s with excluded source present=%s',
+  async (route, sourcePresent) => {
     const clock = new SimScheduler(1)
     const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
     const remote = new V2SyncClient(server.token, server.fetch)
@@ -223,6 +227,7 @@ it.each(['feed', 'manifest'] as const)(
       if (original.status !== 'applied') throw new Error('test create failed')
       await engine.sync()
       selective.excludedFolders.push('Private')
+      if (!sourcePresent) await fs.remove('Private/a.bin')
       const [moved] = (
         await remote.commit([
           {
@@ -237,7 +242,8 @@ it.each(['feed', 'manifest'] as const)(
       if (route === 'manifest') await engine.rescan()
       else await engine.sync()
       const originalBytes = new TextEncoder().encode('original')
-      expect(await fs.read('Private/a.bin')).toEqual(originalBytes)
+      if (sourcePresent) expect(await fs.read('Private/a.bin')).toEqual(originalBytes)
+      else expect(await fs.stat('Private/a.bin')).toBeNull()
       expect(await fs.read('Public/a.bin')).toEqual(originalBytes)
       expect(await state.byFileId(original.file_id)).toMatchObject({
         path: 'Public/a.bin',
