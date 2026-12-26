@@ -1628,9 +1628,15 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           }
         }
         if (identity) {
-          // In a create story there was no file before the first pull, and no
-          // local writer before this snapshot. Any exact source is its installation.
-          if (effect === 'create' && previous && (await sha256(previous)) === first.sha) {
+          // A standalone arrival had no other writer before this snapshot.
+          // Peer pending-create replay has its own ownership and retention rules.
+          if (
+            topology === 'standalone' &&
+            effect === 'create' &&
+            remoteAction === 'depart' &&
+            previous &&
+            (await sha256(previous)) === first.sha
+          ) {
             installedCreateIdentity = await fs.fileIdentity(path)
             if (installedCreateIdentity !== null) originalIdentities.add(installedCreateIdentity)
           }
