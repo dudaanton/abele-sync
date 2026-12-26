@@ -284,7 +284,8 @@ async function recoverPullWrites(
   fileIds: readonly string[],
   client: Parameters<typeof recoverPendingPullWrites>[3],
   opts: PullRecoveryOptions,
-  connection: string
+  connection: string,
+  unverifiableIntentImage?: string
 ): Promise<{ held: ChangeItem[] }> {
   const peers = opts.peerPublications
   if (peers?.withEffectTurn) {
@@ -304,7 +305,8 @@ async function recoverPullWrites(
             record: peers.record?.bind(peers),
           },
         },
-        connection
+        connection,
+        unverifiableIntentImage
       )
     return runPeerRecovery(peers, recover, opts.signal)
   }
@@ -341,6 +343,7 @@ async function recoverPullWrites(
       opts.absentIntents?.add(fileId)
       continue
     }
+    if (unverifiableIntentImage !== undefined && raw !== unverifiableIntentImage) continue
     let path = `pull-write:${fileId}`
     if (opts.retries && !opts.retries.ready(path)) continue
     // A broken record may have displaced its original name. Keep that ledger
@@ -695,16 +698,20 @@ async function recoverPullWrites(
             intent.sha === null || intent.size === null
               ? null
               : { versionId: intent.versionId, sha: intent.sha, size: intent.size },
-          artifacts: [
-            ...(intent.stageId ? [{ kind: 'stage' as const, id: intent.stageId }] : []),
-            ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
-          ],
+          artifacts:
+            unverifiableIntentImage !== undefined
+              ? []
+              : [
+                  ...(intent.stageId ? [{ kind: 'stage' as const, id: intent.stageId }] : []),
+                  ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
+                ],
         })
         owners.set(fileId, revision)
         await saveCurrentHeadOwners(tx, owners)
         if (
-          intent.stageId ||
-          (!opts.omitLegacyMoveGuard && intent.format === undefined && intent.from !== null)
+          unverifiableIntentImage === undefined &&
+          (intent.stageId ||
+            (!opts.omitLegacyMoveGuard && intent.format === undefined && intent.from !== null))
         ) {
           // Keep a resumable stage and the released scanner's move guard.
           // Neither authorizes placement before current-head selection.
@@ -718,7 +725,13 @@ async function recoverPullWrites(
         return true
       })
       if (!converted) report.held.push(change)
-      else opts.log?.(`pull: handed ${path} to current-head recovery`)
+      else {
+        if (unverifiableIntentImage !== undefined) {
+          await cleanup.recoverCleanup()
+          await cleanup.flushCleanup()
+        }
+        opts.log?.(`pull: handed ${path} to current-head recovery`)
+      }
       continue
     } catch (error) {
       await failed(error)
@@ -1286,8 +1299,21 @@ async function recoverStandalonePullWrites(
                     throw new ExternalStateError('recovery-required')
                   await stage.seal({ sha: intent.sha!, size: intent.size! })
                 } catch (error) {
-                  if (error instanceof EngineError && error.code === 'conflict')
-                    throw new ExternalStateError('recovery-required')
+                  if (error instanceof EngineError && error.code === 'conflict') {
+                    // Neither public name can be claimed by an unverifiable
+                    // stage. Transfer the restriction before discarding it.
+                    const converted = await recoverPullWrites(
+                      fs,
+                      state,
+                      [fileId],
+                      client,
+                      opts,
+                      'local',
+                      raw
+                    )
+                    report.held.push(...converted.held)
+                    continue
+                  }
                   if (!stageMissing(error)) throw error
                 }
               }
