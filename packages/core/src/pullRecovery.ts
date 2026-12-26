@@ -946,7 +946,10 @@ async function recoverPullWrites(
           change,
           entry,
           true,
-          !peers && intent.seq === undefined && intent.heldOrder === undefined
+          !peers &&
+            intent.seq === undefined &&
+            intent.heldOrder === undefined &&
+            caseKey(from) !== caseKey(intent.target)
         ))
       // Installation may have committed the ledger before retiring a formerly
       // held stage. Only unresolved refusals remain available to scan/push.
