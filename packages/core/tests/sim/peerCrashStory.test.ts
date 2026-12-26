@@ -1173,11 +1173,17 @@ it('keeps a differing byte subject to the visible-edit oracle', async () => {
 function expectOneExactRecoveryCopy(
   copies: readonly { path: string; sha: string | null; size: number | null }[],
   baseline: { path: string; sha: string | null; size: number | null },
-  converged: boolean
+  converged: boolean,
+  alternatePath?: string
 ): void {
   expect(converged).toBe(true)
   expect(copies.length).toBeLessThanOrEqual(1)
-  for (const copy of copies) expect(copy).toMatchObject(baseline)
+  for (const copy of copies) {
+    expect(copy).toMatchObject({
+      ...baseline,
+      path: alternatePath !== undefined && copy.path === alternatePath ? alternatePath : baseline.path,
+    })
+  }
 }
 
 it('bounds the interrupted-create exception to one converged exact copy', () => {
@@ -1191,6 +1197,16 @@ it('bounds the interrupted-create exception to one converged exact copy', () => 
     expectOneExactRecoveryCopy([{ ...baseline, path: 'other.bin' }], baseline, true)
   ).toThrow()
   expect(() => expectOneExactRecoveryCopy([baseline], baseline, false)).toThrow()
+})
+
+it('checks either evidenced move name and rejects a differing conflict copy', () => {
+  const baseline = { path: 'source-copy.bin', sha: 'original', size: 16 }
+  const moved = { ...baseline, path: 'target-copy.bin' }
+  expectOneExactRecoveryCopy([moved], baseline, true, moved.path)
+  expect(() =>
+    expectOneExactRecoveryCopy([{ ...moved, sha: 'changed' }], baseline, true, moved.path)
+  ).toThrow()
+  expect(() => expectOneExactRecoveryCopy([baseline, moved], baseline, true, moved.path)).toThrow()
 })
 
 async function recoveryMutationStory(seed: number, pushCacheCut = false, expectRestore = false) {
@@ -1447,7 +1463,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     let written: Uint8Array | undefined
     let restoredBase = false
     let interruptedCreate = false
-    let undecidableMove = false
+    let undecidableMoveTarget: string | undefined
     let equalReplacementAtAlias = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
@@ -1471,7 +1487,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             moved !== undefined &&
             moved.length === pending.size &&
             (await sha256(moved)) === pending.sha
-          undecidableMove =
+          undecidableMoveTarget =
             !identity &&
             effect === 'move' &&
             pending?.from === path &&
@@ -1481,6 +1497,8 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             moved !== undefined &&
             moved.length === first.size &&
             (await sha256(moved)) === first.sha
+              ? pending.target
+              : undefined
           for (const capture of await retentionSnapshot(fs)) {
             if (
               capture.path === path &&
@@ -1691,7 +1709,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       // Departures revoke scoped history access, even to a formerly visible version.
       expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(written)
       const copies = live.filter((row) => row.file_id !== first.file_id)
-      if (interruptedCreate || undecidableMove) {
+      if (interruptedCreate || undecidableMoveTarget) {
         for (const index of ledgers.keys()) await sync(index)
         expect((await scopedRemote.manifest()).items).toEqual(head.items)
         const expected = new Map(live.map((row) => [row.file_id, row.version_id]))
@@ -1701,7 +1719,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           expectOneExactRecoveryCopy(
             copies,
             {
-              path: undecidableMove
+              path: undecidableMoveTarget
                 ? source.replace(
                     /\.bin$/,
                     ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
@@ -1711,7 +1729,11 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
               size: first.size,
             },
             tracked.size === expected.size &&
-              [...tracked].every(([id, version]) => expected.get(id) === version)
+              [...tracked].every(([id, version]) => expected.get(id) === version),
+            undecidableMoveTarget?.replace(
+              /\.bin$/,
+              ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
+            )
           )
         }
       } else {
@@ -1801,6 +1823,12 @@ it(
 it(
   "settles the remote update after a confirmed delete at a case alias (seed 5090)",
   () => recoveryMutationStory(5090),
+  120_000
+)
+
+it(
+  'allows one exact copy from an undecidable interrupted move (seed 5071)',
+  () => recoveryMutationStory(5071),
   120_000
 )
 
