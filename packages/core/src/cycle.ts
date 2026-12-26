@@ -813,6 +813,13 @@ export class SyncCycle {
           pendingMove?.op === 'move' &&
           pendingMove.prev_path === row.wirePath &&
           pendingMove.path !== row.wirePath &&
+          // A divergent note in recovery review still needs its explicit
+          // delete decision, even after its old bytes reached the new name.
+          !(
+            reconciliation?.phase === 'review' &&
+            pendingMove.kind === 'note' &&
+            pendingMove.sha !== row.sha
+          ) &&
           found.hashes.get(pendingMove.path) === row.sha &&
           found.infos.get(pendingMove.path)?.size === row.size &&
           !(await olderPull(state, pendingMove, row))
