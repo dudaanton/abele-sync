@@ -1,4 +1,4 @@
-import { ConflictCopyError, keepCopy } from './conflictCopy.js'
+import { ConflictCopyError, keepCopy, moveToCopy } from './conflictCopy.js'
 import { readStaged, touchesDeferred } from './defer.js'
 import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
 import {
@@ -771,6 +771,49 @@ async function recoverStandalonePullWrites(
         for (const name of [...protectedPaths, `pull-write:${fileId}`])
           await opts.retries?.succeeded(name, 'recovery')
         continue
+      }
+      // Once the case-only move is installed, an independent file at the
+      // old spelling cannot upload there because the server owns that case key.
+      if (
+        intent.moveCompleted &&
+        intent.receiptId &&
+        intent.sha !== null &&
+        intent.from !== null &&
+        intent.from !== intent.target &&
+        caseKey(intent.from) === caseKey(intent.target) &&
+        fs.pathKey &&
+        fs.pathKey(intent.from) !== fs.pathKey(intent.target) &&
+        entry?.path === intent.from &&
+        entry.versionId === intent.base?.versionId &&
+        (await fs.stat(intent.from)) !== null &&
+        (await fs.installedFile?.(intent.receiptId, intent.target, intent.sha))
+      ) {
+        const source = await proveMoveTarget(fs, intent.from, null, entry, opts.signal)
+        if (source.sha !== entry.sha || source.size !== entry.size) {
+          const copy = await moveToCopy(
+            client ?? {},
+            fs,
+            opts.filter,
+            {
+              path: intent.from,
+              label: 'local ',
+              content: {
+                sha: source.sha,
+                size: source.size,
+                identity: source.identity ?? undefined,
+                mtime: source.stat.mtime,
+              },
+            },
+            undefined,
+            async (name) =>
+              (await state.getMeta?.(owner)) === raw &&
+              (await pathOccupant(fs, state, name, fileId)) === null
+          )
+          if (!copy) {
+            report.held.push(change)
+            continue
+          }
+        }
       }
       let adopted = move && (await placer.adopt(change, entry, true))
       const unchangedNote =
