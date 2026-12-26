@@ -1323,6 +1323,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
   )
   const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []
+  const mergedAttachments: { fileId: string; sha: string; size: number }[] = []
   const rejectedMoves: { op: Extract<CommitOp, { op: 'move' }>; message: string }[] = []
   const acceptedMoves: {
     op: Extract<CommitOp, { op: 'move' }>
@@ -1394,12 +1395,19 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const commitRaw = client.commitRaw.bind(client)
       client.commitRaw = (...args) => {
         sent.push(...args[0])
-        const answer = commitRaw(...args)
-        if (local !== 'rename') return answer
-        return answer.then((outcome) => {
+        return commitRaw(...args).then((outcome) => {
           for (const [index, op] of args[0].entries()) {
             const result = outcome.body.results[index]
-            if (op.op !== 'move') continue
+            if (
+              topology === 'standalone' &&
+              (op.op === 'modify' || (op.op === 'create' && op.prefer === undefined)) &&
+              result?.status === 'merged' &&
+              result.path.endsWith('.bin') &&
+              result.sha !== op.sha &&
+              result.mtime > op.mtime
+            )
+              mergedAttachments.push({ fileId: result.file_id, sha: op.sha, size: op.size })
+            if (local !== 'rename' || op.op !== 'move') continue
             if (result?.status === 'applied') acceptedMoves.push({ op, receipt: result })
             if (result?.status === 'rejected' && result.code === 'path_taken')
               rejectedMoves.push({ op, message: result.message })
@@ -1861,12 +1869,27 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const visible = [...fs.snapshot()]
         .filter(([name]) => !name.startsWith('.abele-sync/'))
         .map(([, content]) => content)
-      expectVisibleEdit(visible, written)
-      expect(
-        await Promise.all(
-          live.map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
+      const merged = mergedAttachments.find(
+        ({ sha, size }) => sha === writtenSha && size === written.length
+      )
+      if (merged && !visible.some((content) => Buffer.from(written).equals(content))) {
+        // Standalone attachment races keep the older accepted upload in history.
+        const history = new V2EngineClient(server.token, { fetch: server.fetch })
+        const version = (await history.versions(merged.fileId)).find(
+          ({ sha, size }) => sha === writtenSha && size === written.length
         )
-      ).toContainEqual(written)
+        expect(version).toBeDefined()
+        expect(new Uint8Array(await remote.content(merged.fileId, version!.version_id))).toEqual(
+          written
+        )
+      } else {
+        expectVisibleEdit(visible, written)
+        expect(
+          await Promise.all(
+            live.map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
+          )
+        ).toContainEqual(written)
+      }
       if (
         local === 'recreate' &&
         effect === 'move' &&
@@ -1959,6 +1982,12 @@ it.each([5427, 5886])(
 it(
   'preserves a recreation when a peer-installed update is followed by a rename (seed 7374)',
   () => recoveryMutationStory(7374),
+  120_000
+)
+
+it.each([8410, 8912])(
+  'verifies the older standalone attachment upload in history after a crash (seed %i)',
+  (seed) => recoveryMutationStory(seed),
   120_000
 )
 
