@@ -705,12 +705,29 @@ export class SyncCycle {
       if (!peers?.blocked.has(path)) reported.delete(path)
     }
     const generation = peerPort ? ((await state.getMeta?.(GENERATION_KEY)) ?? null) : null
+    const movedSources = new Set<string>()
+    const heldById = new Map(
+      await work.map(first.held, (change) => [change.file_id, change] as const)
+    )
     const ops = []
     for (const op of found.ops) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
       if (op.op === 'delete' && peerPort) {
         const row = await state.byFileId(op.file_id)
+        const pendingMove = heldById.get(op.file_id)
+        if (
+          row &&
+          !confirmed.has(op.file_id) &&
+          pendingMove?.op === 'move' &&
+          pendingMove.prev_path !== null &&
+          pendingMove.prev_path !== row.wirePath &&
+          (await fs.stat(pendingMove.prev_path)) !== null
+        ) {
+          movedSources.add(op.file_id)
+          found.dirty.delete(row.wirePath)
+          continue
+        }
         const proof = await peerPort.lookup({ fileId: op.file_id })
         if (
           row &&
@@ -742,7 +759,7 @@ export class SyncCycle {
 
     let before = first
     if (first.held.length > 0) {
-      const again = await this.pull(await work.set(chain(found.dirty, this.kept)))
+      const again = await this.pull(await work.set(chain(found.dirty, this.kept)), movedSources)
       before = await fold(first, again, work)
       this.ctx.set({ cursor: again.cursor })
     }

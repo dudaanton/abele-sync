@@ -1755,6 +1755,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it(
+  'does not infer a delete from an edited intermediate move source (seed 3511)',
+  () => recoveryMutationStory(3511),
+  120_000
+)
 it.fails(
   'BUG: does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
