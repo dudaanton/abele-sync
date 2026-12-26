@@ -121,15 +121,15 @@ export class VerdictRecorder {
     }
     if (result.status === 'rejected') {
       if (op.op === 'create') await this.state.setMeta?.(scanHintKey(op.path), null)
-      // The local file stays exactly as the scan found it — except a refused rename, which
-      // goes back where it was: the entry still says the old path, and left at the new one
-      // the file would be a rename every scan sends and the server refuses again, while the
-      // pull holds whatever the server settled on because the old path counts as edited.
+      // Roll back a refused rename of a live identity so the next scan can
+      // stop retrying the same move and pull can settle the old path.
       const rejected = await rejectedOp(this.state, op, result, this.opts.maxFileBytes)
       this.report.rejected.push(rejected)
       this.opts.log?.(`push: ${op.op} refused: ${result.code} ${rejected.message}`)
       if ('sha' in op && FINAL_REFUSALS.has(result.code)) this.refuse(op.sha, result)
-      if (op.op === 'move') await this.disk.undoMove(op)
+      // An absent server identity cannot accept a rollback. Leaving the
+      // destination visible also keeps it outside removal of the old name.
+      if (op.op === 'move' && result.code !== 'not_found') await this.disk.undoMove(op)
       return
     }
 

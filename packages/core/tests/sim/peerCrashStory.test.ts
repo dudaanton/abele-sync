@@ -1990,6 +1990,11 @@ it(
   120_000
 )
 it(
+  'keeps the locally renamed file when the server identity was deleted (seed 7106)',
+  () => recoveryMutationStory(7106),
+  120_000
+)
+it(
   'rechecks a held server move when its bytes survive at a third name (seed 7532)',
   () => recoveryMutationStory(7532),
   120_000
