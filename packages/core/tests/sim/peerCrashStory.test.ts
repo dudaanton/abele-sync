@@ -1477,6 +1477,11 @@ it(
   () => recoveryMutationStory(18),
   120_000
 )
+it(
+  'publishes a recovered deletion before adopting its replacement (seed 47)',
+  () => recoveryMutationStory(47),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

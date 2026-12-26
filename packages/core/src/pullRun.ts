@@ -32,6 +32,7 @@ import { hostPathRefusal } from './pathAdmission.js'
 import {
   generationOf,
   olderPull,
+  pullHistoryKey,
   recordKnown,
   recordPull,
   recordWalk,
@@ -1879,6 +1880,11 @@ export class Puller {
           continue
         }
       }
+      if (change.op === 'delete' && (await this.publishRecoveredDeletion(change))) {
+        this.resolve(change)
+        await finish(change)
+        continue
+      }
       if (peers?.blocks(change)) {
         this.hold(change)
         await finish(change)
@@ -2333,6 +2339,40 @@ export class Puller {
       const installed = await this.state.byFileId(change.file_id)
       if (installed?.sha === change.sha) local.set(change.sha, installed)
     } else attempt.held = true
+  }
+
+  /** A capture recovered against the manifest may retire its ledger entry
+   * before the feed supplies a sequenced tombstone peers can adopt. */
+  private async publishRecoveredDeletion(change: ChangeItem): Promise<boolean> {
+    const peers = this.opts.peerPublications
+    if (!peers?.record || !peers.withEffectTurn) return false
+    const eligible = async (tx: StateStore) =>
+      (await tx.byFileId(change.file_id)) === null &&
+      (await tx.getMeta?.(pullHistoryKey(change.file_id))) != null &&
+      (await tx.getMeta?.(`pull-write:${change.file_id}`)) == null &&
+      !(await reconciliationById(tx, change.file_id)) &&
+      !(await olderPull(tx, change, null))
+    if (!(await eligible(this.state))) return false
+    return peers.withEffectTurn(
+      () =>
+        transact(this.state, async (tx) => {
+          if (!(await eligible(tx))) return false
+          this.assertClaim()
+          const generation = await generationOf(tx)
+          await peers.record!(tx, {
+            status: 'removed',
+            fileId: change.file_id,
+            path: change.path,
+            wirePath: change.path,
+            versionId: change.version_id,
+            seq: change.seq,
+            generation,
+          })
+          await recordPull(tx, change, true, generation)
+          return true
+        }),
+      this.opts.signal
+    )
   }
 
   private async releaseExcludedMove(change: ChangeItem): Promise<void> {
