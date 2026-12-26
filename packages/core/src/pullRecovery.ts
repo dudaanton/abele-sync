@@ -540,7 +540,12 @@ async function recoverPullWrites(
         fs.pathKey &&
         (intent.stageId
           ? !!client.openVersion
-          : !intent.receiptId && fs.pathKey(intent.from) === fs.pathKey(intent.target)) &&
+          : (!intent.receiptId && fs.pathKey(intent.from) === fs.pathKey(intent.target)) ||
+            (intent.seq === undefined &&
+              intent.size <= EAGER_READ_CAP &&
+              kindOf(intent.from, '') === 'attachment' &&
+              kindOf(intent.wirePath, '') === 'attachment' &&
+              (await fs.stat(intent.target)) === null)) &&
         !opts.filter?.excluded(intent.wirePath, intent.size) &&
         !(await readStaged(state)).some((decision) => decision.file_id === fileId)
       ) {
@@ -566,6 +571,37 @@ async function recoverPullWrites(
         const sourceIsBase = source?.sha === entry.sha && source.size === entry.size
         const targetIsBase = target?.sha === entry.sha && target.size === entry.size
         const distinctAlias = !onePhysicalName && caseKey(intent.from) === caseKey(intent.target)
+        const fetched = new Map<string, Uint8Array>()
+        let recoverEmptyBufferedTarget = !intent.stageId && !onePhysicalName && !target
+        if (recoverEmptyBufferedTarget) {
+          const incoming = await client.getBlob(intent.sha).catch((error: unknown) => {
+            if (error instanceof AbeleError && error.code === 'not_found') return null
+            throw error
+          })
+          if (incoming === null) {
+            recoverEmptyBufferedTarget = false
+          } else {
+            if (incoming.length !== intent.size || (await sha256(incoming)) !== intent.sha) {
+              report.held.push(change)
+              continue
+            }
+            fetched.set(intent.sha, incoming)
+            if (
+              sourceIsBase &&
+              (!fs.fileIdentity ||
+                (intent.sourceIdentity !== undefined &&
+                  (await fs.fileIdentity(intent.from)) === intent.sourceIdentity))
+            ) {
+              if ((await placer.place(change, intent.sha, entry, fetched, new Map())) !== true)
+                report.held.push(change)
+              else {
+                await placer.pending.flushCleanup()
+                await transact(state, clearRetries)
+              }
+              continue
+            }
+          }
+        }
         if (
           distinctAlias &&
           sourceIsBase &&
@@ -581,6 +617,7 @@ async function recoverPullWrites(
             continue
           }
         } else if (
+          recoverEmptyBufferedTarget ||
           (onePhysicalName && actualTarget && targetIsBase) ||
           (distinctAlias && source !== null && !sourceIsBase && targetIsBase) ||
           (!!intent.stageId &&
@@ -635,7 +672,7 @@ async function recoverPullWrites(
             return true
           })
           if (rebound) {
-            if ((await placer.place(change, intent.sha, moved, new Map(), new Map())) !== true)
+            if ((await placer.place(change, intent.sha, moved, fetched, new Map())) !== true)
               report.held.push(change)
             else {
               if (!moved) await placer.pending.recoverCleanup(false)
