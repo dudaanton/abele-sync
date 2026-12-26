@@ -1820,6 +1820,11 @@ it(
   () => recoveryMutationStory(2022),
   120_000
 )
+it(
+  'preserves an equal-content replacement during interrupted private download',
+  () => recoveryMutationStory(886),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

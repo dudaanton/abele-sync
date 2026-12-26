@@ -1256,9 +1256,18 @@ export class PullPlacer {
           peers?.reconciliationOwner
         )
     }
+    const privateBase =
+      privateStage && from === null && entry?.path === target && sourceIdentity !== undefined
+        ? JSON.stringify({
+            fileId: entry.fileId,
+            path: entry.path,
+            versionId: entry.versionId,
+            sourceIdentity,
+          })
+        : '1'
     const recordStage = (id: string) =>
       privateStage
-        ? this.state.setMeta?.('pull-private:' + id, '1')
+        ? this.state.setMeta?.('pull-private:' + id, privateBase)
         : this.pending.prepare(
             change,
             entry,
