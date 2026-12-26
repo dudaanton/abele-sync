@@ -596,18 +596,27 @@ export class V2EngineClient implements EngineClient {
     row: DepartureObligation
   ) {
     const { base, event } = row
-    if (!base || base.wirePath === event.path) return false
+    if (!base) return false
     const record = await reconciliationById(state, base.fileId)
     if (
       record?.generation !== row.generation ||
       record.baseline?.versionId !== base.versionId ||
-      record.baseline.path !== base.path ||
-      record.movedObject?.target !== event.path
+      record.baseline.path !== base.path
     )
       return false
     const identity = await fs.fileIdentity?.(base.path)
+    if (identity == null) return false
+    if (base.wirePath === event.path && record.baselineIdentity !== undefined) {
+      if (this.connectionInfo?.scope.kind !== 'folder') return false
+      if (identity === record.baselineIdentity) return false
+      const current = await freshFingerprintFile(fs, base.path, sha256)
+      return (
+        (await fs.fileIdentity?.(base.path)) === identity &&
+        (record.incoming?.sha !== current.sha || record.incoming.size !== current.size)
+      )
+    }
     return (
-      identity != null &&
+      record.movedObject?.target === event.path &&
       identity !== record.movedObject.identity &&
       (await fs.fileIdentity?.(event.path)) === record.movedObject.identity
     )
@@ -1040,7 +1049,8 @@ export class V2EngineClient implements EngineClient {
       // new object, even if a peer has already published it under a new ID.
       if (recreated && !(await isRecreated(tx))) return false
       if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
-      await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !recreated)
+      const keepLocal = recreated || (recreatedSource && base?.wirePath === event.path)
+      await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !keepLocal)
       if (base) {
         await tx.delete(base.path)
         await commitRemoval(tx, base, fs)
@@ -1058,7 +1068,7 @@ export class V2EngineClient implements EngineClient {
       }
       afterStateCommit(tx, () => {
         this.authoredDepartures.delete(event.path)
-        if (recreated) this.departed.delete(event.path)
+        if (keepLocal) this.departed.delete(event.path)
         else this.departed.add(event.path)
         this.files.delete(event.path)
       })
