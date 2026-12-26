@@ -1226,14 +1226,14 @@ export async function recoverRemovals(
     const ownedIds = new Set<string>()
     for (const row of rows) {
       await work.step()
-      ownedIds.add(row.id)
+      if (row.decision === decisionKey(row.id)) ownedIds.add(row.id)
     }
     const now = timestamp(policy.now?.() ?? Date.now()),
       cap = policy.maxBytes ?? 1024 * 1024 * 1024
     if (!Number.isSafeInteger(cap) || cap < 0)
       throw new EngineError('protocol', 'invalid retention byte limit')
-    // A crash can leave the durable claim before any filesystem allocation.
-    // No summary owner means no victim was transferred into this namespace.
+    // A crash can leave a claim before allocation, or a peer can settle the
+    // shared summary after commit but before this ledger retires its decision.
     const allocations = await work.set(
       decisionKeys ?? (await state?.metadataKeys?.('removal-decision:')) ?? []
     )
