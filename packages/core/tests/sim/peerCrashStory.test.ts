@@ -1302,7 +1302,8 @@ async function recoveryMutationStory(
   seed: number,
   pushCacheCut = false,
   expectRestore = false,
-  expectedPublications?: number
+  expectedPublications?: number,
+  expectOriginalAtMoveTarget = false
 ) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
@@ -1582,6 +1583,7 @@ async function recoveryMutationStory(
     let stagedMoveVersion: string | undefined
     let equalTrackedReplacement = false
     let replayedArrival = false
+    let receiptedArrival = false
     let replacedInstalledCreate = false
     let replacedUnprovenMoveSource = false
     let recreatedSeparateSource = false
@@ -1619,6 +1621,17 @@ async function recoveryMutationStory(
             pending.base?.versionId === first.version_id &&
             pending.sha !== first.sha &&
             !present.has(pending.target)
+        }
+        if (previous && effect === 'create') {
+          const raw = await ledgers[0]!.getMeta(`pull-write:${first.file_id}`)
+          const pending = raw ? decodePullIntent(raw, first.file_id) : null
+          receiptedArrival =
+            pending?.base === null &&
+            pending.from === null &&
+            pending.versionId === first.version_id &&
+            pending.target === path &&
+            pending.receiptId !== undefined &&
+            (await fs.installedFile(pending.receiptId, path, first.sha))
         }
         if (!previous && (await fs.stat(path)) === null) {
           const raw = await ledgers[0]!.getMeta(`pull-write:${first.file_id}`)
@@ -1755,6 +1768,7 @@ async function recoveryMutationStory(
         (await matchesTrackedRecreation(path, written, first))
       replayedArrival =
         restoredBase &&
+        !receiptedArrival &&
         effect === 'create' &&
         (exactPendingCreate || (!identity && recreationBefore?.sha === first.sha))
       equalTrackedReplacement =
@@ -1845,7 +1859,7 @@ async function recoveryMutationStory(
     const files = root.items.filter((row) => row.kind !== 'directory')
     const published = files.filter((row) => row.file_id !== first.file_id)
     if (expectedPublications !== undefined) expect(published).toHaveLength(expectedPublications)
-    if (expectedPublications === 0 && written) {
+    if (expectOriginalAtMoveTarget && written) {
       expect(files).toContainEqual(
         expect.objectContaining({ file_id: first.file_id, path: target })
       )
@@ -1986,6 +2000,7 @@ async function recoveryMutationStory(
       // the original version are insufficient evidence of recovery.
       const independent =
         replacedUnprovenMoveSource ||
+        receiptedArrival ||
         replacedInstalledCreate ||
         (!!undecidableMoveTarget && headMatchesStage) ||
         (!restoredBase && !equalTrackedReplacement && !renamed)
@@ -2521,7 +2536,7 @@ it('settles a same-content staged move when only its destination survives', () =
 it('retries an unwritten in-place stage after an equal-byte replacement', () =>
   recoveryMutationStory(15271))
 it('preserves an untracked edited alias while settling the server spelling', () =>
-  recoveryMutationStory(16423, false, false, 0))
+  recoveryMutationStory(16423, false, false, 0, true))
 it('accounts for the visible replacement at a marked departed alias', () =>
   recoveryMutationStory(16652))
 it('pairs a shared rename before delete review can split it into two operations', () =>
@@ -2540,6 +2555,14 @@ it('retires the held intermediate body after confirming the identity left scope'
   recoveryMutationStory(20634))
 it('proves an edited departure survivor by its exact visible object', () =>
   recoveryMutationStory(17572))
+it('keeps a captured old move destination private across a peer restart', () =>
+  recoveryMutationStory(22576, false, false, 1))
+it('does not replay the intermediate move after settling its captured departure', () =>
+  recoveryMutationStory(26431, false, false, 1))
+it('retries an incomplete move stage against its exact tracked source', () =>
+  recoveryMutationStory(23605, false, false, 0))
+it('distinguishes a recreated arrival from replay using the installation receipt', () =>
+  recoveryMutationStory(22133))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
