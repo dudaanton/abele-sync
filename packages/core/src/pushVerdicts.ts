@@ -11,6 +11,7 @@ import {
 } from './apply.js'
 import type { EngineClient } from './engineClient.js'
 import { ConflictCopyError, keepCopy } from './conflictCopy.js'
+import { readReconciliation } from './reconciliation.js'
 import { peerOwnershipAllowed } from './peerPublications.js'
 import { checkCancellation } from './cancellation.js'
 import { isFileFailure } from './fileRetry.js'
@@ -209,20 +210,22 @@ export class VerdictPlanner {
           aside.set(at, await this.asideOf(op, result, sent.sha, previous))
           continue
         }
-        // Binary races can keep the submitted edit only in version history.
-        // Publish a visible copy before installing the winning head.
+        // Ordinary binary races retain the older input in version history.
+        // Recovery can also require the submitted bytes to remain visible.
         if (
           (op.op === 'modify' || (op.op === 'create' && op.prefer === undefined)) &&
           result.status === 'merged' &&
           kindOf(result.path, '') !== 'note' &&
-          incoming !== op.sha
+          incoming !== op.sha &&
+          (this.opts.peerPublications ||
+            ((await readReconciliation(this.state))?.phase ?? 'complete') !== 'complete')
         ) {
           const peers = this.opts.peerPublications
           const copy = await keepCopy(
             this.client,
             this.fs,
             this.opts.filter,
-            { path: file, label: 'local ', content: op },
+            { path: file, label: 'local ', existingLabel: 'restored ', content: op },
             {
               peers,
               state: this.state,

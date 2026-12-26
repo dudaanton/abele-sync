@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   bytes,
   cleanupFolders,
+  clientFor,
   converge,
   listing,
   read,
@@ -142,5 +143,15 @@ describe('two folders on one vault', () => {
     // An attachment race makes no conflict copy: the four files from before, and no fifth.
     expect(await listing(a)).toHaveLength(4)
     expect(await listing(b)).toHaveLength(4)
+    const client = clientFor(a)
+    const { items } = await client.manifest(null)
+    const head = items.find((item) => item.path === 'Attachments/pic.png')
+    expect(head).toBeDefined()
+    const olderDigest = createHash('sha256').update(older).digest('hex')
+    const version = (await client.versions(head!.file_id)).find((item) => item.sha === olderDigest)
+    expect(version).toBeDefined()
+    expect(Buffer.from(await client.versionBytes(head!.file_id, version!.version_id))).toEqual(
+      older
+    )
   })
 })

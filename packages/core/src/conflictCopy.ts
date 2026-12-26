@@ -29,6 +29,8 @@ export interface CopySource {
   path: string
   /** What stands before the digest in the copy's name, with a space after it; may be empty. */
   label: string
+  /** An earlier preservation step may already have saved these same bytes. */
+  existingLabel?: string
   content: FileVersion
   /** The version to fetch the bytes from; the file at `path` holds them when this is absent. */
   remote?: { fileId: string; versionId: string }
@@ -93,18 +95,23 @@ export async function keepCopy(
           return install()
         }, turn.signal)
       : install()
-  const suffix = ` (Conflicted copy ${source.label}${content.sha.slice(0, 16)}`
+  const labels =
+    source.existingLabel === undefined ? [source.label] : [source.label, source.existingLabel]
   for await (const file of fs.list()) {
-    const position = file.path.lastIndexOf(suffix)
-    if (position < 0 || file.size !== content.size) continue
-    const number = /^(?: ([1-9]\d*))?\)/.exec(file.path.slice(position + suffix.length))
-    if (!number) continue
-    const index = Number(number[1] ?? 0)
-    if (!Number.isSafeInteger(index)) continue
-    const candidate = copyNames(client, filter, source, index).next().value
-    if (candidate !== file.path || !(await fs.stat(candidate))) continue
-    const found = await freshFingerprintFile(fs, candidate, sha256)
-    if (found.sha === content.sha && found.size === content.size) return candidate
+    if (file.size !== content.size) continue
+    for (const label of labels) {
+      const suffix = ` (Conflicted copy ${label}${content.sha.slice(0, 16)}`
+      const position = file.path.lastIndexOf(suffix)
+      if (position < 0) continue
+      const number = /^(?: ([1-9]\d*))?\)/.exec(file.path.slice(position + suffix.length))
+      if (!number) continue
+      const index = Number(number[1] ?? 0)
+      if (!Number.isSafeInteger(index)) continue
+      const candidate = copyNames(client, filter, { ...source, label }, index).next().value
+      if (candidate !== file.path || !(await fs.stat(candidate))) continue
+      const found = await freshFingerprintFile(fs, candidate, sha256)
+      if (found.sha === content.sha && found.size === content.size) return candidate
+    }
   }
   for (const path of copyNames(client, filter, source)) {
     if (await fs.stat(path)) {
