@@ -73,13 +73,7 @@ export async function prepareRemovalHeads(
 ) {
   const decisions = new Map<string, string>()
   const ids = new Set<string>()
-  const keys = new Set(decisionKeys ?? (await state.metadataKeys?.('removal-decision:')) ?? [])
-  if (!state.metadataKeys && state.getMeta)
-    for await (const base of state.all()) {
-      checkCancellation(signal)
-      const owner = await state.getMeta(pointerKey(base))
-      if (owner) keys.add(decisionKey(owner))
-    }
+  const keys = new Set(decisionKeys ?? (await removalDecisionKeys(state, signal)))
   if (!keys.size) return undefined
   const generation = await generationOf(state)
   for (const key of keys) {
@@ -101,6 +95,18 @@ export async function prepareRemovalHeads(
 const decisionKey = (id: string) => `removal-decision:${id}`
 const pointerKey = (base: StateEntry) => `removal-source:${base.fileId}`
 const captureOwnerKey = 'removal-capture-owner'
+
+async function removalDecisionKeys(state: StateStore, signal?: AbortSignal): Promise<string[]> {
+  if (state.metadataKeys) return [...(await state.metadataKeys('removal-decision:'))]
+  const keys: string[] = []
+  if (state.getMeta)
+    for await (const base of state.all()) {
+      checkCancellation(signal)
+      const owner = await state.getMeta(pointerKey(base))
+      if (owner) keys.push(decisionKey(owner))
+    }
+  return keys
+}
 
 async function saveCaptureDecision(
   tx: StateStore,
@@ -1175,8 +1181,12 @@ export async function recoverRemovals(
   fs = stoppableFileEffects(fs, () => policy.signal)
   // Standalone preparation and recovery run in the same engine turn.
   const decisionKeys =
-    policy.currentHead && !policy.preparedHead && !policy.peerPublications
-      ? await state?.metadataKeys?.('removal-decision:')
+    state &&
+    policy.currentHead &&
+    !policy.preparedHead &&
+    !policy.peerPublications &&
+    (state.metadataKeys || onlyPath === undefined)
+      ? await removalDecisionKeys(state, policy.signal)
       : undefined
   const preparedHead =
     policy.preparedHead ??
@@ -1202,7 +1212,7 @@ export async function recoverRemovals(
     const allocations = await work.set(
       decisionKeys ?? (await state?.metadataKeys?.('removal-decision:')) ?? []
     )
-    if (state?.getMeta && !state.metadataKeys)
+    if (decisionKeys === undefined && state?.getMeta && !state.metadataKeys)
       for await (const base of state.all()) {
         await work.step()
         if (selected !== undefined && !selected.has(base.path)) continue

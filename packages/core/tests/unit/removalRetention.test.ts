@@ -16,6 +16,25 @@ import {
 
 const DAY = 86400000
 
+it('visits the ledger once for standalone removal recovery without metadata enumeration', async () => {
+  const { fs, state, base } = await fixture()
+  Object.defineProperty(state, 'metadataKeys', { value: undefined })
+  const all = vi.spyOn(state, 'all')
+  const getMeta = vi.spyOn(state, 'getMeta')
+  const currentHead = {
+    state: vi.fn(async () => ({ head_seq: 2 })),
+    manifest: vi.fn(async () => ({ head_seq: 2, items: [], next: null })),
+  }
+
+  await recoverRemovals(fs, state, { currentHead })
+
+  expect(all).toHaveBeenCalledTimes(1)
+  expect(
+    getMeta.mock.calls.filter(([key]) => key === `removal-source:${base.fileId}`)
+  ).toHaveLength(1)
+  expect(currentHead.state).not.toHaveBeenCalled()
+})
+
 it('uses one manifest snapshot for multiple interrupted standalone removals', async () => {
   const { fs, state, base, bytes } = await fixture()
   const entries = [
