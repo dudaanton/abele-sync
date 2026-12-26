@@ -1184,7 +1184,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     let lateFolder = seed % 3 === 0 && (effect === 'depart' || remoteAction === 'depart')
     const network = new SimScheduler(seed ^ 0x51bd79)
     const spreadRequests = seed % 2 === 0
-    const sync = async (index: number) => {
+    const sync = async (index: number, confirmedDelete?: string) => {
       const epoch = clock.epoch
       const client = new V2EngineClient(token, {
         fetch: async (input, init) => {
@@ -1243,7 +1243,14 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         }),
       })
       try {
-        return await engine.sync()
+        const report = await engine.sync()
+        // Generation reconciliation can require confirmation even with the
+        // ordinary delete guard disabled. Confirm only the story’s deletion.
+        if (confirmedDelete) {
+          const decision = await engine.decideDeletes('confirm', [confirmedDelete])
+          return decision.report ?? report
+        }
+        return report
       } finally {
         await engine.stop()
       }
@@ -1361,7 +1368,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     for (let round = 0; round < 6; round++) {
       clock.time += 300_001
       for (const index of ledgers.keys()) {
-        const report = await sync(index)
+        const report = await sync(index, userDeleted ? first.file_id : undefined)
         if (round === 5) {
           expect(report.pull.held).toEqual([])
           expect(report.secondPull?.held ?? []).toEqual([])
@@ -1522,6 +1529,11 @@ it(
 it(
   'retires an excluded case-only move before applying a remote deletion (seed 66)',
   () => recoveryMutationStory(66),
+  120_000
+)
+it(
+  'converges a local delete after reconciliation asks for confirmation (seed 72)',
+  () => recoveryMutationStory(72),
   120_000
 )
 if (recoveryMutationSeeds.length)
