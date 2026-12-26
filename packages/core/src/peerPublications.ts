@@ -93,6 +93,8 @@ export interface PeerPublicationAccess {
   withEffectTurn?: PeerEffectTurn
 
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
+  /** Observation for each requested key, in order, from one host snapshot. */
+  lookupPage?(keys: readonly PeerPublicationKey[]): Promise<readonly PeerPublication[]>
   /** Recovery-only read of the existing installation row, without checking current bytes.
    * Undefined means the host cannot establish whether a record exists. */
   lookupInstallationHistory?(
@@ -106,6 +108,11 @@ export interface PeerPublicationAccess {
    * if an applicable ledger could not be checked. Never start an engine, read
    * file contents, or acquire the effect turn to answer this lookup. */
   lookupReconciliation?(key: PeerPublicationKey): Promise<ReconciliationLookup>
+  /** Read committed restrictions for a page in key order. Unknown members
+   * must be reported as unavailable. Call again under the effect turn. */
+  lookupReconciliationPage?(
+    keys: readonly PeerPublicationKey[]
+  ): Promise<readonly ReconciliationLookup[]>
   /** Probe existing pull intents only for a fresh upload candidate. */
   matchesPendingInstallation?(candidate: {
     path: string
@@ -199,7 +206,25 @@ export class PeerBaselines {
     )
   }
 
-  async reconcile(root: PeerPublicationKey): Promise<void> {
+  async reconcilePage(keys: readonly PeerPublicationKey[]): Promise<void> {
+    if (!this.port.lookupPage || keys.length < 2) {
+      for (const key of keys) await this.reconcile(key)
+      return
+    }
+    const publications = await this.port.lookupPage(keys)
+    const restrictions =
+      this.restrictionScan?.peers !== false
+        ? await this.port.lookupReconciliationPage?.(keys)
+        : undefined
+    for (const [index, key] of keys.entries())
+      await this.reconcile(key, publications[index], restrictions?.[index])
+  }
+
+  async reconcile(
+    root: PeerPublicationKey,
+    publication?: PeerPublication,
+    restriction?: ReconciliationLookup
+  ): Promise<void> {
     const keys = [root]
     const rows = new Map<string, StateEntry>()
     const proofs = new Map<string, Proof>()
@@ -234,7 +259,8 @@ export class PeerBaselines {
         keys.push({ path: row.path }, { fileId: row.fileId })
       }
       const restrictions: ReconciliationLookup[] = []
-      if (this.port.lookupReconciliation && this.restrictionScan?.peers !== false)
+      if (key === root && restriction) restrictions.push(restriction)
+      else if (this.port.lookupReconciliation && this.restrictionScan?.peers !== false)
         restrictions.push(await this.port.lookupReconciliation(key))
       if (this.restrictionScan?.local)
         restrictions.push(await lookupReconciliation([this.state], key))
@@ -251,7 +277,7 @@ export class PeerBaselines {
             if (row?.fileId === effect.fileId) this.restricted.add(row.wirePath)
           }
       }
-      const result = await this.port.lookup(key)
+      const result = (key === root ? publication : undefined) ?? (await this.port.lookup(key))
       checked.push({
         key,
         status: result.status,
@@ -306,8 +332,19 @@ export class PeerBaselines {
     const destinations = new Set<string>()
     const pending = new PendingPullWrites(this.state, this.fs, true, undefined, this.signal)
     const reverify = async () => {
-      for (const { key, revision, status } of checked) {
+      const keys = checked.map(({ key }) => key)
+      const peerRestrictions = await this.port.lookupReconciliationPage?.(keys)
+      const publications = await this.port.lookupPage?.(keys)
+      if (
+        (peerRestrictions &&
+          (peerRestrictions.length !== keys.length ||
+            peerRestrictions.some((row) => row.status !== 'none'))) ||
+        (publications && publications.length !== keys.length)
+      )
+        return false
+      for (const [index, { key, revision, status }] of checked.entries()) {
         if (
+          !peerRestrictions &&
           this.port.lookupReconciliation &&
           (await this.port.lookupReconciliation(key)).status !== 'none'
         )
@@ -318,7 +355,8 @@ export class PeerBaselines {
           (await lookupReconciliation([this.state], key)).status !== 'none'
         )
           return false
-        const current = await this.port.lookup(key)
+        const current = publications ? publications[index] : await this.port.lookup(key)
+        if (!current) return false
         if (
           current.status !== status ||
           ('revision' in current ? current.revision : undefined) !== revision
@@ -504,10 +542,23 @@ export async function peerOwnershipAllowed(
 ): Promise<boolean> {
   if (!port) return true
   const generation = await generationOf(state)
-  for (const key of keys) {
-    if (port.lookupReconciliation && (await port.lookupReconciliation(key)).status !== 'none')
+  const restrictions = keys.length > 1 ? await port.lookupReconciliationPage?.(keys) : undefined
+  if (
+    restrictions &&
+    (restrictions.length !== keys.length || restrictions.some((result) => result.status !== 'none'))
+  )
+    return false
+  const publications = keys.length > 1 ? await port.lookupPage?.(keys) : undefined
+  if (publications && publications.length !== keys.length) return false
+  for (const [index, key] of keys.entries()) {
+    if (
+      !restrictions &&
+      port.lookupReconciliation &&
+      (await port.lookupReconciliation(key)).status !== 'none'
+    )
       return false
-    const proof = await port.lookup(key)
+    const proof = publications ? publications[index] : await port.lookup(key)
+    if (!proof) return false
     if (proof.status === 'unavailable') return false
     if (!('revision' in proof) || proof.generation !== generation) continue
     const id = identity(proof)

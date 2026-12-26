@@ -1,5 +1,9 @@
 import { expect, it } from 'vitest'
-import { hasUnresolvedReconciliation, lookupReconciliation } from '../../src/pullReconciliation.js'
+import {
+  hasUnresolvedReconciliation,
+  lookupReconciliation,
+  lookupReconciliationPage,
+} from '../../src/pullReconciliation.js'
 import {
   peerPushAllowed,
   peerScanFilter,
@@ -310,4 +314,43 @@ it('fences local recovery claims before scan even without a current-head owner',
   expect((await scan(fs, state, { excluded: () => false })).ops).toMatchObject([
     { op: 'create', path: 'unrelated.bin' },
   ])
+})
+
+it('reads a page of file and path claims in at most two metadata transactions', async () => {
+  const state = new MemoryStateStore()
+  await writeReconciliation(state, 'claimed', {
+    schema: 1,
+    connection: 'peer',
+    generation: null,
+    revision: 'one',
+    fileId: 'claimed',
+    paths: ['Name.bin'],
+    baseline: null,
+    incoming: null,
+    artifacts: [],
+  })
+  let batches = 0
+  const host = new Proxy(state, {
+    get(target, key) {
+      if (key === 'getMetaMany')
+        return async (keys: readonly string[]) => {
+          batches++
+          return new Map(
+            await Promise.all(keys.map(async (name) => [name, await state.getMeta(name)] as const))
+          )
+        }
+      const value = Reflect.get(target, key)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  const keys = [{ fileId: 'claimed' }, { path: 'name.bin' }, { fileId: 'unused' }]
+  expect((await lookupReconciliationPage([host], keys)).map((result) => result.status)).toEqual([
+    'unresolved',
+    'unresolved',
+    'none',
+  ])
+  expect(batches).toBe(2)
+  expect(
+    (await lookupReconciliationPage([host, null], keys)).map((result) => result.status)
+  ).toEqual(['unavailable', 'unavailable', 'unavailable'])
 })

@@ -61,6 +61,10 @@ export async function reconciliationById(
   id: string
 ): Promise<ReconciliationRecord | null> {
   const raw = await state.getMeta?.(recordKey(id))
+  return decodeRecord(raw, id)
+}
+
+function decodeRecord(raw: string | null | undefined, id: string): ReconciliationRecord | null {
   if (raw == null) return null
   const record = JSON.parse(raw) as ReconciliationRecord
   if (record.schema !== 1 || record.fileId !== id || !Array.isArray(record.paths))
@@ -70,6 +74,10 @@ export async function reconciliationById(
 
 async function indexedIds(state: StateStore, path: string): Promise<string[]> {
   const raw = await state.getMeta?.(pathKey(path))
+  return decodeIndex(raw)
+}
+
+function decodeIndex(raw: string | null | undefined): string[] {
   if (raw == null) return []
   const ids: unknown = JSON.parse(raw)
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string'))
@@ -232,6 +240,51 @@ export async function lookupReconciliation(
     }
   }
   return records.length ? { status: 'unresolved', records } : { status: 'none' }
+}
+
+/**
+ * Read the requested indexes and then their records in two bounded cohorts.
+ * Call under the shared effect turn when using the result to authorize a write.
+ */
+export async function lookupReconciliationPage(
+  ledgers: readonly (StateStore | null)[],
+  keys: readonly ReconciliationKey[]
+): Promise<ReconciliationLookup[]> {
+  if (keys.length === 0) return []
+  if (ledgers.some((ledger) => !ledger?.getMetaMany))
+    return Promise.all(keys.map((key) => lookupReconciliation(ledgers, key)))
+
+  const matches: ReconciliationRecord[][] = keys.map(() => [])
+  try {
+    for (const ledger of ledgers) {
+      const read = async (names: readonly string[]) => {
+        const unique = [...new Set(names)]
+        if (unique.length === 0) return new Map<string, string | null>()
+        const batch = await ledger!.getMetaMany!(unique)
+        if (unique.some((name) => !batch.has(name)))
+          throw new Error('incomplete reconciliation metadata page')
+        return batch
+      }
+      const paths = await read(keys.flatMap((key) => ('path' in key ? [pathKey(key.path)] : [])))
+      const ids = keys.map((key) =>
+        'path' in key ? decodeIndex(paths.get(pathKey(key.path))) : [key.fileId]
+      )
+      const records = await read(ids.flat().map(recordKey))
+      for (const [index, key] of keys.entries()) {
+        for (const id of ids[index]!) {
+          const record = decodeRecord(records.get(recordKey(id)), id)
+          if ('path' in key && !record?.paths.some((name) => pathKey(name) === pathKey(key.path)))
+            throw new Error('reconciliation index unreadable')
+          if (record) matches[index]!.push(record)
+        }
+      }
+    }
+  } catch {
+    return keys.map(() => ({ status: 'unavailable' }))
+  }
+  return matches.map((records) =>
+    records.length ? { status: 'unresolved', records } : { status: 'none' }
+  )
 }
 
 /** A late cleanup must release only the exact attempt it acknowledged. */

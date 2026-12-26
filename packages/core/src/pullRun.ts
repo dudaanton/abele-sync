@@ -322,6 +322,15 @@ export class Puller {
         peerPublications: {
           withEffectTurn: peers.withEffectTurn.bind(peers),
           lookup: peers.lookup.bind(peers),
+          lookupPage: peers.lookupPage?.bind(peers),
+          lookupReconciliationPage: peers.lookupReconciliationPage
+            ? async (keys) =>
+                this.peerCapturePlacement
+                  ? Promise.all(
+                      keys.map((key) => this.opts.peerPublications!.lookupReconciliation!(key))
+                    )
+                  : peers.lookupReconciliationPage!(keys)
+            : undefined,
           lookupInstallationHistory: peers.lookupInstallationHistory?.bind(peers),
           record: peers.record?.bind(peers),
           reconciliationOwner: peers.reconciliationOwner,
@@ -2205,13 +2214,14 @@ export class Puller {
         )
       : undefined
     if (peers) {
+      const keys = []
       for (const change of lastPerFile(changes)) {
         checkCancellation(this.opts.signal)
         if (changeProblem(change) !== null) continue
-        await peers.reconcile({ fileId: change.file_id })
-        await peers.reconcile({ path: change.path })
-        if (change.prev_path) await peers.reconcile({ path: change.prev_path })
+        keys.push({ fileId: change.file_id }, { path: change.path })
+        if (change.prev_path) keys.push({ path: change.prev_path })
       }
+      await peers.reconcilePage(keys)
       if (peers.changed) this.localReuseIndex = undefined
       await this.releaseMoveCycles(changes, history, peers)
     }
