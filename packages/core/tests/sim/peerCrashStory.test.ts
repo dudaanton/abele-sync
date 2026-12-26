@@ -1578,7 +1578,15 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       if (local === 'recreate') {
         const present = fs.snapshot()
         const previous = present.get(path)
-        if (topology === 'standalone' && !identity && effect === 'move' && previous) {
+        // A later restore or update can supersede the staged move. This
+        // assertion applies when that stage still describes the remote head.
+        if (
+          topology === 'standalone' &&
+          !identity &&
+          effect === 'move' &&
+          (remoteAction === 'none' || remoteAction === 'folder') &&
+          previous
+        ) {
           const raw = await ledgers[0]!.getMeta(`pull-write:${first.file_id}`)
           const pending = raw ? decodePullIntent(raw, first.file_id) : null
           replacedUnprovenMoveSource =
