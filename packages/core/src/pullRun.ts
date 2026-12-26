@@ -2437,11 +2437,12 @@ export class Puller {
 
   /* ── One change ──────────────────────────────────────────────────────── */
 
-  private async rebaseSkippedPeerUpdate(change: ChangeItem, entry: StateEntry | null) {
+  private async rebasePeerUpdate(change: ChangeItem, entry: StateEntry | null) {
     const peers = this.opts.peerPublications
     const first = this.coverage.get(change.file_id)
     if (
       !entry ||
+      entry.versionId === change.version_id ||
       !peers?.withEffectTurn ||
       !peers.lookupInstallationHistory ||
       !(
@@ -2449,17 +2450,24 @@ export class Puller {
         (change.op === 'move' && entry.wirePath === change.prev_path)
       ) ||
       this.opts.filter.excluded(entry.wirePath, entry.size) ||
-      touchesDeferred(this.opts.defer, entry.wirePath) ||
-      first === undefined ||
-      first >= change.seq
+      touchesDeferred(this.opts.defer, entry.wirePath)
     )
       return entry
     return peers.withEffectTurn(async () => {
       const history = await peers.lookupInstallationHistory!(entry.fileId)
+      // The exact published update is also a baseline when the file has
+      // since been edited back to the bytes of this ledger's older version.
+      const exactUpdate =
+        change.op === 'modify' &&
+        history?.seq === change.seq &&
+        history.entry.versionId === change.version_id &&
+        history.entry.wirePath === change.path &&
+        history.entry.sha === change.sha &&
+        history.entry.size === change.size
       if (
         !history ||
-        history.seq < first ||
-        history.seq >= change.seq ||
+        (!exactUpdate &&
+          (first === undefined || history.seq < first || history.seq >= change.seq)) ||
         history.entry.fileId !== entry.fileId ||
         history.entry.path !== entry.path ||
         history.entry.versionId === entry.versionId ||
@@ -2499,10 +2507,7 @@ export class Puller {
     local: Map<string, StateEntry>,
     attempt: TakeAttempt
   ): Promise<void> {
-    const entry = await this.rebaseSkippedPeerUpdate(
-      change,
-      await this.state.byFileId(change.file_id)
-    )
+    const entry = await this.rebasePeerUpdate(change, await this.state.byFileId(change.file_id))
     if (entry && this.opts.retries?.hasPullRecovery(entry.wirePath)) {
       attempt.held = true
       return

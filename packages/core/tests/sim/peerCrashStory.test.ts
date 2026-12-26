@@ -2005,6 +2005,11 @@ it(
   () => recoveryMutationStory(8478),
   120_000
 )
+it(
+  'uses the exact peer installation as the baseline for a recreation (seed 8511)',
+  () => recoveryMutationStory(8511),
+  120_000
+)
 
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
