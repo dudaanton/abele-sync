@@ -1,5 +1,9 @@
 import { retainedVictimMatches, retentionSnapshot } from '../../src/removalRetention.js'
-import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
+import {
+  currentHeadOwners,
+  lookupReconciliation,
+  reconciliationById,
+} from '../../src/pullReconciliation.js'
 
 import { TransferBudget, type AtomicStage } from '../../src/streaming.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -1444,6 +1448,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const value = local === 'recreate' && pick([true, false]) ? 'original content' : 'person edit'
       written = bytes(value)
       let originalAlreadyCaptured = false
+      const originalIdentities = new Set<string>()
       if (local === 'recreate') {
         const present = fs.snapshot()
         const previous = present.get(path)
@@ -1464,6 +1469,27 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             }
           }
         }
+        if (identity) {
+          for (const ledger of ledgers) {
+            const claim = await reconciliationById(ledger, first.file_id)
+            if (claim?.baseline?.path === path && claim.baseline.versionId === first.version_id) {
+              if (claim.baselineIdentity) originalIdentities.add(claim.baselineIdentity)
+              if (claim.movedObject) originalIdentities.add(claim.movedObject.identity)
+            }
+            for (const key of await ledger.metadataKeys('pull-private:')) {
+              const raw = await ledger.getMeta(key)
+              if (!raw?.startsWith('{')) continue
+              const observation = JSON.parse(raw)
+              if (
+                observation.fileId === first.file_id &&
+                observation.path === path &&
+                observation.versionId === first.version_id &&
+                typeof observation.sourceIdentity === 'string'
+              )
+                originalIdentities.add(observation.sourceIdentity)
+            }
+          }
+        }
         recreationBefore = {
           sha: previous ? await sha256(previous) : null,
           mtime: (await fs.stat(path))?.mtime ?? null,
@@ -1476,9 +1502,13 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
       else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
       const trackedBefore = await ledgers[0]!.byFileId(first.file_id)
+      const recreatedIdentity = originalIdentities.size ? await fs.fileIdentity(path) : null
+      const provenReplacement =
+        recreatedIdentity !== null && !originalIdentities.has(recreatedIdentity)
       restoredBase =
         local === 'recreate' &&
         !originalAlreadyCaptured &&
+        !provenReplacement &&
         (trackedBefore !== null ||
           recreationBefore?.sha != null ||
           recreationBefore?.otherName === true) &&
