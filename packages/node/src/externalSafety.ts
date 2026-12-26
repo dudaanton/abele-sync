@@ -104,7 +104,8 @@ export function assertLocalSafety(
   observer = false,
   recoveringSwitch = false,
   lifecycle?: LifecycleInventory,
-  stateDir?: string
+  stateDir?: string,
+  allowCurrentHeadHandoff = false
 ): void {
   const folder = stateFolder(dir, stateDir)
   try {
@@ -183,7 +184,28 @@ export function assertLocalSafety(
             const intent = decodePullIntent(row.value, row.key.slice('daemon:pull-write:'.length))
             const live =
               observer && intent.owner !== undefined && intent.owner === liveDaemonIdentity(dir)
-            if (retirement || ((scan || observer) && !allowPullRecovery && !live))
+            let handedOff = false
+            if (allowCurrentHeadHandoff && intent.compatibilityHandoff && intent.stageId) {
+              const read = db.prepare('SELECT value FROM meta WHERE key = ?')
+              const owner = read.get('daemon:reconciliation-current-head') as
+                { value: string } | undefined
+              const saved = read.get(
+                'daemon:reconciliation:v1:file:' + encodeURIComponent(intent.fileId)
+              ) as { value: string } | undefined
+              const record = saved && JSON.parse(saved.value)
+              handedOff =
+                typeof record?.revision === 'string' &&
+                record.schema === 1 &&
+                record.fileId === intent.fileId &&
+                new Map(JSON.parse(owner?.value ?? '[]')).get(intent.fileId) === record.revision &&
+                record.paths.includes(intent.target) &&
+                record.incoming?.versionId === intent.versionId &&
+                record.artifacts.some(
+                  ({ kind, id }: { kind: string; id: string }) =>
+                    kind === 'stage' && id === intent.stageId
+                )
+            }
+            if (retirement || ((scan || observer) && !allowPullRecovery && !live && !handedOff))
               hold('unfinished pull installation intent')
           }
           if (

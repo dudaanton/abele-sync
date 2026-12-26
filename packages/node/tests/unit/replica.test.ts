@@ -67,6 +67,41 @@ it('converts an interrupted released pull during Node startup', async () => {
   }
 })
 
+it('opens a replica with a staged move handed to current-head recovery', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'abele-staged-move-'))
+  const image = releasedPulls.find(({ phase }) => phase === 'sealed-move')!
+  const options = { dir, key, fetch: async () => Response.json(connection) }
+  try {
+    const replica = await openNodeReplica(options)
+    try {
+      await replica.state.put(image.base)
+      const intent = JSON.parse(image.intent)
+      const stage = await replica.fs.beginAtomicWrite!('new.bin', 2, null)
+      await stage.append(0, Uint8Array.from(image.bytes))
+      await stage.seal({ sha: intent.sha, size: intent.size })
+      await replica.state.setMeta(
+        `pull-write:${image.base.fileId}`,
+        JSON.stringify({ ...intent, stageId: stage.id })
+      )
+      for (const file of image.files)
+        await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+    } finally {
+      replica.close()
+    }
+    const reopened = await openNodeReplica(options)
+    try {
+      const saved = reopened.state.getMeta(`pull-write:${image.base.fileId}`)
+      expect(JSON.parse(saved!)).toMatchObject({ compatibilityHandoff: true })
+      expect(await reopened.state.byFileId(image.base.fileId)).toEqual(image.base)
+      expect(await readFile(join(dir, 'new.bin'))).toEqual(Buffer.from(image.files[0]!.bytes))
+    } finally {
+      reopened.close()
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 it('keeps durable state outside the folder and resumes on restart', async () => {
   const root = await mkdtemp(join(tmpdir(), 'abele-state-'))
   const dir = join(root, 'vault'),

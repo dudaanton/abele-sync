@@ -252,6 +252,8 @@ export function recoverPullIntents(
 }
 
 interface PullRecoveryOptions {
+  /** Hosts whose startup scanner consumes the durable path restriction directly. */
+  omitLegacyMoveGuard?: boolean
   absentIntents?: Set<string>
   defer?: (path: string) => boolean
   signal?: AbortSignal
@@ -682,7 +684,10 @@ async function recoverPullWrites(
         })
         owners.set(fileId, revision)
         await saveCurrentHeadOwners(tx, owners)
-        if (intent.stageId || (intent.format === undefined && intent.from !== null)) {
+        if (
+          intent.stageId ||
+          (!opts.omitLegacyMoveGuard && intent.format === undefined && intent.from !== null)
+        ) {
           // Keep a resumable stage and the released scanner's move guard.
           // Neither authorizes placement before current-head selection.
           await tx.setMeta(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))

@@ -307,11 +307,13 @@ export async function recoverNodeReplica(vault: NodeReplica, held: () => boolean
   const pullIds = vault.state
     .metadataKeys('pull-write:')
     .map((key) => key.slice('pull-write:'.length))
-  await recoverPullIntents(recoveryDisk, vault.state, pullIds, pullRecoveryClients.get(vault))
+  await recoverPullIntents(recoveryDisk, vault.state, pullIds, pullRecoveryClients.get(vault), {
+    omitLegacyMoveGuard: true,
+  })
   pullRecoveryClients.delete(vault)
   await publicationRecovery.get(vault)?.(recoveryDisk)
   publicationRecovery.delete(vault)
-  assertLocalSafety(vault.dir, false, true, false, false, false, undefined, vault.stateDir)
+  assertLocalSafety(vault.dir, false, true, false, false, false, undefined, vault.stateDir, true)
   vault.recovery?.activate()
 }
 
