@@ -1059,6 +1059,45 @@ async function recoverStandalonePullWrites(
             sha !== intent.base.sha &&
             sha !== intent.sha
           ) {
+            if (
+              entry &&
+              kindOf(intent.wirePath, '') === 'attachment' &&
+              target.mtime > (intent.mtime ?? 0) &&
+              !touchesDeferred(opts.defer, intent.base.wirePath, intent.wirePath) &&
+              !opts.filter?.excluded(intent.wirePath, target.size)
+            ) {
+              // Keep the newer local body under the remote spelling. The staged
+              // version is already on the server and can remain in history.
+              for await (const file of fs.list()) {
+                checkCancellation(opts.signal)
+                if (file.path !== intent.from) continue
+                if (
+                  !(await fs.conditionalFile?.({
+                    path: intent.from,
+                    expected: { ...content, mtime: target.mtime, identity: identity ?? undefined },
+                    effect: { kind: 'move', to: intent.target },
+                  }))
+                )
+                  throw new FileOperationError(
+                    intent.target,
+                    'edited case alias could not be renamed'
+                  )
+                break
+              }
+              const retired = await placer.pending.retireDecisions(
+                [change],
+                undefined,
+                undefined,
+                async (tx) => {
+                  if ((await tx.byFileId(fileId))?.versionId !== entry.versionId)
+                    throw new ExternalStateError('recovery-required')
+                  await tx.delete(entry.path)
+                  await tx.put({ ...entry, path: intent.target, wirePath: intent.wirePath })
+                }
+              )
+              if (retired.held.length) throw new ExternalStateError('recovery-required')
+              continue
+            }
             // Both names address the edited object. Preserve it under the
             // current-head restriction before releasing the tracked spelling.
             const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')

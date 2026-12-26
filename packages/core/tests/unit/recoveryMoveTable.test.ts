@@ -73,9 +73,10 @@ it.each([
   const recreated =
     (separateNames && !editedPublication) || scenario === 'replacement note with a recreated source'
   const unproven = scenario.startsWith('unproven') || editedPublication
-  const fs = sealed || distinctCaseNames
-    ? new MemoryStreamingFS(new SimScheduler(1))
-    : new MemoryFileSystem({ caseInsensitive: alias && !separateNames })
+  const fs =
+    sealed || distinctCaseNames
+      ? new MemoryStreamingFS(new SimScheduler(1))
+      : new MemoryFileSystem({ caseInsensitive: alias && !separateNames })
   if (unproven) Object.defineProperty(fs, 'fileIdentity', { value: undefined })
   const state = new MemoryStateStore()
   const path = alias ? 'Name.bin' : update ? 'same.bin' : editedMove ? 'old.bin' : 'old.md'
@@ -236,6 +237,64 @@ it.each(
         ...(recreateSource ? [expect.objectContaining({ op: 'create', path: base.path })] : []),
       ])
     )
+  }
+)
+
+it.each([false, true])(
+  'keeps a newer recreated attachment at the destination of a staged case rename (identity=%s)',
+  async (identity) => {
+    const fs = MemoryStreamingFS.caseInsensitive(new SimScheduler(1))
+    if (!identity) Object.defineProperty(fs, 'fileIdentity', { value: undefined })
+    const state = new MemoryStateStore()
+    const old = Uint8Array.of(1)
+    const incoming = Uint8Array.of(2)
+    const recreated = Uint8Array.of(3)
+    const base = {
+      path: 'Name.bin',
+      wirePath: 'Name.bin',
+      fileId: 'file',
+      versionId: 'old',
+      sha: await sha256(old),
+      size: old.length,
+      mtime: 1,
+    }
+    const target = 'name.bin'
+    await fs.writeAtomic(base.path, old, base.mtime)
+    await state.put(base)
+    const sourceIdentity = await fs.fileIdentity?.(base.path)
+    const stage = await fs.beginAtomicWrite(target, 2, base)
+    await stage.append(0, incoming)
+    const incomingSha = await sha256(incoming)
+    await stage.seal({ sha: incomingSha, size: incoming.length })
+    await fs.move(base.path, target)
+    await fs.remove(target)
+    await fs.writeAtomic(target, recreated, 3)
+    await state.setMeta(
+      'pull-write:file',
+      JSON.stringify({
+        fileId: base.fileId,
+        versionId: 'incoming',
+        wirePath: target,
+        target,
+        from: base.path,
+        base,
+        sourceIdentity,
+        seq: 2,
+        stageId: stage.id,
+        size: incoming.length,
+        sha: incomingSha,
+        mtime: 2,
+      })
+    )
+
+    await recoverPendingPullWrites(fs, state, [base.fileId], { getBlob: async () => incoming })
+
+    expect(await state.metadataKeys('pull-write:')).toEqual([])
+    expect(fs.stages.size).toBe(0)
+    expect([...fs.snapshot()]).toEqual([[target, recreated]])
+    expect((await scan(fs, state, { excluded: () => false })).ops).toEqual([
+      expect.objectContaining({ op: 'modify', file_id: base.fileId, sha: await sha256(recreated) }),
+    ])
   }
 )
 
