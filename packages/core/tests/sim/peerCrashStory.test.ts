@@ -1860,6 +1860,11 @@ it(
   () => recoveryMutationStory(2292),
   120_000
 )
+it(
+  'adopts a restored peer version when the earlier create receipt still binds',
+  () => recoveryMutationStory(2287),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

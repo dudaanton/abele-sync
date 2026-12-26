@@ -774,6 +774,8 @@ export class PendingPullWrites {
       current.ctime !== observed.ctime
     )
       return
+    // At this exact target the verified newer publication accounts for
+    // equal content even if the previous installation receipt still binds.
     await this.retire(
       pending,
       undefined,
@@ -781,7 +783,8 @@ export class PendingPullWrites {
       async () =>
         (pending.from !== null
           ? await this.relinquishedMove(pending, !movedBeyondTarget)
-          : sameVersion || (await provenUninstalled(this.fs, pending))) && (await reverify())
+          : (pending.sha === entry.sha && pending.size === entry.size) ||
+            (await provenUninstalled(this.fs, pending))) && (await reverify())
     )
   }
 
