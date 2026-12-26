@@ -1,3 +1,4 @@
+import { retainedVictimMatches, retentionSnapshot } from '../../src/removalRetention.js'
 import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconciliation.js'
 
 import { TransferBudget, type AtomicStage } from '../../src/streaming.js'
@@ -1442,9 +1443,27 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const path = local === 'recreate' ? source : diskPath
       const value = local === 'recreate' && pick([true, false]) ? 'original content' : 'person edit'
       written = bytes(value)
+      let originalAlreadyCaptured = false
       if (local === 'recreate') {
         const present = fs.snapshot()
         const previous = present.get(path)
+        if (!previous && (await fs.stat(path)) === null) {
+          for (const capture of await retentionSnapshot(fs)) {
+            if (
+              capture.path === path &&
+              'fileId' in capture.expected &&
+              capture.expected.fileId === first.file_id &&
+              'versionId' in capture.expected &&
+              capture.expected.versionId === first.version_id &&
+              capture.expected.sha === first.sha &&
+              capture.expected.size === first.size &&
+              (await retainedVictimMatches(fs, capture))
+            ) {
+              originalAlreadyCaptured = true
+              break
+            }
+          }
+        }
         recreationBefore = {
           sha: previous ? await sha256(previous) : null,
           mtime: (await fs.stat(path))?.mtime ?? null,
@@ -1459,6 +1478,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const trackedBefore = await ledgers[0]!.byFileId(first.file_id)
       restoredBase =
         local === 'recreate' &&
+        !originalAlreadyCaptured &&
         (trackedBefore !== null ||
           recreationBefore?.sha != null ||
           recreationBefore?.otherName === true) &&
@@ -1684,7 +1704,7 @@ const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
 it.fails(
-  "BUG: does not review a missing stale name after a competing remote rename (seed 3033)",
+  'BUG: does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000
 )
