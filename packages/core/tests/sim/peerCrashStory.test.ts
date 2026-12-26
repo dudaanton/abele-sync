@@ -12,6 +12,7 @@ import {
   selectiveDefaults,
   sha256,
   type EngineClient,
+  type FileSystem,
   type PeerPublication,
 } from '../../src/index.js'
 import { DurableStateStore } from './durableState.js'
@@ -1614,3 +1615,15 @@ if (recoveryMutationSeeds.length)
     (seed) => recoveryMutationStory(seed),
     120_000
   )
+
+it.each([false, true])(
+  'reports physical path equivalence across restart (folding=%s)',
+  (folding) => {
+    const clock = new SimScheduler(1)
+    const fs = folding ? MemoryStreamingFS.caseInsensitive(clock) : new MemoryStreamingFS(clock)
+    for (const disk of [fs, fs.reopen()]) {
+      const key = (path: string) => (disk as FileSystem).pathKey?.(path) ?? path
+      expect(key('Files/Name.bin') === key('Files/name.bin')).toBe(folding)
+    }
+  }
+)

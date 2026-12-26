@@ -45,6 +45,9 @@ export class MemoryStreamingFS {
   reopen() {
     return new MemoryStreamingFS(this.scheduler, this.disk)
   }
+  pathKey(path: string): string {
+    return this.disk.fs.pathKey(path)
+  }
   private point(label: string) {
     return this.scheduler.point(`fs.${label}`, this.epoch)
   }
