@@ -2008,6 +2008,11 @@ it(
   120_000
 )
 it(
+  'preserves a replaced case-alias source before resuming the held move (seed 7033)',
+  () => recoveryMutationStory(7033),
+  120_000
+)
+it(
   'rechecks a held server move when its bytes survive at a third name (seed 7532)',
   () => recoveryMutationStory(7532),
   120_000

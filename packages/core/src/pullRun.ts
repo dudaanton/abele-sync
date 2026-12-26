@@ -1226,6 +1226,13 @@ export class Puller {
           base !== null &&
           this.fs.pathKey !== undefined &&
           this.fs.pathKey(path) === this.fs.pathKey(base.path)
+        const replacedMoveAlias =
+          aliasesBase &&
+          record.baseline?.versionId === base?.versionId &&
+          record.movedObject !== undefined &&
+          this.fs.pathKey?.(record.movedObject.target) === this.fs.pathKey?.(path) &&
+          identity !== undefined &&
+          identity !== record.movedObject.identity
         const knownBytes = row
           ? [
               record.movedObject?.target === path &&
@@ -1257,9 +1264,14 @@ export class Puller {
             !!matchesHead &&
             !recreatedSource &&
             !besideInstalledHead &&
-            replacedBaseline &&
+            (replacedBaseline || replacedMoveAlias) &&
             (await this.fs.verifiedInstallation?.(path, proof)) === true,
-          independent: !!(recreatedSource || replacedBaseline || besideInstalledHead),
+          independent: !!(
+            recreatedSource ||
+            replacedBaseline ||
+            replacedMoveAlias ||
+            besideInstalledHead
+          ),
           matchesHead: !!matchesHead,
           matchesBaseline:
             (!occupiesHead || aliasesBase) &&
