@@ -464,6 +464,14 @@ export class Puller {
     const selected = new Set(this.recoveryOwners.keys())
     for (const change of this.heldFiles.values()) {
       if (await this.reserveDisplacedSource(change)) selected.add(change.file_id)
+      if (
+        change.op === 'modify' &&
+        !(await this.state.byFileId(change.file_id)) &&
+        (await this.state.getMeta?.(`pull-write:${change.file_id}`)) != null &&
+        (await this.fs.stat(change.path)) === null
+      )
+        selected.add(change.file_id)
+
       if (await this.peerCaptureRevision(change)) selected.add(change.file_id)
       if (await this.peerMoveInstallation(change)) selected.add(change.file_id)
       if (await this.adoptedMoveRevision(change.file_id)) selected.add(change.file_id)
@@ -933,6 +941,11 @@ export class Puller {
         if (!(await this.preserveRecoveryEdits(id, null, generation))) continue
         const held = this.holds.records.get(id)
         if (held && held.change.seq <= head) {
+          if (!this.recoveryOwners.has(id)) {
+            if ((await this.fs.stat(held.change.path)) !== null) continue
+            const retired = await this.placer.pending.retireDecision(held.change)
+            if (retired.held.length) continue
+          }
           this.holds.resolve(held.change)
           clearedAbsentHold = true
         }
@@ -1061,6 +1074,9 @@ export class Puller {
         record.paths.some((path) => this.defers(path.normalize('NFC')))
       )
         return true
+      const moveTarget = record.movedObject?.target ?? record.paths[0]
+      const observedMoveTarget =
+        record.interruptedMove && moveTarget ? await this.fs.stat(moveTarget) : null
       for (const path of record.paths) {
         if (record.preservedCopies?.includes(path)) continue
         this.assertClaim()
@@ -1143,14 +1159,18 @@ export class Puller {
           identity === undefined &&
           record.interruptedMove &&
           row?.path === path &&
-          row.version_id === record.incoming?.versionId &&
+          (row.version_id === record.incoming?.versionId ||
+            (peers !== undefined &&
+              record.incoming?.sha === record.baseline?.sha &&
+              record.incoming?.size === record.baseline?.size &&
+              record.artifacts.some(({ kind }) => kind === 'receipt'))) &&
           record.paths[0] === path &&
           record.baseline &&
           caseKey(record.baseline.path) !== caseKey(path) &&
           row.sha !== proof.sha &&
           record.baseline.sha === proof.sha &&
           record.baseline.size === proof.size &&
-          record.artifacts.some(({ kind }) => kind === 'stage') &&
+          record.artifacts.some(({ kind }) => kind === 'stage' || kind === 'receipt') &&
           (await this.fs.stat(record.baseline.path)) !== null
         ) {
           // Both names survive. Keep the source recreation and retain the
@@ -1223,7 +1243,6 @@ export class Puller {
           this.opts.log?.(`pull: retained obsolete moved bytes from ${path}`)
           continue
         }
-        const moveTarget = record.movedObject?.target ?? record.paths[0]
         const unprovenStagedSource =
           identity === undefined &&
           row !== null &&
@@ -1232,11 +1251,36 @@ export class Puller {
           record.artifacts.some(({ kind }) => kind === 'stage')
         // Two public names on a host without identity are ambiguous even
         // when they have equal content. Keep the source in a visible copy.
+        const committedHead =
+          base !== null &&
+          row?.version_id === base.versionId &&
+          path === base.path &&
+          row.path === base.wirePath &&
+          row.sha === proof.sha &&
+          row.size === proof.size &&
+          record.baseline?.versionId !== base.versionId
         const replacedBaseline =
+          !committedHead &&
           record.baselineIdentity !== undefined &&
           path === record.baseline?.path &&
           identity !== undefined &&
           identity !== record.baselineIdentity
+        let preservedMoveTarget = false
+        if (
+          record.interruptedMove &&
+          path === record.baseline?.path &&
+          observedMoveTarget === null &&
+          identity === undefined
+        ) {
+          for (const copy of record.preservedCopies ?? []) {
+            if (!(await this.fs.stat(copy))) continue
+            const saved = await freshFingerprintFile(this.fs, copy, this.hash, this.opts.signal)
+            if (saved.sha === record.baseline.sha && saved.size === record.baseline.size) {
+              preservedMoveTarget = true
+              break
+            }
+          }
+        }
         const recreatedSource =
           record.interruptedMove &&
           path === record.baseline?.path &&
@@ -1244,7 +1288,7 @@ export class Puller {
           caseKey(path) !== caseKey(moveTarget) &&
           (identity !== undefined && record.movedObject
             ? identity !== record.movedObject.identity
-            : unprovenStagedSource || (await this.fs.stat(moveTarget)) !== null)
+            : unprovenStagedSource || observedMoveTarget !== null || preservedMoveTarget)
         // A recreated destination can match an old version byte for byte
         // without belonging to the ledger. Preserve it when placing the head
         // would otherwise overwrite that untracked object.
@@ -1428,6 +1472,14 @@ export class Puller {
             if (
               (!row || excludedHead) &&
               this.opts.filter.excluded(path.normalize('NFC'), info.size)
+            )
+              continue
+            if (
+              row &&
+              entry &&
+              !record?.interruptedMove &&
+              record?.baseline?.path === path &&
+              caseKey(path) !== caseKey(entry.path)
             )
               continue
             // A separately published identity can own this path after the

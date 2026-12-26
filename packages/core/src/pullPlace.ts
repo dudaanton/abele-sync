@@ -868,6 +868,22 @@ export class PullPlacer {
       }
       if (pending.target !== target || pending.from !== from) return false
       if (
+        !peers &&
+        from !== null &&
+        entry !== null &&
+        pending.sourceIdentity === undefined &&
+        this.fs.pathKey !== undefined &&
+        this.fs.pathKey(from) === this.fs.pathKey(target) &&
+        caseKey(from) === caseKey(target) &&
+        (await provenUninstalled(this.fs, pending))
+      ) {
+        const current = await this.proof(from, entry)
+        if (current?.sha === entry.sha && current.size === entry.size) {
+          await this.pending.retireDecision(change)
+          return false
+        }
+      }
+      if (
         from !== null &&
         beforeFrom !== null &&
         (!pending.sourceIdentity || (await this.fs.fileIdentity?.(from)) !== pending.sourceIdentity)
