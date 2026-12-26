@@ -1076,6 +1076,19 @@ export async function acknowledgePublication(
   })
 }
 
+/** Check whether a path restriction is the capture this baseline will settle. */
+export async function ownsRemovalCapture(
+  state: StateStore,
+  base: StateEntry,
+  revision: string
+): Promise<boolean> {
+  if ((await state.getMeta?.(pointerKey(base))) !== revision) return false
+  const raw = await state.getMeta?.(decisionKey(revision))
+  if (!raw) return false
+  const decision = JSON.parse(raw) as Decision
+  return decision.restricted === true && decision.id === revision && same(decision.base, base)
+}
+
 /** Publish in the SAME transaction as the caller's ledger transition. */
 export async function commitRemoval(
   state: StateStore,

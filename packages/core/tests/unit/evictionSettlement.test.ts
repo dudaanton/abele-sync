@@ -1,3 +1,9 @@
+import {
+  reconciliationById,
+  releaseReconciliation,
+  writeReconciliation,
+} from '../../src/pullReconciliation.js'
+import { captureRemoval } from '../../src/removalRetention.js'
 import { expect, it, vi } from 'vitest'
 import { MemoryFileSystem, MemoryStateStore, ExpectedWrites, sha256 } from '../../src/index.js'
 import { evictionKey, recoverPullEvictions } from '../../src/pullEvictions.js'
@@ -324,4 +330,62 @@ it('does not retire a recovery retry owned by another operation at the victim pa
   expect(await f.state.getMeta(other.owner)).not.toBeNull()
   expect(await f.state.getMeta(retryKey)).toBe(JSON.stringify(other))
   expect(f.retries.list()).toEqual([other])
+})
+
+it.each(['claim', 'journal'] as const)(
+  'leaves eviction pending behind an overlapping %s',
+  async (owner) => {
+    const f = await fixture()
+    if (owner === 'claim') {
+      await writeReconciliation(f.state, 'other', {
+        schema: 1,
+        connection: 'local',
+        generation: null,
+        revision: 'move',
+        fileId: 'other',
+        paths: [f.base.path],
+        baseline: null,
+        incoming: null,
+        artifacts: [],
+      })
+    } else {
+      await f.state.setJournal({
+        batchId: 'batch',
+        idempotencyKey: 'key',
+        startedAt: '',
+        ops: [{ op: 'move', file_id: 'other', base_version_id: 'v1', to_path: f.base.wirePath }],
+      })
+    }
+    await recoverPullEvictions(f.fs, f.state, undefined, f.retries)
+    expect(await f.state.byFileId(f.base.fileId)).toEqual(f.base)
+    expect(await f.state.getMeta(f.key)).toBe(f.raw)
+    await releaseReconciliation(f.state, 'other', 'move')
+    await f.state.setJournal(null)
+    await recoverPullEvictions(f.fs, f.state, undefined, f.retries)
+    expect(await f.state.byFileId(f.base.fileId)).toBeNull()
+  }
+)
+
+it('settles an eviction with its own restricted removal capture', async () => {
+  const f = await fixture()
+  await f.fs.writeAtomic(f.base.path, new Uint8Array([1]), f.base.mtime)
+  const peers = { reconciliationOwner: 'local', lookup: async () => ({ status: 'none' as const }) }
+  expect(
+    await captureRemoval(
+      f.fs,
+      f.state,
+      f.base,
+      async () => true,
+      undefined,
+      undefined,
+      f.base,
+      undefined,
+      undefined,
+      peers
+    )
+  ).toBe(true)
+  expect(await reconciliationById(f.state, f.base.fileId)).not.toBeNull()
+  await recoverPullEvictions(f.fs, f.state, undefined, f.retries, {}, peers)
+  expect(await f.state.byFileId(f.base.fileId)).toBeNull()
+  expect(await reconciliationById(f.state, f.base.fileId)).toBeNull()
 })

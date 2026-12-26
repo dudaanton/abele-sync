@@ -1,5 +1,10 @@
 import { pathOccupant } from './pathOccupant.js'
-import { commitRemoval } from './removalRetention.js'
+import { commitRemoval, ownsRemovalCapture } from './removalRetention.js'
+import {
+  journalRecoveryRestrictions,
+  reconciliationById,
+  reconciliationByPath,
+} from './pullReconciliation.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { replayAuthority } from './replayAuthority.js'
 import { normalisePath, validatePath } from '@abele/sync-protocol'
@@ -57,6 +62,12 @@ export async function recoverPullEvictions(
             // A different intent or baseline is not proof that this eviction settled.
             if ((await tx.getMeta?.(key)) !== raw) return
             if (await pathRefusal(client, tx, [base.path, base.wirePath])) return
+            if ((await journalRecoveryRestrictions(tx))(base.fileId, [base.path, base.wirePath]))
+              return
+            const ownClaim = await reconciliationById(tx, base.fileId)
+            if (ownClaim && !(await ownsRemovalCapture(tx, base, ownClaim.revision))) return
+            for (const claim of await reconciliationByPath(tx, base.path))
+              if (claim.fileId !== base.fileId || claim.revision !== ownClaim?.revision) return
             const entry = await pathOccupant(fs, tx, base.path, base.fileId)
             const same =
               replayAuthority(base.fileId, base, await tx.byFileId(base.fileId), entry) &&
