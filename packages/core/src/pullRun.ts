@@ -1138,6 +1138,7 @@ export class Puller {
           identity === undefined &&
           record.interruptedMove &&
           row?.path === path &&
+          row.version_id === record.incoming?.versionId &&
           record.paths[0] === path &&
           record.baseline &&
           caseKey(record.baseline.path) !== caseKey(path) &&
