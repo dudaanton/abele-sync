@@ -740,7 +740,7 @@ export class Puller {
             )
           },
         },
-        { peerAware: true }
+        { peerAware: true, keepCaptured: true }
       )
       return retained ? record.revision : null
     }, this.opts.signal)
@@ -1333,7 +1333,7 @@ export class Puller {
                 )
               },
             },
-            { peerAware: !!peers }
+            { peerAware: !!peers, keepCaptured: true }
           )
           if (!retained) return false
           this.opts.log?.(`pull: retained obsolete moved bytes from ${path}`)

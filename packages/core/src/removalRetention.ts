@@ -5,7 +5,7 @@ import {
   releaseReconciliation,
   writeReconciliation,
 } from './pullReconciliation.js'
-import { generationOf } from './pullHistory.js'
+import { generationOf, recordPull } from './pullHistory.js'
 import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import type { ConditionalFileOperation, FileInfo, FileSystem, FileVersion } from './fs.js'
 import { freshFingerprintFile } from './fs.js'
@@ -93,7 +93,7 @@ export async function prepareRemovalHeads(
   const heads = await readCurrentHeads(client, ids, head, signal, undefined, {
     skipDirectoryEffects: true,
   })
-  return { generation, decisions, heads }
+  return { generation, decisions, heads, head }
 }
 const decisionKey = (id: string) => `removal-decision:${id}`
 const pointerKey = (base: StateEntry) => `removal-source:${base.fileId}`
@@ -721,6 +721,8 @@ export async function retainRemoval(
     now?: number
     clock?: () => number
     peerAware?: boolean
+    /** The verified old object can remain private after an interrupted effect. */
+    keepCaptured?: true
     peerClaim?: true
     rollback?: RetainedRemoval['rollback']
   } = {}
@@ -767,6 +769,7 @@ export async function retainRemoval(
       phase: 'prepared',
       ...(options.decision ? { decision: options.decision } : {}),
       ...(options.peerClaim ? { peerClaim: true } : {}),
+      ...(options.keepCaptured ? { replacement: true } : {}),
       ...(options.rollback ? { rollback: options.rollback } : {}),
     }
     rows.push(row)
@@ -1386,7 +1389,19 @@ export async function recoverRemovals(
               return false
             checkCancellation(policy.signal)
             // The capture owns the old victim. A newer ledger row settles with its own tombstone.
-            if (current && same(current, base)) await tx.delete(base.path)
+            if (current && same(current, base)) {
+              await tx.delete(base.path)
+              await recordPull(
+                tx,
+                {
+                  file_id: base.fileId,
+                  version_id: base.versionId,
+                  seq: preparedHead.head,
+                },
+                true,
+                generation
+              )
+            }
             await commitRemoval(tx, base, fs)
             const eviction = `pull-evict:${base.fileId}`
             if ((await tx.getMeta?.(eviction)) === JSON.stringify(base)) {
