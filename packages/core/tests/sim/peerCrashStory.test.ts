@@ -1449,11 +1449,21 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const value = local === 'recreate' && pick([true, false]) ? 'original content' : 'person edit'
       written = bytes(value)
       let originalAlreadyCaptured = false
+      let originalAtMoveTarget = false
       const originalIdentities = new Set<string>()
       if (local === 'recreate') {
         const present = fs.snapshot()
         const previous = present.get(path)
         if (!previous && (await fs.stat(path)) === null) {
+          const raw = await ledgers[0]!.getMeta(`pull-write:${first.file_id}`)
+          const pending = raw ? decodePullIntent(raw, first.file_id) : null
+          const moved = pending ? present.get(pending.target) : undefined
+          originalAtMoveTarget =
+            pending?.from === path &&
+            pending.base?.versionId === first.version_id &&
+            moved !== undefined &&
+            moved.length === pending.size &&
+            (await sha256(moved)) === pending.sha
           for (const capture of await retentionSnapshot(fs)) {
             if (
               capture.path === path &&
@@ -1517,6 +1527,9 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       restoredBase =
         local === 'recreate' &&
         !originalAlreadyCaptured &&
+        !originalAtMoveTarget &&
+        (trackedBefore === null ||
+          (trackedBefore.sha === first.sha && trackedBefore.size === first.size)) &&
         !provenReplacement &&
         (trackedBefore !== null ||
           recreationBefore?.sha != null ||
