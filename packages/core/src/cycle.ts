@@ -355,13 +355,17 @@ export class SyncCycle {
       if (retryPaths.length) await client.retryRefusedDirectories?.(retryPaths)
       await fs.recoverConditionalFiles?.()
       const goneCopies = await recoverCopyMoves(fs, state, this.retries, log, again, recoveryPeers)
+      // These recovery passes can retire each other's keys. They do not allocate
+      // new pull intents, evictions or private stages in a standalone turn.
+      const standalonePullKeys = peerPort ? undefined : await state.metadataKeys?.('pull-')
       await recoverPullEvictions(
         fs,
         state,
         this.ctx.signal?.(),
         this.retries,
         client,
-        recoveryPeers
+        recoveryPeers,
+        standalonePullKeys?.filter((key) => key.startsWith('pull-evict:'))
       )
       await recoverRemovals(fs, state, {
         ...this.ctx.opts.removalRetention,
@@ -373,8 +377,11 @@ export class SyncCycle {
         signal: this.ctx.signal?.(),
       })
       const pendingFiles = await work.set(
-        await work.map((await state.metadataKeys?.('pull-write:')) ?? [], (key) =>
-          key.slice('pull-write:'.length)
+        await work.map(
+          standalonePullKeys?.filter((key) => key.startsWith('pull-write:')) ??
+            (await state.metadataKeys?.('pull-write:')) ??
+            [],
+          (key) => key.slice('pull-write:'.length)
         )
       )
       if (!state.metadataKeys)
@@ -400,7 +407,8 @@ export class SyncCycle {
         state,
         log,
         this.ctx.signal?.(),
-        !!this.ctx.opts.peerPublications
+        !!this.ctx.opts.peerPublications,
+        standalonePullKeys?.filter((key) => key.startsWith('pull-private:'))
       )
       const common = {
         peerPublications: this.ctx.opts.peerPublications,

@@ -24,9 +24,10 @@ export async function recoverPullEvictions(
   signal?: AbortSignal,
   retries?: FileRetries,
   client: Pick<EngineClient, 'pathRefusal'> = {},
-  peers?: PeerPublicationAccess
+  peers?: PeerPublicationAccess,
+  knownKeys?: string[]
 ): Promise<void> {
-  const keys = (await state.metadataKeys?.('pull-evict:')) ?? []
+  const keys = knownKeys ?? (await state.metadataKeys?.('pull-evict:')) ?? []
   const work = new ScanWork({ signal })
   if (!state.metadataKeys)
     for await (const entry of state.all()) {

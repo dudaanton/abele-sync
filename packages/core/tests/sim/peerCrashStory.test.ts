@@ -1135,7 +1135,37 @@ it.each(concurrentShards)(
   120_000
 )
 
-const reviewStart = Number(process.env.PEER_REVIEW_START ?? 1)
+it.each([true, false])(
+  'keeps standalone metadata enumeration within the released idle cycle budget (listStages=%s)',
+  async (listStages) => {
+    const clock = new SimScheduler(1)
+    const server = await simServer(clock, { memoryDatabase: true })
+    const fs = new MemoryStreamingFS(clock)
+    if (!listStages) Object.defineProperty(fs, 'listStages', { value: undefined })
+    const state = new DurableStateStore(clock)
+    const enumerate = state.metadataKeys.bind(state)
+    const enumerated: string[] = []
+    state.metadataKeys = (prefix) => {
+      enumerated.push(prefix)
+      return enumerate(prefix)
+    }
+    const engine = new SyncEngine({
+      client: new V2EngineClient(server.token, { fetch: server.fetch }),
+      fs,
+      state,
+      selective: selectiveDefaults(),
+    })
+    try {
+      await engine.sync()
+      enumerated.length = 0
+      await engine.sync()
+      expect(enumerated).toHaveLength(8)
+    } finally {
+      await engine.stop()
+      await server.close()
+    }
+  }
+)
 
 it.each(['removed for good', 'added later with a new ledger'] as const)(
   'releases an interrupted update when the peer is %s',
@@ -1150,6 +1180,8 @@ it.each(['removed for good', 'added later with a new ledger'] as const)(
   },
   120_000
 )
+
+const reviewStart = Number(process.env.PEER_REVIEW_START ?? 1)
 const reviewCount = Number(process.env.PEER_REVIEW_COUNT ?? 4)
 const reviewShardSize = Number(process.env.PEER_REVIEW_SHARD_SIZE ?? (reviewCount <= 4 ? 1 : 20))
 const reviewShards = Array.from(

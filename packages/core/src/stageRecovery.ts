@@ -82,11 +82,12 @@ export async function recoverOrphanStages(
   state: StateStore,
   log?: (line: string) => void,
   signal?: AbortSignal,
-  shared = false
+  shared = false,
+  privateKeys?: readonly string[]
 ): Promise<void> {
   // These IDs belong to this ledger. Once a stage acquires an intent, the
   // installation transaction removes its private marker.
-  for (const key of (await state.metadataKeys?.('pull-private:')) ?? []) {
+  for (const key of privateKeys ?? (await state.metadataKeys?.('pull-private:')) ?? []) {
     checkCancellation(signal)
     const raw = await state.getMeta?.(key)
     if (raw !== '1' && (!raw || !(await retainRecreatedStageBase(fs, state, raw)))) continue
