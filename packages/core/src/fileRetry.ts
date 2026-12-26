@@ -234,12 +234,24 @@ export class FileRetries {
   ready(path: string, phase?: RetryPhase, attempt?: string): boolean {
     return !this.heldForCopy(path) && this.due(path, phase, attempt)
   }
+  readyForDeparture(path: string, fileId: string): boolean {
+    return !this.heldForCopy(path) && this.due(path, 'departure', undefined, `pull-write:${fileId}`)
+  }
   /** Whether no failure keeps the path waiting. */
-  private due(path: string, phase?: RetryPhase, attempt?: string): boolean {
+  private due(
+    path: string,
+    phase?: RetryPhase,
+    attempt?: string,
+    supersededOwner?: string
+  ): boolean {
     const target = path
     for (;;) {
       const row = this.rows.get(path)
       const otherDirection =
+        (supersededOwner !== undefined &&
+          path === target &&
+          row?.phase === 'recovery' &&
+          row.owner === supersededOwner) ||
         (row?.phase === 'departure' && phase !== 'departure') ||
         (row?.phase === 'push' &&
           !row.local &&

@@ -230,7 +230,7 @@ export async function dispatchDepartures(
       const row = decodeDeparture(raw)
       if (!row.pending || row.event.cursor !== sequence)
         throw new Error('invalid departure obligation')
-      if (retries && !retries.ready(row.event.path, 'departure')) break
+      if (retries && !retries.readyForDeparture(row.event.path, row.event.file_id)) break
       obligations.push(row)
     }
   const cohort = withTurn ? undefined : await client.prepareDepartureCohort?.(obligations, signal)
@@ -246,7 +246,7 @@ export async function dispatchDepartures(
       const row = decodeDeparture(raw)
       if (!row.pending || row.event.cursor !== sequence)
         throw new Error('invalid departure obligation')
-      if (retries && !retries.ready(row.event.path, 'departure')) return
+      if (retries && !retries.readyForDeparture(row.event.path, row.event.file_id)) return
       const member = await state.getMeta?.(membershipKey(row.event.file_id))
       if (member) {
         const proof = decodeMembership(member)

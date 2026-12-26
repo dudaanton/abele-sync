@@ -1897,8 +1897,15 @@ export class Puller {
             row.event.cursor,
             row.generation
           )
-        )
+        ) {
           revoked = true
+          await this.opts.retries?.succeeded(
+            row.event.path,
+            'recovery',
+            tx,
+            `pull-write:${row.event.file_id}`
+          )
+        }
       }
     )
     if (revoked) {
