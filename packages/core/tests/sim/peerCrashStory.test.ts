@@ -1587,6 +1587,20 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         restoredHolds,
         recreationBefore,
         networkInsideTurn,
+        ledgers: await Promise.all(
+          ledgers.map(async (state) => {
+            const rows = []
+            for await (const row of state.all()) rows.push(row)
+            return {
+              rows,
+              claims: await Promise.all(
+                (await state.metadataKeys('reconciliation:v1:file:')).map((key) =>
+                  state.getMeta(key)
+                )
+              ),
+            }
+          })
+        ),
         disk: await fs.traceSnapshot(),
       }),
       { cause }
@@ -1601,6 +1615,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it(
+  'preserves an edited case alias before following the server spelling (seed 946)',
+  () => recoveryMutationStory(946),
+  120_000
+)
 it(
   'follows a move out of an excluded directory after an interrupted move (seed 205)',
   () => recoveryMutationStory(205),

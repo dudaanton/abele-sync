@@ -473,7 +473,7 @@ export class Puller {
     await this.placer.pending.flushCleanup()
   }
 
-  /** Feed evidence can explain a missing source even without a local write intent. */
+  /** Feed evidence can explain a missing source or a case alias without a local intent. */
   private async reserveDisplacedSource(change: ChangeItem): Promise<boolean> {
     const peers = this.opts.peerPublications
     if (
@@ -491,27 +491,34 @@ export class Puller {
       () =>
         transact(this.state, async (tx) => {
           const base = await tx.byFileId(id)
+          const source = base?.path ?? change.prev_path
+          const aliases =
+            source !== null &&
+            source !== target &&
+            this.fs.pathKey !== undefined &&
+            this.fs.pathKey(source) === this.fs.pathKey(target)
           if (
-            !base ||
-            base.wirePath === target ||
+            source === null ||
+            (!base && (change.op !== 'move' || !aliases)) ||
+            base?.wirePath === target ||
             (await generationOf(tx)) !== generation ||
             (await olderPull(tx, change, base)) ||
             (await tx.getJournal()) ||
             (await tx.getMeta?.(`pull-write:${id}`)) != null ||
             (await reconciliationById(tx, id)) ||
             this.defers(target) ||
-            this.defers(base.wirePath) ||
+            this.defers(base?.wirePath ?? source) ||
             this.opts.filter.excluded(target, size) ||
-            this.opts.filter.excluded(base.wirePath, base.size) ||
+            this.opts.filter.excluded(base?.wirePath ?? source, base?.size ?? size) ||
             hostPathRefusal(this.fs, target) ||
             (await placementRefusal(this.client, tx, change, base))
           )
             return null
-          for (const path of [base.path, target])
+          for (const path of [source, target])
             if ((await reconciliationByPath(tx, path)).length) return null
           if (
             !(await peerPullAllowed(peers, tx, change, base)) ||
-            (await this.fs.stat(base.path)) !== null ||
+            (!aliases && (await this.fs.stat(source)) !== null) ||
             (await this.fs.stat(target)) === null
           )
             return null
@@ -523,7 +530,7 @@ export class Puller {
             generation,
             revision,
             fileId: id,
-            paths: [target, base.path],
+            paths: [target, source],
             interruptedMove: true,
             baseline: base,
             incoming: { versionId: change.version_id, sha, size },
