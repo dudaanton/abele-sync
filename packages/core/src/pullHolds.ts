@@ -68,8 +68,9 @@ export class PullHolds {
     private readonly key = pullHoldKey
   ) {}
 
-  async load(): Promise<void> {
-    this.generation = (await this.state.getMeta?.(GENERATION_KEY)) ?? null
+  async load(generation?: string | null): Promise<void> {
+    this.generation =
+      generation === undefined ? ((await this.state.getMeta?.(GENERATION_KEY)) ?? null) : generation
     const raw = JSON.parse((await this.state.getMeta?.(this.progressKey)) ?? 'null') as
       Header | LegacyHeader | null
     if (raw === null || raw.generation !== this.generation) return

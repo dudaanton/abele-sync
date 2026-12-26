@@ -106,6 +106,7 @@ export interface ScanResult {
 
 export interface ScanOptions extends ScanScheduling {
   recoveryPaths?: ReadonlySet<string>
+  hintEpoch?: string
   retries?: import('./fileRetry.js').FileRetries
   signal?: AbortSignal
   /** Durable scan hints only; uploads and pull writes still verify their actual bytes. */
@@ -465,7 +466,7 @@ export async function scan(
   const work = new ScanWork(opts)
   checkCancellation(opts.signal)
   const hash = opts.hash ?? sha256
-  const hintEpoch = opts.persistHints ? await scanHintEpoch(state) : ''
+  const hintEpoch = opts.persistHints ? (opts.hintEpoch ?? (await scanHintEpoch(state))) : ''
   const skipped: SkippedPath[] = []
   const skip = (path: string, reason: string): void => {
     skipped.push({ path, reason })

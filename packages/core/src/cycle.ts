@@ -520,6 +520,12 @@ export class SyncCycle {
     }
     await this.scanWork(() =>
       refreshLocalPaths(scanningFs, state, {
+        noPullIntents:
+          !peerPort &&
+          noStartupIntents &&
+          earlyPull?.applied === 0 &&
+          earlyPull.held.length === 0 &&
+          !earlyPull.deferred,
         absentIntents:
           earlyPull?.applied === 0 && earlyPull.held.length === 0 && !earlyPull.deferred
             ? absentIntents
@@ -711,6 +717,12 @@ export class SyncCycle {
       ('file_id' in op && waiting.has(op.file_id) && !confirmed.has(op.file_id)) ||
       client.pathRefusal?.(path) !== undefined ||
       !this.retries.ready(path, 'push', retryAttempt(op))
+    const quietInspection =
+      quietStandalonePull &&
+      replayed === null &&
+      !releasedStaged &&
+      !reconciling &&
+      (!reconciliation || reconciliation.phase === 'complete')
     const {
       filter: currentFilter,
       peers,
@@ -723,13 +735,7 @@ export class SyncCycle {
         this.scanFilter,
         scheduling,
         pendingCaptures,
-        quietStandalonePull &&
-          replayed === null &&
-          !releasedStaged &&
-          !reconciling &&
-          (!reconciliation || reconciliation.phase === 'complete')
-          ? inspection.protectedPaths
-          : undefined
+        quietInspection ? inspection.protectedPaths : undefined
       )
     )
     if (peers?.changed) invalidateInventory()
@@ -740,6 +746,7 @@ export class SyncCycle {
     const found = await this.scanWork(() =>
       scan(scanningFs, state, currentFilter, {
         recoveryPaths: peerPort ? undefined : protectedPaths,
+        hintEpoch: quietInspection ? inspection.hintEpoch : undefined,
         yieldTask: this.ctx.opts.yieldTask,
         retries: this.retries,
         signal: this.ctx.signal?.(),

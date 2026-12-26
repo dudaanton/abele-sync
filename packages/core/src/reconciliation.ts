@@ -558,6 +558,7 @@ export async function reconciliationScan(
   reconciliation: ReconciliationState | null
   basis: StateStore
   fencedMoves: Journal[]
+  hintEpoch?: string
 }> {
   const scheduling = { signal, yieldTask }
   const work = new ScanWork(scheduling)
@@ -758,6 +759,7 @@ export async function reconciliationScan(
     reconciliation.reason += `; local restore evidence: ${reason}`
   active = reconciliation !== null && reconciliation.phase !== 'complete'
   let found: ScanResult
+  let hintEpoch: string | undefined
   if (reconciliation?.phase === 'requested') {
     found = await scan(fs, basis, filter, {
       retries,
@@ -803,7 +805,7 @@ export async function reconciliationScan(
       revalidate: journal !== null || (await state.getJournal()) !== null ? 0 : 16,
       ...scheduling,
     })
-    const epoch = await scanHintEpoch(state)
+    const epoch = (hintEpoch = await scanHintEpoch(state))
     for (const [path, info] of files) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
@@ -897,5 +899,5 @@ export async function reconciliationScan(
       if (raw) fencedMoves.push(JSON.parse(raw) as Journal)
     }
   }
-  return { found, reconciliation, basis, fencedMoves }
+  return { found, reconciliation, basis, fencedMoves, hintEpoch }
 }

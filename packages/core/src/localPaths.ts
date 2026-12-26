@@ -50,7 +50,7 @@ export function wirePath(local: string): string {
 export async function refreshLocalPaths(
   fs: FileSystem,
   state: StateStore,
-  opts: ScanScheduling & { absentIntents?: ReadonlySet<string> } = {}
+  opts: ScanScheduling & { absentIntents?: ReadonlySet<string>; noPullIntents?: boolean } = {}
 ): Promise<void> {
   const work = new ScanWork(opts)
   const inventory = await LocalPaths.read(fs, state, opts)
@@ -84,7 +84,7 @@ export async function refreshLocalPaths(
       })
     })()
   }
-  if (state.getMetaMany && !opts.absentIntents) {
+  if (state.getMetaMany && !opts.absentIntents && !opts.noPullIntents) {
     let batch: StateEntry[] = []
     const flush = async () => {
       if (!batch.length) return
@@ -112,7 +112,7 @@ export async function refreshLocalPaths(
     if (pause) await pause
     const changed = refresh(
       entry,
-      opts.absentIntents?.has(entry.fileId)
+      opts.noPullIntents || opts.absentIntents?.has(entry.fileId)
         ? undefined
         : await state.getMeta?.(`pull-write:${entry.fileId}`)
     )

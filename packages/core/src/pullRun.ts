@@ -401,8 +401,9 @@ export class Puller {
     this.reached = this.report.cursor
     this.recoveryOwners = await currentHeadOwners(this.state)
     this.inventoryComplete = this.report.cursor > 0
-    await this.holds.load()
-    await this.refused.load()
+    const generation = await generationOf(this.state)
+    await this.holds.load(generation)
+    await this.refused.load(generation)
     const durable = this.holds.header
     if (durable !== null) {
       this.heldHead = durable.head

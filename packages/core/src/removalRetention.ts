@@ -68,18 +68,20 @@ interface Decision {
 export async function prepareRemovalHeads(
   state: StateStore,
   client: CurrentHeadClient,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  decisionKeys?: readonly string[]
 ) {
-  const generation = await generationOf(state)
   const decisions = new Map<string, string>()
   const ids = new Set<string>()
-  const keys = new Set((await state.metadataKeys?.('removal-decision:')) ?? [])
+  const keys = new Set(decisionKeys ?? (await state.metadataKeys?.('removal-decision:')) ?? [])
   if (!state.metadataKeys && state.getMeta)
     for await (const base of state.all()) {
       checkCancellation(signal)
       const owner = await state.getMeta(pointerKey(base))
       if (owner) keys.add(decisionKey(owner))
     }
+  if (!keys.size) return undefined
+  const generation = await generationOf(state)
   for (const key of keys) {
     checkCancellation(signal)
     const raw = await state.getMeta?.(key)
@@ -1141,10 +1143,15 @@ export async function recoverRemovals(
   onlyPath?: string | ReadonlySet<string>
 ): Promise<void> {
   fs = stoppableFileEffects(fs, () => policy.signal)
+  // Standalone preparation and recovery run in the same engine turn.
+  const decisionKeys =
+    policy.currentHead && !policy.preparedHead && !policy.peerPublications
+      ? await state?.metadataKeys?.('removal-decision:')
+      : undefined
   const preparedHead =
     policy.preparedHead ??
     (state && policy.currentHead
-      ? await prepareRemovalHeads(state, policy.currentHead, policy.signal)
+      ? await prepareRemovalHeads(state, policy.currentHead, policy.signal, decisionKeys)
       : undefined)
   await exclusive(async () => {
     checkCancellation(policy.signal)
@@ -1162,7 +1169,9 @@ export async function recoverRemovals(
       throw new EngineError('protocol', 'invalid retention byte limit')
     // A crash can leave the durable claim before any filesystem allocation.
     // No summary owner means no victim was transferred into this namespace.
-    const allocations = await work.set((await state?.metadataKeys?.('removal-decision:')) ?? [])
+    const allocations = await work.set(
+      decisionKeys ?? (await state?.metadataKeys?.('removal-decision:')) ?? []
+    )
     if (state?.getMeta && !state.metadataKeys)
       for await (const base of state.all()) {
         await work.step()
