@@ -1,4 +1,5 @@
 import {
+  journalRecoveryRestrictions,
   reconciliationByPath,
   releaseReconciliation,
   writeReconciliation,
@@ -1177,6 +1178,7 @@ export async function recoverRemovals(
       { raw: string | null; decision: Decision | null; ephemeral: boolean }
     >()
     const owner = policy.peerPublications ? await state?.getMeta?.(captureOwnerKey) : null
+    const journalBlocks = state && (await journalRecoveryRestrictions(state))
     for (const row of rows) {
       const pause = work.step()
       if (pause) await pause
@@ -1200,7 +1202,8 @@ export async function recoverRemovals(
         state &&
         !decision?.committed &&
         (row.phase === 'held' || row.phase === 'prepared') &&
-        !(await pathAvailable(state, row.path))
+        (journalBlocks?.(decision?.base.fileId, [row.path]) ||
+          !(await pathAvailable(state, row.path)))
       )
         continue
       const rolledBack = row.rollback && row.rollback.owner === owner ? row.rollback.base : null
@@ -1245,7 +1248,8 @@ export async function recoverRemovals(
               (await tx.getMeta?.(row.decision!)) !== raw ||
               (await tx.getMeta?.(pointerKey(base))) !== row.id ||
               (await generationOf(tx)) !== generation ||
-              !(await pathAvailable(tx, row.path))
+              !(await pathAvailable(tx, row.path)) ||
+              (await journalRecoveryRestrictions(tx))(base.fileId, [row.path])
             )
               return false
             checkCancellation(policy.signal)
@@ -1282,6 +1286,7 @@ export async function recoverRemovals(
             row,
             state
               ? async (path) =>
+                  !journalBlocks?.(decision?.base.fileId, [path]) &&
                   (await pathAvailable(state, path)) &&
                   (await peerOwnershipAllowed(
                     policy.peerPublications,

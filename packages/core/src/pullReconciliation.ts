@@ -1,5 +1,36 @@
 import { caseKey } from '@abele/sync-protocol'
 import type { StateEntry, StateStore } from './state.js'
+import { ScanWork, scanScheduling } from './scanWork.js'
+
+/** Names an uncertain commit can still publish when its result is replayed. */
+export async function journalRecoveryRestrictions(state: StateStore) {
+  const journal = await state.getJournal()
+  const ids = new Set<string>()
+  const paths = new Set<string>()
+  if (journal && journal.commitAttempted !== false) {
+    const work = new ScanWork(scanScheduling(state))
+    for (const op of journal.ops) {
+      await work.step()
+      if (op.op === 'create') {
+        paths.add(caseKey(op.path))
+        continue
+      }
+      ids.add(op.file_id)
+      const base = await state.byFileId(op.file_id)
+      if (base) paths.add(caseKey(base.path))
+      if (op.op === 'move') paths.add(caseKey(op.to_path))
+    }
+    for (const { source } of journal.conflictSources ?? []) {
+      await work.step()
+      paths.add(caseKey(source.path))
+    }
+  }
+  return (fileId: string | undefined, names: Iterable<string>): boolean => {
+    if (fileId !== undefined && ids.has(fileId)) return true
+    for (const name of names) if (paths.has(caseKey(name))) return true
+    return false
+  }
+}
 
 export interface ReconciliationRecord {
   schema: 1

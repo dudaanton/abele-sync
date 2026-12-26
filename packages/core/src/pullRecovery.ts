@@ -1,6 +1,7 @@
 import { readStaged } from './defer.js'
 import {
   currentHeadOwners,
+  journalRecoveryRestrictions,
   reconciliationById,
   reconciliationByPath,
   saveCurrentHeadOwners,
@@ -254,6 +255,7 @@ async function recoverPullWrites(
   await cleanup.recoverCleanup()
   checkCancellation(opts.signal)
   await cleanup.flushCleanup()
+  const journalBlocks = await journalRecoveryRestrictions(state)
   const placerFor = (sequenceKnown: boolean, publicationAccess = peers) =>
     new PullPlacer(
       client ?? {
@@ -335,7 +337,7 @@ async function recoverPullWrites(
             return true
         return false
       }
-      if (!intent.retiring && (await overlaps(state))) {
+      if (!intent.retiring && (journalBlocks(fileId, protectedPaths) || (await overlaps(state)))) {
         report.held.push(change)
         continue
       }
@@ -467,6 +469,7 @@ async function recoverPullWrites(
             throw new EngineError('io', 'reconciliation storage unavailable')
           if (
             (await tx.getMeta(owner)) !== raw ||
+            (await journalRecoveryRestrictions(tx))(fileId, protectedPaths) ||
             (await overlaps(tx)) ||
             (await readStaged(tx)).some((decision) => decision.file_id === fileId)
           )

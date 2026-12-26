@@ -433,3 +433,20 @@ it('waits for a competing path claim before replaying a removal', async () => {
   expect(await fs.read(base.path)).toEqual(bytes)
   expect(await state.metadataKeys('removal-decision:')).toEqual([])
 })
+
+it('keeps a captured removal private while an outstanding journal can move into its path', async () => {
+  const { fs, state, base, bytes } = await fixture()
+  expect(await captureRemoval(fs, state, base, async () => true)).toBe(true)
+  await state.setJournal({
+    batchId: 'batch',
+    idempotencyKey: 'key',
+    startedAt: '',
+    ops: [{ op: 'move', file_id: 'other', base_version_id: 'v1', to_path: base.wirePath }],
+  })
+  await recoverRemovals(fs, state)
+  expect(await fs.stat(base.path)).toBeNull()
+  expect(await state.metadataKeys('removal-decision:')).toHaveLength(1)
+  await state.setJournal(null)
+  await recoverRemovals(fs, state)
+  expect(await fs.read(base.path)).toEqual(bytes)
+})
