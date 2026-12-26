@@ -1,5 +1,6 @@
 import { decodePullIntent, matchesPendingPullInstallation } from '../../src/pullRecovery.js'
 import { retainedVictimMatches, retentionSnapshot } from '../../src/removalRetention.js'
+import { DEPARTURE_MARK, loadDepartureMarks } from '../../src/departureMarks.js'
 import {
   currentHeadOwners,
   lookupReconciliation,
@@ -1324,7 +1325,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
   const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []
   const mergedAttachments: { fileId: string; sha: string; size: number }[] = []
-  const rejectedMoves: { op: Extract<CommitOp, { op: 'move' }>; message: string }[] = []
+  const refusedMoves: { op: Extract<CommitOp, { op: 'move' }>; message: string }[] = []
   const acceptedMoves: {
     op: Extract<CommitOp, { op: 'move' }>
     receipt: Extract<CommitOpResult, { status: 'applied' }>
@@ -1410,7 +1411,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             if (local !== 'rename' || op.op !== 'move') continue
             if (result?.status === 'applied') acceptedMoves.push({ op, receipt: result })
             if (result?.status === 'rejected' && result.code === 'path_taken')
-              rejectedMoves.push({ op, message: result.message })
+              refusedMoves.push({ op, message: result.message })
           }
           return outcome
         })
@@ -1464,9 +1465,20 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             const head = await scopedRemote.manifest()
             for (const hold of holds) {
               expect(hold.fileId).toBe(reviewId)
-              expect(head.items).toContainEqual(
-                expect.objectContaining({ file_id: hold.fileId, path: hold.path })
-              )
+              expect(head.items).toContainEqual(expect.objectContaining({ file_id: hold.fileId }))
+              // A server-side rename can make a review's spelling stale.
+              // Our own acknowledged move must never be offered as a delete.
+              expect(
+                acceptedMoves.some(
+                  ({ receipt }) =>
+                    receipt.file_id === hold.fileId &&
+                    receipt.path !== hold.path &&
+                    head.items.some(
+                      (row) =>
+                        row.file_id === receipt.file_id && row.version_id === receipt.version_id
+                    )
+                )
+              ).toBe(false)
               restoredHolds.push({ fileId: hold.fileId, path: hold.path })
             }
             const decision = await engine.decideDeletes('restore', [reviewId])
@@ -1558,14 +1570,19 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     )
     const diskPath = (await fs.stat(target)) ? target : source
     let written: Uint8Array | undefined
+    let writtenIdentity: string | null = null
     let restoredBase = false
-    let interruptedCreate = false
     let undecidableMoveTarget: string | undefined
+    let stagedMoveVersion: string | undefined
     let equalTrackedReplacement = false
+    let replayedArrival = false
     let replacedInstalledCreate = false
     let replacedUnprovenMoveSource = false
-    let renamed: { path: string; version: string; sha: string | null } | undefined
+    let recreatedSeparateSource = false
+    let renamed: { path: string } | undefined
     let userDeleted = false
+    const alreadyRetained = await retentionSnapshot(fs)
+    const beforeMutation = await fs.traceSnapshot()
     if (local === 'edit' || local === 'recreate') {
       const path = local === 'recreate' ? source : diskPath
       const value = local === 'recreate' && pick([true, false]) ? 'original content' : 'person edit'
@@ -1619,6 +1636,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             moved !== undefined &&
             moved.length === pending.size &&
             (await sha256(moved)) === pending.sha
+          recreatedSeparateSource = originalAtMoveTarget && fs.pathKey(path) !== fs.pathKey(target)
           undecidableMoveTarget =
             !identity &&
             effect === 'move' &&
@@ -1631,6 +1649,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             (await sha256(moved)) === first.sha
               ? pending.target
               : undefined
+          if (undecidableMoveTarget) stagedMoveVersion = pending?.versionId
           for (const capture of await retentionSnapshot(fs)) {
             if (
               capture.path === path &&
@@ -1702,6 +1721,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       }
       if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
       else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
+      writtenIdentity = await fs.fileIdentity(path)
       const trackedBefore = await ledgers[0]!.byFileId(first.file_id)
       const recreatedIdentity = originalIdentities.size ? await fs.fileIdentity(path) : null
       const provenReplacement =
@@ -1727,6 +1747,11 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           recreationBefore?.sha != null ||
           recreationBefore?.otherName === true) &&
         (await matchesTrackedRecreation(path, written, first))
+      replayedArrival =
+        restoredBase &&
+        effect === 'create' &&
+        (exactPendingCreate ||
+          (!identity && trackedBefore === null && recreationBefore?.sha === first.sha))
       equalTrackedReplacement =
         provenReplacement &&
         (trackedBefore?.path === path ||
@@ -1734,20 +1759,14 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         trackedBefore?.sha === first.sha &&
         trackedBefore.size === first.size &&
         (await matchesTrackedRecreation(path, written, first))
-      interruptedCreate =
-        restoredBase &&
-        effect === 'create' &&
-        remoteAction === 'rename' &&
-        /^saved\.disk\.conditionalFile#/.test(cuts[0] ?? '') &&
-        recreationBefore?.sha === first.sha &&
-        trackedBefore === null
     } else if (local === 'delete' && (await fs.stat(diskPath))) {
       await fs.remove(diskPath)
       userDeleted = true
     } else if (local === 'rename' && (await fs.stat(diskPath))) {
       written = await fs.read(diskPath)
-      renamed = { path: prefix + 'Files/local.bin', version: current.version_id, sha: current.sha }
+      renamed = { path: prefix + 'Files/local.bin' }
       await fs.move(diskPath, renamed.path)
+      writtenIdentity = await fs.fileIdentity(renamed.path)
     } else if (local === 'exclude') settings.excludedFolders.push(prefix + 'Files')
 
     if (remoteAction === 'folder') await commit({ op: 'mkdir', path: prefix + 'Arrived' })
@@ -1789,22 +1808,6 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     const live = head.items
       .filter((row) => row.kind !== 'directory')
       .filter((row) => !excluded(row.path))
-    if (replacedUnprovenMoveSource && written) {
-      expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(
-        bytes('original content')
-      )
-      const replacement = live.find((row) => row.path === source && row.file_id !== first.file_id)
-      expect(replacement).toBeDefined()
-      expect(new Uint8Array(await scopedRemote.content(replacement!.file_id))).toEqual(written)
-    }
-    if (replacedInstalledCreate && written) {
-      expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(
-        bytes('original content')
-      )
-      const replacement = live.find((row) => row.path === source && row.file_id !== first.file_id)
-      expect(replacement).toBeDefined()
-      expect(new Uint8Array(await scopedRemote.content(replacement!.file_id))).toEqual(written)
-    }
     if (effect === 'create' && local === 'none' && remoteAction === 'rename') {
       expect(live.map((row) => row.file_id)).toEqual([first.file_id])
       expect(await fs.stat(source)).toBeNull()
@@ -1819,160 +1822,183 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       for await (const row of state.all()) if (!excluded(row.wirePath)) tracked.push(row.fileId)
       expect(tracked.sort()).toEqual(live.map((row) => row.file_id).sort())
       for (const row of live) {
-        expect(await state.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
+        expect(await state.byFileId(row.file_id)).toMatchObject({
+          versionId: row.version_id,
+          wirePath: row.path,
+          sha: row.sha,
+          size: row.size,
+        })
         expect(await fs.read(row.path)).toEqual(
           new Uint8Array(await scopedRemote.content(row.file_id))
         )
       }
     }
     expect(fs.stages.size).toBe(0)
+    const captures = await retentionSnapshot(fs)
+    expect(captures.filter(({ phase }) => phase !== 'committed')).toEqual([])
+    const root = await remote.manifest()
+    const files = root.items.filter((row) => row.kind !== 'directory')
+    const published = files.filter((row) => row.file_id !== first.file_id)
     const writtenSha = written && (await sha256(written))
-    const restoredRename =
-      written &&
-      renamed &&
-      renamed.sha === writtenSha &&
-      remoteAction === 'restore' &&
-      live.some((row) => row.file_id === first.file_id && row.path === renamed?.path)
-    const competingMove =
-      renamed &&
-      rejectedMoves.find(
-        ({ op, message }) =>
-          op.file_id === first.file_id &&
-          op.to_path === renamed?.path &&
-          live.some(
-            (row) =>
-              row.file_id === op.file_id && message === `the file has since moved to ${row.path}`
+    const history = new V2EngineClient(server.token, { fetch: server.fetch })
+    const originalVersions = await history.versions(first.file_id)
+    const headMatchesStage = live.some(
+      (row) => row.file_id === first.file_id && row.version_id === stagedMoveVersion
+    )
+    const uploadedWrite = []
+    for (const row of published) {
+      if (
+        alreadyRetained.some(
+          (capture) =>
+            row.path === `${capture.path}.sync-conflict-${capture.id}` &&
+            row.sha === capture.expected.sha &&
+            row.size === capture.expected.size
+        )
+      )
+        continue
+      if (row.path.includes(' (Conflicted copy ')) {
+        const observedIdentity = await fs.fileIdentity(row.path)
+        if (
+          !(headMatchesStage && row.sha === writtenSha) &&
+          beforeMutation.some(
+            (file) =>
+              file.identity === observedIdentity &&
+              file.identity !== writtenIdentity &&
+              file.sha === row.sha &&
+              file.size === row.size
           )
-      )
-    const acceptedRename =
-      written &&
-      renamed &&
-      acceptedMoves.find(
-        ({ op, receipt }) =>
-          op.file_id === first.file_id &&
-          op.to_path === renamed?.path &&
-          receipt.file_id === first.file_id &&
-          receipt.path === renamed?.path &&
-          receipt.sha !== writtenSha &&
-          live.some((row) => row.file_id === receipt.file_id && row.path === receipt.path)
-      )
-    if (written && competingMove) {
-      // The server explicitly rejected a divergent rename. Verify the
-      // bytes the person moved are still retrievable from its exact base.
-      expect(
-        new Uint8Array(await scopedRemote.content(first.file_id, competingMove.op.base_version_id))
-      ).toEqual(written)
-    } else if (written && acceptedRename) {
-      // The rename carried the current server bytes. The exact submitted
-      // base must still contain the bytes that were moved on disk.
-      expect(
-        new Uint8Array(await scopedRemote.content(first.file_id, acceptedRename.op.base_version_id))
-      ).toEqual(written)
-    } else if (written && renamed && restoredRename) {
-      // A server restore changes the live bytes. Prove the rename reached
-      // the original identity and the bytes it moved are still in history.
-      expect(new Uint8Array(await scopedRemote.content(first.file_id, renamed.version))).toEqual(
-        written
-      )
-      expect(await fs.read(renamed.path)).toEqual(
-        new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))
-      )
-    } else if (
-      written &&
-      (restoredBase ||
-        (equalTrackedReplacement &&
-          !live.some((row) => row.sha === writtenSha && row.file_id !== first.file_id)))
-    ) {
-      // Departures revoke scoped history access, even to a formerly visible version.
-      expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(written)
-      const copies = live.filter((row) => row.file_id !== first.file_id)
-      if (interruptedCreate || undecidableMoveTarget) {
-        for (const index of ledgers.keys()) await sync(index)
-        expect((await scopedRemote.manifest()).items).toEqual(head.items)
-        const expected = new Map(live.map((row) => [row.file_id, row.version_id]))
-        const recreatedAtVacatedSource =
-          undecidableMoveTarget && topology === 'standalone' && remoteAction === 'none'
-        if (recreatedAtVacatedSource) {
-          const replacement = copies.find((row) => row.path === source)
-          expect(replacement).toBeDefined()
-          expect(new Uint8Array(await scopedRemote.content(replacement!.file_id))).toEqual(written)
-        }
-        for (const state of ledgers) {
-          const tracked = new Map<string, string>()
-          for await (const row of state.all()) tracked.set(row.fileId, row.versionId)
-          expectOneExactRecoveryCopy(
-            copies,
-            {
-              path:
-                undecidableMoveTarget && !recreatedAtVacatedSource
-                  ? source.replace(
-                      /\.bin$/,
-                      ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
-                    )
-                  : source,
-              sha: first.sha,
-              size: first.size,
-            },
-            tracked.size === expected.size &&
-              [...tracked].every(([id, version]) => expected.get(id) === version),
-            (recreatedAtVacatedSource ? undefined : undecidableMoveTarget)?.replace(
-              /\.bin$/,
-              ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
+        )
+          continue
+        if (row.sha !== writtenSha) {
+          const serverVersion = originalVersions.find(
+            (version) => version.sha === row.sha && version.size === row.size
+          )
+          if (serverVersion) {
+            expect(new Uint8Array(await remote.content(row.file_id))).toEqual(
+              new Uint8Array(await remote.content(first.file_id, serverVersion.version_id))
             )
-          )
+            continue
+          }
         }
-      } else {
-        expect(copies.filter((row) => row.sha === writtenSha)).toEqual([])
       }
-      const visibleBasePaths: string[] = []
-      for (const [path, content] of fs.snapshot()) {
-        if (!path.startsWith('.abele-sync/') && (await sha256(content)) === writtenSha)
-          visibleBasePaths.push(path)
+      uploadedWrite.push(row)
+    }
+    // Each story issues at most one local write, so it can introduce at most
+    // one additional identity. A receipt replay is not a second upload.
+    expect(uploadedWrite.length).toBeLessThanOrEqual(written ? 1 : 0)
+    if (replayedArrival && live.some((row) => row.file_id === first.file_id))
+      expect(uploadedWrite).toEqual([])
+    if (written) {
+      const digest = writtenSha!
+      for (const row of uploadedWrite) {
+        expect(new Uint8Array(await remote.content(row.file_id))).toEqual(written)
       }
-      expect(visibleBasePaths.sort()).toEqual(
-        live
-          .filter((row) => row.sha === writtenSha)
-          .map((row) => row.path)
-          .sort()
-      )
-    } else if (written) {
-      const visible = [...fs.snapshot()]
-        .filter(([name]) => !name.startsWith('.abele-sync/'))
-        .map(([, content]) => content)
-      const merged = mergedAttachments.find(
-        ({ sha, size }) => sha === writtenSha && size === written.length
-      )
-      if (merged && !visible.some((content) => Buffer.from(written).equals(content))) {
-        // Standalone attachment races keep the older accepted upload in history.
-        const history = new V2EngineClient(server.token, { fetch: server.fetch })
-        const version = (await history.versions(merged.fileId)).find(
-          ({ sha, size }) => sha === writtenSha && size === written.length
+      const retained: { content: Uint8Array; identity: string | null }[] = []
+      for (const capture of captures) {
+        const stat = await fs.stat(capture.victim)
+        if (stat?.size === written.length)
+          retained.push({
+            content: await fs.read(capture.victim),
+            identity: await fs.fileIdentity(capture.victim),
+          })
+      }
+      const visible = [...fs.snapshot()].filter(([name]) => !name.startsWith('.abele-sync/'))
+      const hasBytes = (content: Uint8Array) => Buffer.from(content).equals(written)
+      const liveBytes = visible.filter(([, content]) => hasBytes(content))
+      const retainedBytes = retained.some(({ content }) => hasBytes(content))
+      const historyIds = new Set([
+        first.file_id,
+        ...files.map(({ file_id }) => file_id),
+        ...mergedAttachments.filter(({ sha }) => sha === digest).map(({ fileId }) => fileId),
+      ])
+      let inHistory = false
+      for (const id of historyIds) {
+        const versions = id === first.file_id ? originalVersions : await history.versions(id)
+        for (const version of versions) {
+          if (version.sha !== digest || version.size !== written.length) continue
+          inHistory ||= hasBytes(new Uint8Array(await remote.content(id, version.version_id)))
+          if (inHistory) break
+        }
+        if (inHistory) break
+      }
+      expect(liveBytes.length > 0 || retainedBytes || inHistory).toBe(true)
+      if (renamed && liveBytes.length === 0) {
+        // An archived body alone cannot acknowledge a local rename. Require
+        // a receipt for the requested move or a proved competing server move.
+        const accepted = acceptedMoves.find(
+          ({ op, receipt }) =>
+            op.file_id === first.file_id &&
+            op.to_path === renamed.path &&
+            receipt.file_id === first.file_id &&
+            live.some((row) => row.file_id === receipt.file_id && row.path === receipt.path)
         )
-        expect(version).toBeDefined()
-        expect(new Uint8Array(await remote.content(merged.fileId, version!.version_id))).toEqual(
-          written
+        const refused = refusedMoves.find(
+          ({ op, message }) =>
+            op.file_id === first.file_id &&
+            op.to_path === renamed.path &&
+            live.some(
+              (row) =>
+                row.file_id === op.file_id && message === `the file has since moved to ${row.path}`
+            )
         )
-      } else {
-        expectVisibleEdit(visible, written)
+        const receipt = accepted ?? refused
+        expect(receipt).toBeDefined()
         expect(
-          await Promise.all(
-            live.map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
-          )
-        ).toContainEqual(written)
+          new Uint8Array(await remote.content(first.file_id, receipt!.op.base_version_id))
+        ).toEqual(written)
+      }
+
+      // An independent write needs its own outcome. Equal bytes already in
+      // the original version are insufficient evidence of recovery.
+      const independent =
+        replacedUnprovenMoveSource ||
+        replacedInstalledCreate ||
+        (!!undecidableMoveTarget && headMatchesStage) ||
+        (!restoredBase && !equalTrackedReplacement && !renamed)
+      if (independent) {
+        const represented = files.some((row) => row.sha === digest && row.size === written.length)
+        const acceptedIntoHistory =
+          mergedAttachments.some(({ sha, size }) => sha === digest && size === written.length) &&
+          inHistory
+        const retainedWrite = retained.some(
+          ({ content, identity: object }) =>
+            hasBytes(content) && (digest !== first.sha || object === writtenIdentity)
+        )
+        expect(represented || retainedWrite || acceptedIntoHistory).toBe(true)
+      }
+      if (recreatedSeparateSource) {
+        expect(uploadedWrite).toContainEqual(
+          expect.objectContaining({ sha: digest, size: written.length })
+        )
       }
       if (
-        local === 'recreate' &&
-        effect === 'move' &&
-        (recreationBefore?.sha === null || recreationBefore?.otherName) &&
-        !live.some((row) => row.path === source && row.file_id === first.file_id)
+        replacedUnprovenMoveSource ||
+        (undecidableMoveTarget &&
+          !retainedBytes &&
+          topology === 'standalone' &&
+          live.some((row) => row.file_id === first.file_id && row.version_id === stagedMoveVersion))
       ) {
-        expect(
-          await Promise.all(
-            live
-              .filter((row) => row.file_id !== first.file_id)
-              .map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
-          )
-        ).toContainEqual(written)
+        expect(uploadedWrite).toContainEqual(expect.objectContaining({ path: source, sha: digest }))
+      }
+      if (
+        renamed &&
+        !retainedBytes &&
+        uploadedWrite.length &&
+        !live.some((row) => row.file_id === first.file_id && row.path === renamed.path)
+      ) {
+        expect(uploadedWrite).toContainEqual(expect.objectContaining({ path: renamed.path }))
+      }
+      // A file outside the share may still occupy a departed name locally.
+      // It cannot count as a second upload or as proof of the local write.
+      const departed = new Set<string>()
+      for (const state of ledgers) await loadDepartureMarks(state, DEPARTURE_MARK, departed)
+      for (const [path, content] of visible) {
+        if (excluded(path) || live.some((row) => fs.pathKey(path) === fs.pathKey(row.path)))
+          continue
+        const remoteHead = files.find((row) => row.file_id === first.file_id)
+        expect(remoteHead && !live.some((row) => row.file_id === first.file_id)).toBeTruthy()
+        expect([...departed].some((name) => fs.pathKey(name) === fs.pathKey(path))).toBe(true)
+        expect(await sha256(content)).toBe(first.sha)
       }
     }
     if (expectRestore) expect(restoredHolds).not.toHaveLength(0)
@@ -2408,6 +2434,18 @@ it(
   () => recoveryMutationStory(565),
   120_000
 )
+it('settles an absent head with a captured source and a pending move claim', () =>
+  recoveryMutationStory(13639))
+it('accounts for a retained recreation and a departed baseline at separate names', () =>
+  recoveryMutationStory(13492))
+it('accounts for an equal-byte recreation recovered in retention', () =>
+  recoveryMutationStory(13376))
+it('publishes one recreation beside a pending move with no file identity', () =>
+  recoveryMutationStory(13247))
+it('accounts for an equal-byte recreation uploaded after an interrupted arrival', () =>
+  recoveryMutationStory(13098))
+it('restores a held identity after the server changes its spelling', () =>
+  recoveryMutationStory(13083))
 it('keeps the recreated source at its name after an interrupted staged move', () =>
   recoveryMutationStory(12571))
 it('keeps the replacement when a peer deletes the installed original', () =>
