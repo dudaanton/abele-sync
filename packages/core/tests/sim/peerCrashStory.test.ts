@@ -1519,6 +1519,11 @@ it(
   () => recoveryMutationStory(59),
   120_000
 )
+it(
+  'retires an excluded case-only move before applying a remote deletion (seed 66)',
+  () => recoveryMutationStory(66),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

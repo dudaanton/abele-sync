@@ -347,12 +347,15 @@ async function recoverPullWrites(
         continue
       }
       if (opts.filter?.excluded(intent.wirePath, intent.size!)) {
-        // An excluded create owns no source to recover. Abandon its private
-        // download unless the host still owns a deferred decision.
+        // With every public path excluded, this intent cannot authorize any
+        // placement. Retire its private artifacts while leaving public bytes.
+        const excluded = opts.filter.excluded.bind(opts.filter)
         if (
-          !entry &&
-          !intent.base &&
-          intent.from === null &&
+          excluded(normalisePath(intent.target), intent.size!) &&
+          (!entry || excluded(entry.wirePath, entry.size)) &&
+          (!intent.base || excluded(intent.base.wirePath, intent.base.size)) &&
+          (intent.from === null ||
+            excluded(normalisePath(intent.from), intent.base?.size ?? intent.size!)) &&
           !intent.rollback &&
           intent.heldOrder === undefined &&
           !(await readStaged(state)).some((decision) => decision.file_id === fileId)
