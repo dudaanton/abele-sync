@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { FileRetries } from '../../src/fileRetry.js'
+import { retentionSnapshot } from '../../src/removalRetention.js'
 import { MAX_CHUNK_BYTES } from '../../src/streaming.js'
 import { acceptanceFixture } from './fixture.js'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
@@ -110,6 +111,9 @@ it('captures a second departure after the same bytes return to the share', async
     await s.b.sync('shared')
     expect(await s.b.fs.stat(path)).toBeNull()
     expect((await s.owner.manifest()).items.filter((row) => row.path === path)).toEqual([])
+    const captures = (await retentionSnapshot(s.b.fs)).filter((row) => row.path === path)
+    expect(captures.map((row) => row.phase)).toEqual(['committed', 'committed'])
+    for (const capture of captures) expect(await s.b.text(capture.victim)).toBe('same bytes\n')
   } finally {
     await s.f.close()
   }
