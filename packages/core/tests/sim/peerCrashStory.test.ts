@@ -1865,6 +1865,11 @@ it(
   () => recoveryMutationStory(2287),
   120_000
 )
+it(
+  'restores a pending remote case rename after both spellings disappear',
+  () => recoveryMutationStory(2205),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

@@ -519,12 +519,30 @@ export class Puller {
             return null
           for (const path of [source, target])
             if ((await reconciliationByPath(tx, path)).length) return null
-          if (
-            !(await peerPullAllowed(peers, tx, change, base)) ||
-            (!aliases && (await this.fs.stat(source)) !== null) ||
-            (await this.fs.stat(target)) === null
-          )
-            return null
+          if (!(await peerPullAllowed(peers, tx, change, base))) return null
+          const sourcePresent = !aliases && (await this.fs.stat(source)) !== null
+          if (sourcePresent) return null
+          if ((await this.fs.stat(target)) === null) {
+            if (
+              !base ||
+              !aliases ||
+              change.op !== 'move' ||
+              change.prev_path !== base.wirePath ||
+              this.isNoted(change, base)
+            )
+              return null
+            if (
+              planRecovery({
+                evidence: 'pending',
+                scope: 'included',
+                head: 'live',
+                source: { kind: 'absent' },
+                target: { kind: 'absent' },
+                absenceExplained: true,
+              }) !== 'restore head'
+            )
+              return null
+          }
           this.assertClaim()
           const revision = crypto.randomUUID()
           await writeReconciliation(tx, id, {
