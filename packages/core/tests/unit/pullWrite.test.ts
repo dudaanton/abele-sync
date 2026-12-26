@@ -206,6 +206,25 @@ it('publishes the namespace restriction in the same commit as the intent', async
   expect(state.metadataKeys('')).toEqual([])
 })
 
+it('clears the intent and its restriction together after the last peer is removed', async () => {
+  const state = new MeasuredState()
+  await new PendingPullWrites(state).prepare(
+    change,
+    base,
+    'new.md',
+    base.path,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    'connection'
+  )
+
+  await new PendingPullWrites(state).clear(base.fileId)
+
+  expect(state.metadataKeys('')).toEqual([])
+})
+
 it('refuses protected preparation when durable metadata is unavailable', async () => {
   const store = new MemoryStateStore()
   Object.defineProperty(store, 'setMeta', { value: undefined })

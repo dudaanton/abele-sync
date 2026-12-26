@@ -540,14 +540,15 @@ export class PendingPullWrites {
 
   async clear(fileId: string, restricted = false): Promise<void> {
     if (await this.refused(fileId)) return
-    if (restricted || (await this.read(fileId, true))?.compatibilityHandoff) {
+    const pending = restricted ? undefined : await this.read(fileId, true)
+    if (restricted || pending?.restriction || pending?.compatibilityHandoff) {
       await transact(this.state, async (tx) => {
         const image = await new PendingPullWrites(
           tx,
           this.fs,
           this.sequenceKnown,
           this.client
-        ).read(fileId)
+        ).read(fileId, true)
         if (image?.restriction) await releaseReconciliation(tx, fileId, image.restriction)
         await this.retireCompatibilityHandoff(tx, fileId)
         await tx.setMeta?.(keyFor(fileId), null)
