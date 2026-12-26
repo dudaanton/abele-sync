@@ -1161,26 +1161,6 @@ export class V2EngineClient implements EngineClient {
         }
       }
 
-      // If the ledger predates a case-only move, the two spellings can
-      // resolve to the same replacement. A matching hash cannot settle ownership.
-      if (
-        base.wirePath !== event.path &&
-        caseKey(base.wirePath) === caseKey(event.path) &&
-        (await fs.fileIdentity?.(base.path)) == null &&
-        (await fs.stat(base.path)) &&
-        !(await moveToCopy(
-          this,
-          fs,
-          { excluded: (path) => this.departureExcluded(path) },
-          { path: base.path, label: 'local ', content: base },
-          undefined,
-          async (path) =>
-            (await allowed(state)) &&
-            !(await pathOccupant(fs, state, path, base.fileId)) &&
-            (await peerOwnershipAllowed(peers, state, [{ path }], { row: null }))
-        ))
-      )
-        return false as const
       await transact(state, async (tx) => {
         if (!(await allowed(tx))) throw new EngineError('conflict', 'departure source changed')
         await tx.setMeta!(`pull-base:${base.path}`, JSON.stringify({ base }))

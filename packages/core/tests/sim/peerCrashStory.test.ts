@@ -1841,7 +1841,7 @@ it(
   120_000
 )
 it(
-  'preserves a case-only replacement before departure (seed 12)',
+  'retires matching bytes at the shared spelling of a departing move (seed 12)',
   () => recoveryMutationStory(12),
   120_000
 )
