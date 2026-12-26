@@ -790,7 +790,7 @@ async function recoverPullWrites(
         if (
           unverifiableIntentImage === undefined &&
           (intent.stageId ||
-            (!peers &&
+            ((!peers || peerOwnsDestination) &&
               !opts.omitLegacyMoveGuard &&
               intent.format === undefined &&
               intent.from !== null))
