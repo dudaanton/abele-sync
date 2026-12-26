@@ -497,9 +497,11 @@ export async function peerOwnershipAllowed(
       const current = row?.fileId === id ? row : await state.byFileId(id)
       if (await olderPull(state, { file_id: id, seq: proof.seq }, current)) continue
     }
-    if (row?.fileId !== id || row.path !== proof.entry.path) return false
+    if (row?.fileId !== id) return false
     if (base?.version !== undefined && row.versionId !== base.version) return false
-    if (row.versionId === proof.entry.versionId) continue
+    if (row.path === proof.entry.path && row.versionId === proof.entry.versionId) continue
+    // An older publication of this identity can still resolve through a
+    // physical alias. The ledger's newer version and feed sequence supersede it.
     if (!(await olderPull(state, { file_id: id, seq: proof.seq }, row))) return false
   }
   return true
