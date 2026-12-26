@@ -1788,6 +1788,19 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
   }
 }
 
+// BUG: A recreated local edit remains visible but is never published after departure.
+it.fails.each([5256, 5611])(
+  "publishes the independent edit after a scoped departure (seed %i)",
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
+// BUG: An interrupted case rename stays held after a confirmed local delete.
+it.fails(
+  "settles the remote update after a confirmed delete at a case alias (seed 5090)",
+  () => recoveryMutationStory(5090),
+  120_000
+)
+
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
