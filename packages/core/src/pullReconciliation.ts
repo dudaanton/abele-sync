@@ -309,7 +309,7 @@ export async function transferGenerationRestrictions(tx: StateStore, ids: Iterab
 
 type RecoveryName =
   | { kind: 'unobserved' | 'unreadable' | 'absent' }
-  | { kind: 'present'; ownership: 'baseline' | 'installation' | 'independent' }
+  | { kind: 'present'; ownership: 'baseline' | 'installation' | 'independent' | 'unverified' }
 
 /** Classify a stable observed object before deciding which bytes may be moved. */
 export function recoveryObjectOwnership(facts: {
@@ -346,7 +346,14 @@ export function planRecovery(facts: RecoveryFacts) {
   if (head === 'unknown' || head === 'changing' || names === 'unresolved') return 'retry'
 
   const observed = victim ? [source, target, victim] : [source, target]
-  if (observed.some((name) => name.kind === 'unobserved' || name.kind === 'unreadable'))
+  if (
+    observed.some(
+      (name) =>
+        name.kind === 'unobserved' ||
+        name.kind === 'unreadable' ||
+        (name.kind === 'present' && name.ownership === 'unverified')
+    )
+  )
     return 'retry'
   if (observed.some((name) => name.kind === 'present' && name.ownership === 'independent'))
     return 'preserve'

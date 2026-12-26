@@ -2,6 +2,8 @@ import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
 import { MANIFEST_PAGE, readCurrentHeads } from './currentHeadInventory.js'
 import {
   currentHeadOwners,
+  planRecovery,
+  type RecoveryFacts,
   reconciliationById,
   reconciliationByPath,
   recoveryObjectOwnership,
@@ -898,9 +900,9 @@ export class Puller {
         held.change.seq <= head
       ) {
         if (await this.preserveRecoveryEdits(id, null, generation)) changes.push(held.change)
-      } else if (entry && (await this.fs.stat(entry.path)) === null)
-        changes.push(goneFrom(entry, head))
-      else if (!entry) {
+      } else if (entry && (await this.fs.stat(entry.path)) === null) {
+        if (await this.accountForMissingHead(entry, generation)) changes.push(goneFrom(entry, head))
+      } else if (!entry) {
         if (!(await this.preserveRecoveryEdits(id, null, generation))) continue
         const held = this.holds.records.get(id)
         if (held && held.change.seq <= head) {
@@ -961,6 +963,39 @@ export class Puller {
       this.currentHeadPlacement = false
       this.validatePreparedHead = undefined
     }
+  }
+
+  private async accountForMissingHead(entry: StateEntry, generation: string | null) {
+    const id = entry.fileId
+    const revision = this.recoveryOwners.get(id)
+    if (!revision) return true
+    if (!(await this.preserveRecoveryEdits(id, null, generation))) return false
+    const record = await reconciliationById(this.state, id)
+    if (record?.revision !== revision || (await generationOf(this.state)) !== generation)
+      return false
+    const source = (await this.fs.stat(entry.path))
+      ? ({ kind: 'present', ownership: 'unverified' } as const)
+      : ({ kind: 'absent' } as const)
+    let target: RecoveryFacts['target'] = { kind: 'absent' }
+    for (const path of record.paths) {
+      if (path === entry.path || record.preservedCopies?.includes(path)) continue
+      const observed = await this.fs.stat(path)
+      if (!observed || this.opts.filter.excluded(path.normalize('NFC'), observed.size)) continue
+      const occupant = await this.state.get(path)
+      if (!occupant || occupant.fileId === id) {
+        target = { kind: 'present', ownership: 'unverified' }
+        break
+      }
+    }
+    return (
+      planRecovery({
+        evidence: 'pending',
+        scope: 'included',
+        head: 'absent',
+        source,
+        target,
+      }) === 'retire private work'
+    )
   }
 
   /** Preserve distinct bytes under the same restriction that protects the move. */

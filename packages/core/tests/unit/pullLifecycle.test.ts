@@ -990,3 +990,41 @@ it('keeps recovery pending when the scoped head advances during a streamed downl
     status: 'unresolved',
   })
 })
+
+it('preserves an edited move destination before retiring an absent head without a tombstone', async () => {
+  const f = await fixture()
+  const original = {
+    fileId: f.change.file_id,
+    versionId: 'old',
+    path: 'old.bin',
+    wirePath: 'old.bin',
+    sha: await sha256(new Uint8Array([1])),
+    size: 1,
+    mtime: 1,
+  }
+  await f.state.put(original)
+  await f.state.setCursor(2)
+  await f.fs.writeAtomic(f.change.path, f.bytes, 2)
+  await seedCurrentHeadHandoff(f.state, { [original.fileId]: f.change.path }, true)
+  const record = (await reconciliationById(f.state, original.fileId))!
+  await writeReconciliation(f.state, original.fileId, {
+    ...record,
+    paths: [f.change.path, original.path],
+    baseline: original,
+  })
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+    state: async () => ({ head_seq: 2 }),
+    manifest: async () => ({ items: [], next: null, head_seq: 2 }),
+  })
+  await pull(f.client, f.fs, f.state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+  })
+  expect(await f.state.byFileId(original.fileId)).toBeNull()
+  expect(await lookupReconciliation([f.state], { fileId: original.fileId })).toEqual({
+    status: 'none',
+  })
+  expect(await f.fs.read(`file (Conflicted copy local ${f.sha.slice(0, 16)}).bin`)).toEqual(f.bytes)
+})
