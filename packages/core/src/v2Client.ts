@@ -1129,8 +1129,28 @@ export class V2EngineClient implements EngineClient {
     }
     const installedReplacement = await recreatedAfterInstallation(previous)
     const recreated = alreadyRecreated || installedReplacement
+    const changedDepartureObject = async () => {
+      if (
+        !base ||
+        row.sourceIdentity == null ||
+        base.wirePath !== event.path ||
+        this.connectionInfo?.scope.kind !== 'folder' ||
+        this.onRemoval ||
+        this.onRemovalCohort ||
+        this.authoredDepartures.has(event.path)
+      )
+        return false
+      const identity = await fs.fileIdentity?.(base.path)
+      if (identity == null || identity === row.sourceIdentity) return false
+      const current = await freshFingerprintFile(fs, base.path, sha256, signal)
+      return (
+        (current.sha !== base.sha || current.size !== base.size) &&
+        (await fs.fileIdentity?.(base.path)) === identity
+      )
+    }
+    const replacedAfterObservation = !recreated && (await changedDepartureObject())
     const allowed = async (tx: StateStore) => {
-      if (base && !recreated && row.sourceIdentity !== undefined) {
+      if (base && !recreated && !replacedAfterObservation && row.sourceIdentity !== undefined) {
         const identity = await fs.fileIdentity?.(base.path)
         if (identity != null && identity !== row.sourceIdentity) return false
       }
@@ -1226,7 +1246,7 @@ export class V2EngineClient implements EngineClient {
       }
     }
     const recreatedSource = !retain && (await this.recreatedDepartureSource(state, fs, row))
-    if (base && !retain && !recreated && !recreatedSource) {
+    if (base && !retain && !recreated && !recreatedSource && !replacedAfterObservation) {
       // An unfinished move can leave edits at either name. Its departure
       // must account for both before revoking the placement intent.
       if (this.connectionInfo?.scope.kind === 'folder') {
@@ -1281,10 +1301,12 @@ export class V2EngineClient implements EngineClient {
         }
       }
 
-      await transact(state, async (tx) => {
-        if (!(await allowed(tx))) throw new EngineError('conflict', 'departure source changed')
+      const recorded = await transact(state, async (tx) => {
+        if (!(await allowed(tx))) return false
         await tx.setMeta!(`pull-base:${base.path}`, JSON.stringify({ base }))
+        return true
       })
+      if (!recorded) return false as const
       signal?.throwIfAborted()
       if (!(await allowed(state))) return false as const
       signal?.throwIfAborted()
@@ -1319,6 +1341,7 @@ export class V2EngineClient implements EngineClient {
           return false
       } else if (recreated && !(await recreatedAfterCapture(tx))) return false
       if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
+      if (replacedAfterObservation && !(await changedDepartureObject())) return false
       // A folder departure without any local ownership evidence cannot
       // reserve the vacated name against an independent local create.
       const untrackedFolderPath =
@@ -1342,6 +1365,7 @@ export class V2EngineClient implements EngineClient {
         releasedAlias ||
         untrackedFolderPath ||
         recreated ||
+        replacedAfterObservation ||
         (recreatedSource &&
           base !== null &&
           (base.wirePath === event.path ||

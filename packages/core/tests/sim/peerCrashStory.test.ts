@@ -1995,6 +1995,16 @@ it(
   () => recoveryMutationStory(8692),
   120_000
 )
+it(
+  'retires the old departure baseline when the person replaced the observed object (seed 8657)',
+  () => recoveryMutationStory(8657),
+  120_000
+)
+it(
+  'retries a case-alias departure after a peer publication invalidates its authority (seed 8478)',
+  () => recoveryMutationStory(8478),
+  120_000
+)
 
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
