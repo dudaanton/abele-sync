@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { ExpectedWrites, pull, sha256, type EngineClient } from '../../src/index.js'
+import { currentHeadOwners } from '../../src/pullReconciliation.js'
 import { recoverPullIntents } from '../../src/pullRecovery.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import { V2Directories } from '../../src/v2Directories.js'
@@ -153,3 +154,37 @@ it.each(['source', 'destination'] as const)(
     for (const cut of await execute()) await execute(cut)
   }
 )
+
+it('keeps overlapping startup intents while allowing unrelated recovery', async () => {
+  const clock = new SimScheduler(1)
+  const fs = new MemoryStreamingFS(clock)
+  const state = new DurableStateStore(clock)
+  const bytes = new Uint8Array([1, 2, 3])
+  const sha = await sha256(bytes)
+  const prepare = async (id: string, from: string, target: string) => {
+    const base = { path: from, wirePath: from, fileId: id, versionId: 'v1', sha, size: 3, mtime: 1 }
+    await state.put(base)
+    await state.setMeta(
+      'pull-write:' + id,
+      JSON.stringify({
+        seq: 2,
+        fileId: id,
+        versionId: 'v2',
+        wirePath: target,
+        target,
+        from,
+        base,
+        sha,
+        size: 3,
+        mtime: 1,
+      })
+    )
+  }
+  await prepare('first', 'old.bin', 'shared.bin')
+  await prepare('second', 'shared.bin', 'later.bin')
+  await prepare('unrelated', 'before.bin', 'after.bin')
+  const result = await recoverPullIntents(fs, state, ['first', 'second', 'unrelated'])
+  expect(result.held.map(({ file_id }) => file_id)).toEqual(['second'])
+  const owners = await currentHeadOwners(state)
+  expect([...owners.keys()]).toEqual(['first', 'unrelated'])
+})

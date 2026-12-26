@@ -2,6 +2,7 @@ import { readStaged } from './defer.js'
 import {
   currentHeadOwners,
   reconciliationById,
+  reconciliationByPath,
   saveCurrentHeadOwners,
   writeReconciliation,
 } from './pullReconciliation.js'
@@ -325,6 +326,19 @@ async function recoverPullWrites(
       }
       const owner = `pull-write:${fileId}`
       if (intent.from !== null) protectedPaths.add(normalisePath(intent.from))
+      if (intent.base) protectedPaths.add(intent.base.path)
+      // Another unfinished effect already owns an overlapping name. Keep the
+      // intent and its artifacts intact until that revision settles.
+      const overlaps = async (ledger: StateStore) => {
+        for (const name of protectedPaths)
+          if ((await reconciliationByPath(ledger, name)).some((claim) => claim.fileId !== fileId))
+            return true
+        return false
+      }
+      if (!intent.retiring && (await overlaps(state))) {
+        report.held.push(change)
+        continue
+      }
       const clearRetries = async (tx: StateStore) => {
         for (const name of [...protectedPaths, owner])
           await opts.retries?.succeeded(name, 'recovery', tx, owner)
@@ -453,6 +467,7 @@ async function recoverPullWrites(
             throw new EngineError('io', 'reconciliation storage unavailable')
           if (
             (await tx.getMeta(owner)) !== raw ||
+            (await overlaps(tx)) ||
             (await readStaged(tx)).some((decision) => decision.file_id === fileId)
           )
             return false
