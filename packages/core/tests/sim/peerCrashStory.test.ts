@@ -1164,6 +1164,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
   }[] = []
   const cuts: string[] = []
   const networkInsideTurn: string[] = []
+  const restoredHolds: { fileId: string; path: string }[] = []
   const stageSaves = new Set([
     ...diskSaves,
     'beginAtomicWrite',
@@ -1190,7 +1191,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     let lateFolder = seed % 3 === 0 && (effect === 'depart' || remoteAction === 'depart')
     const network = new SimScheduler(seed ^ 0x51bd79)
     const spreadRequests = seed % 2 === 0
-    const sync = async (index: number, confirmedDelete?: string) => {
+    const sync = async (index: number, confirmedDelete?: string, reviewId?: string) => {
       const epoch = clock.epoch
       const client = new V2EngineClient(token, {
         fetch: async (input, init) => {
@@ -1266,6 +1267,23 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         if (confirmedDelete) {
           const decision = await engine.decideDeletes('confirm', [confirmedDelete])
           return decision.report ?? report
+        }
+        if (reviewId) {
+          const holds = await engine.heldDeletes()
+          if (holds.length) {
+            const head = await scopedRemote.manifest()
+            for (const hold of holds) {
+              expect(hold.fileId).toBe(reviewId)
+              expect(head.items).toContainEqual(
+                expect.objectContaining({ file_id: hold.fileId, path: hold.path })
+              )
+              restoredHolds.push({ fileId: hold.fileId, path: hold.path })
+            }
+            const decision = await engine.decideDeletes('restore', [reviewId])
+            expect(decision.decided).toBe(holds.length)
+            expect(await engine.heldDeletes()).toEqual([])
+            return decision.report ?? report
+          }
         }
         return report
       } finally {
@@ -1385,7 +1403,11 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
     for (let round = 0; round < 6; round++) {
       clock.time += 300_001
       for (const index of ledgers.keys()) {
-        const report = await sync(index, userDeleted ? first.file_id : undefined)
+        const report = await sync(
+          index,
+          userDeleted ? first.file_id : undefined,
+          userDeleted ? undefined : first.file_id
+        )
         if (round === 5) {
           expect(report.pull.held).toEqual([])
           expect(report.secondPull?.held ?? []).toEqual([])
@@ -1492,6 +1514,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         ).toContainEqual(written)
       }
     }
+    return restoredHolds
   } catch (cause) {
     throw new Error(
       JSON.stringify({
@@ -1500,6 +1523,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         cuts,
         sent,
         acceptedMoves,
+        restoredHolds,
         networkInsideTurn,
         disk: await fs.traceSnapshot(),
       }),
@@ -1515,6 +1539,13 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it.each([425, 985, 390])(
+  'restores an inferred deletion held for review (seed %i)',
+  async (seed) => {
+    expect(await recoveryMutationStory(seed)).not.toHaveLength(0)
+  },
+  120_000
+)
 it(
   'verifies the exact base of a rename accepted with newer bytes (seed 192)',
   () => recoveryMutationStory(192),
