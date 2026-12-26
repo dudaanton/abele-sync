@@ -1098,28 +1098,24 @@ export class V2EngineClient implements EngineClient {
       base.wirePath === event.path
         ? await readPrevious()
         : null
-    const newerInstallation =
-      base && previous && previous.version_id !== base.versionId
-        ? await peers?.lookupInstallationHistory?.(base.fileId)
-        : null
-    const installationBaseline =
-      newerInstallation?.generation === row.generation &&
-      newerInstallation?.entry.versionId === previous?.version_id &&
-      newerInstallation?.entry.path === base?.path &&
-      newerInstallation.seq < event.cursor
-        ? newerInstallation.entry
-        : newerInstallation === undefined
-          ? previous
-          : null
-    const observedAfterInstallation =
-      base && installationBaseline && (await fs.stat(base.path))
-        ? await freshFingerprintFile(fs, base.path, sha256, signal)
-        : null
-    const recreatedAfterInstallation =
-      observedAfterInstallation !== null &&
-      (observedAfterInstallation.sha !== installationBaseline?.sha ||
-        observedAfterInstallation.size !== installationBaseline?.size)
-    const recreated = alreadyRecreated || recreatedAfterInstallation
+    const recreatedAfterInstallation = async (proof: typeof previous) => {
+      if (!base || !proof || proof.version_id === base.versionId) return false
+      const installation = await peers?.lookupInstallationHistory?.(base.fileId)
+      const baseline =
+        installation?.generation === row.generation &&
+        installation.entry.versionId === proof.version_id &&
+        installation.entry.path === base.path &&
+        installation.seq < event.cursor
+          ? installation.entry
+          : installation === undefined
+            ? proof
+            : null
+      if (!baseline || !(await fs.stat(base.path))) return false
+      const observed = await freshFingerprintFile(fs, base.path, sha256, signal)
+      return observed.sha !== baseline.sha || observed.size !== baseline.size
+    }
+    const installedReplacement = await recreatedAfterInstallation(previous)
+    const recreated = alreadyRecreated || installedReplacement
     const allowed = async (tx: StateStore) => {
       if (base && !recreated && row.sourceIdentity !== undefined) {
         const identity = await fs.fileIdentity?.(base.path)
@@ -1305,6 +1301,9 @@ export class V2EngineClient implements EngineClient {
       if (uninstalled) {
         if ((await recreatedUninstalled(tx))?.revision !== uninstalled.revision) return false
         await releaseReconciliation(tx, event.file_id, uninstalled.revision)
+      } else if (installedReplacement) {
+        if (!(await recreatedAfterInstallation(await previousDepartureContent(tx, row))))
+          return false
       } else if (recreated && !(await recreatedAfterCapture(tx))) return false
       if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
       // A folder departure without any local ownership evidence cannot

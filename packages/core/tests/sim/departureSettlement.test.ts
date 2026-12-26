@@ -307,6 +307,94 @@ it.each(['none', 'single', 'cohort', 'cohort veto'] as const)(
   }
 )
 
+it('settles a coalesced update and departure while preserving an edit after peer installation', async () => {
+  const scheduler = new SimScheduler(1)
+  const state = new DurableStateStore(scheduler)
+  const fs = new MemoryStreamingFS(scheduler)
+  const scope = { kind: 'folder' as const, id: 'root', path: 'Root' }
+  const client = new V2EngineClient(
+    encodeAccessToken({ v: 1, address: 'https://example.test', key: 'k'.repeat(43), scope }),
+    {
+      fetch: async () =>
+        Response.json({
+          protocol: 2,
+          token_id: 'token',
+          space_id: 'space',
+          scope,
+          status: 'active',
+          limits: { max_file_bytes: 10000, quota_bytes: null },
+        }),
+    }
+  )
+  const path = 'Root/a.md'
+  const base = {
+    path,
+    wirePath: path,
+    fileId: 'file',
+    versionId: 'v1',
+    sha: await sha256(new Uint8Array([1])),
+    size: 1,
+    mtime: 1,
+  }
+  const installed = {
+    ...base,
+    versionId: 'v2',
+    sha: await sha256(new Uint8Array([2])),
+    mtime: 2,
+  }
+  await client.prepare(fs, state, () => false, undefined, true, {
+    lookup: async () => ({ status: 'none' }),
+    lookupInstallationHistory: async () => ({
+      status: 'published',
+      entry: installed,
+      seq: 2,
+      generation: null,
+      revision: 'installed',
+    }),
+  })
+  await state.put(base)
+  const edit = new Uint8Array([3])
+  await fs.writeAtomic(path, edit, 3)
+  const at = '2026-01-01T00:00:00.000Z'
+  const context = { connection: 'token', generation: null }
+  await captureDepartures(
+    state,
+    [{ ...context, event: { type: 'removal', file_id: base.fileId, path, cursor: 3, at } }],
+    fs,
+    [
+      {
+        ...context,
+        event: {
+          type: 'content',
+          file_id: base.fileId,
+          path,
+          cursor: 2,
+          at,
+          prev_path: null,
+          item: {
+            file_id: base.fileId,
+            path,
+            kind: 'note',
+            version_id: installed.versionId,
+            sha: installed.sha,
+            size: installed.size,
+            mtime: installed.mtime,
+          },
+        },
+      },
+    ]
+  )
+
+  await dispatchDepartures(state, client)
+
+  expect(await state.byFileId(base.fileId)).toBeNull()
+  expect(await fs.read(path)).toEqual(edit)
+  expect(client.includes(path)).toBe(true)
+  expect(
+    JSON.parse((await state.getMeta('settlement-departure:row:00000000000003'))!)
+  ).toMatchObject({ pending: false })
+})
+
 it('reads the scoped head outside the effect turn before settling an adopted move departure', async () => {
   const scheduler = new SimScheduler(1)
   const state = new DurableStateStore(scheduler)
