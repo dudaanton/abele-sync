@@ -531,25 +531,43 @@ async function recoverPullWrites(
         !peers &&
         client?.openVersion &&
         intent.stageId &&
+        intent.heldOrder === undefined &&
         !intent.rollback &&
         intent.from !== null &&
         intent.sha !== null &&
         intent.size !== null &&
         entry?.path === intent.from &&
         entry.versionId === intent.base?.versionId &&
-        caseKey(intent.from) === caseKey(intent.target) &&
         fs.pathKey &&
-        fs.pathKey(intent.from) !== fs.pathKey(intent.target) &&
         !opts.filter?.excluded(intent.wirePath, intent.size) &&
-        (await fs.stat(intent.from)) !== null &&
-        (await fs.stat(intent.target)) !== null
+        !(await readStaged(state)).some((decision) => decision.file_id === fileId)
       ) {
-        const source = await proveMoveTarget(fs, intent.from, null, entry, opts.signal)
-        const target = await proveMoveTarget(fs, intent.target, null, entry, opts.signal)
-        const sourceIsBase = source.sha === entry.sha && source.size === entry.size
-        const targetIsBase = target.sha === entry.sha && target.size === entry.size
+        const onePhysicalName = fs.pathKey(intent.from) === fs.pathKey(intent.target)
+        let actualTarget = false
+        if (onePhysicalName) {
+          for await (const file of fs.list()) {
+            checkCancellation(opts.signal)
+            if (file.path === intent.target) {
+              actualTarget = true
+              break
+            }
+          }
+        }
+        const target = (await fs.stat(intent.target))
+          ? await proveMoveTarget(fs, intent.target, null, entry, opts.signal)
+          : null
+        const source = onePhysicalName
+          ? target
+          : (await fs.stat(intent.from))
+            ? await proveMoveTarget(fs, intent.from, null, entry, opts.signal)
+            : null
+        const sourceIsBase = source?.sha === entry.sha && source.size === entry.size
+        const targetIsBase = target?.sha === entry.sha && target.size === entry.size
+        const distinctAlias = !onePhysicalName && caseKey(intent.from) === caseKey(intent.target)
         if (
+          distinctAlias &&
           sourceIsBase &&
+          target &&
           !targetIsBase &&
           (target.sha !== intent.sha || target.size !== intent.size)
         ) {
@@ -560,30 +578,59 @@ async function recoverPullWrites(
             await transact(state, clearRetries)
             continue
           }
-        } else if (!sourceIsBase && targetIsBase) {
-          // The stage still expects the verified baseline at this destination.
-          // Rebind its ledger source to that name without consuming the edit.
-          const moved = { ...entry, path: intent.target, wirePath: intent.wirePath }
+        } else if (
+          (onePhysicalName && actualTarget && targetIsBase) ||
+          (distinctAlias && source !== null && !sourceIsBase && targetIsBase) ||
+          (!onePhysicalName &&
+            !target &&
+            (!sourceIsBase ||
+              intent.sourceIdentity === undefined ||
+              (await fs.fileIdentity?.(intent.from)) !== intent.sourceIdentity))
+        ) {
+          // The baseline at the destination can keep its stage. An empty
+          // destination needs fresh placement authority and no source effect.
+          const moved = targetIsBase
+            ? { ...entry, path: intent.target, wirePath: intent.wirePath }
+            : null
+          if (!moved && kindOf(intent.wirePath, '') === 'note' && intent.sha === entry.sha) {
+            const stage = await fs.reopenStage?.(intent.stageId)
+            if (!stage || stage.offset !== intent.size)
+              throw new ExternalStateError('recovery-required')
+            await stage.seal({ sha: intent.sha, size: intent.size })
+          }
           const rebound = await transact(state, async (tx) => {
+            const occupant = await pathOccupant(fs, tx, intent.target, fileId)
             if (
               (await tx.getMeta?.(owner)) !== raw ||
               (await tx.byFileId(fileId))?.versionId !== entry.versionId ||
-              (await pathOccupant(fs, tx, intent.target, fileId)) !== null ||
+              (occupant !== null && occupant.fileId !== fileId) ||
               (await overlaps(tx)) ||
+              (await readStaged(tx)).some((decision) => decision.file_id === fileId) ||
               (await journalRecoveryRestrictions(tx))(fileId, protectedPaths)
             )
               return false
             const writes = new PendingPullWrites(tx, fs, intent.seq !== undefined, client)
-            await writes.prepare(change, moved, intent.target, null, intent.stageId)
+            // The old stage expected a baseline object. At an empty target,
+            // transfer ownership to the normal cleanup chain before replacing it.
+            if (!moved)
+              await tx.setMeta!(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
+            await writes.prepare(
+              change,
+              moved,
+              intent.target,
+              null,
+              moved ? intent.stageId : undefined
+            )
             if ((await writes.matching(change, moved))?.from !== null) return false
             await tx.delete(entry.path)
-            await tx.put(moved)
+            if (moved) await tx.put(moved)
             return true
           })
           if (rebound) {
             if ((await placer.place(change, intent.sha, moved, new Map(), new Map())) !== true)
               report.held.push(change)
             else {
+              if (!moved) await placer.pending.recoverCleanup(false)
               await placer.pending.flushCleanup()
               await transact(state, clearRetries)
             }
