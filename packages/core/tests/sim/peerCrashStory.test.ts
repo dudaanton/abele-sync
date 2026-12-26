@@ -1960,6 +1960,11 @@ it(
   120_000
 )
 it(
+  'does not infer a delete while current-head placement moves the same identity (seed 7002)',
+  () => recoveryMutationStory(7002),
+  120_000
+)
+it(
   'does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000

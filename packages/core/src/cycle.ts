@@ -795,24 +795,29 @@ export class SyncCycle {
         }))
       )
         continue
-      if (op.op === 'delete' && peerPort) {
+      if (op.op === 'delete') {
         const row = await state.byFileId(op.file_id)
         const pendingMove = heldById.get(op.file_id)
+        // Current-head recovery can report a rename as a create. A tracked
+        // identity arriving at another name makes absence at the old name ambiguous.
         if (
           row &&
           !confirmed.has(op.file_id) &&
-          pendingMove?.op === 'move' &&
-          pendingMove.prev_path !== null &&
-          pendingMove.prev_path !== row.wirePath &&
-          (await fs.stat(pendingMove.prev_path)) !== null
+          ((pendingMove?.op === 'create' && pendingMove.path !== row.wirePath) ||
+            (peerPort &&
+              pendingMove?.op === 'move' &&
+              pendingMove.prev_path !== null &&
+              pendingMove.prev_path !== row.wirePath &&
+              (await fs.stat(pendingMove.prev_path)) !== null))
         ) {
           movedSources.add(op.file_id)
           found.dirty.delete(row.wirePath)
           continue
         }
-        const proof = await peerPort.lookup({ fileId: op.file_id })
+        const proof = await peerPort?.lookup({ fileId: op.file_id })
         if (
           row &&
+          proof &&
           (proof.status === 'published' || proof.status === 'removed') &&
           proof.generation === generation &&
           (proof.status === 'removed'
