@@ -1456,14 +1456,20 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       }
       if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
       else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
-      restoredBase = local === 'recreate' && (await matchesTrackedRecreation(path, written, first))
+      const trackedBefore = await ledgers[0]!.byFileId(first.file_id)
+      restoredBase =
+        local === 'recreate' &&
+        (trackedBefore !== null ||
+          recreationBefore?.sha != null ||
+          recreationBefore?.otherName === true) &&
+        (await matchesTrackedRecreation(path, written, first))
       interruptedCreate =
         restoredBase &&
         effect === 'create' &&
         remoteAction === 'rename' &&
         /^saved\.disk\.conditionalFile#/.test(cuts[0] ?? '') &&
         recreationBefore?.sha === first.sha &&
-        (await ledgers[0]!.byFileId(first.file_id)) === null
+        trackedBefore === null
     } else if (local === 'delete' && (await fs.stat(diskPath))) {
       await fs.remove(diskPath)
       userDeleted = true
