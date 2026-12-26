@@ -1795,6 +1795,11 @@ it(
   () => recoveryMutationStory(910),
   120_000
 )
+it(
+  'retires a peer baseline when a prior capture already removed the departing file',
+  () => recoveryMutationStory(284),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

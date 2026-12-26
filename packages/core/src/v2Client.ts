@@ -911,15 +911,32 @@ export class V2EngineClient implements EngineClient {
           return null
         const proof = await peers.lookup({ fileId: event.file_id })
         const current = await tx.byFileId(event.file_id)
-        // An earlier peer deletion can already have retired the captured
-        // baseline. The new departure then only acknowledges membership.
         if (
           proof.status !== 'removed' ||
           proof.generation !== row.generation ||
-          (proof.seq < event.cursor && (current !== null || (await fs.stat(base.path)) !== null)) ||
           proof.fileId !== base.fileId
         )
           return null
+        // A prior peer capture can account for the missing object while this
+        // ledger still carries the old baseline. Only acknowledge membership.
+        if (proof.seq < event.cursor) {
+          const absent = { kind: 'absent' } as const
+          const source = (await fs.stat(base.path))
+            ? ({ kind: 'present', ownership: 'unverified' } as const)
+            : absent
+          if (
+            planRecovery({
+              evidence: (await olderPull(tx, { file_id: base.fileId, seq: proof.seq }, current))
+                ? 'stale peer'
+                : 'committed',
+              scope: 'included',
+              head: 'sequenced removal',
+              source,
+              target: absent,
+            }) !== 'cleanup'
+          )
+            return null
+        }
         // The peer may have adopted the move before this connection recorded
         // the departure. The sequenced proof then names the event's path,
         // while this ledger still describes the old, now absent source.
