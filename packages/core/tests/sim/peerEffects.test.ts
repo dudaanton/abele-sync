@@ -1,7 +1,11 @@
 import { MemoryStreamingFS } from './streamingMemoryFs.js'
 import { SimScheduler } from './scheduler.js'
 import { recoverOrphanStages } from '../../src/stageRecovery.js'
-import { prepareCaptureOwner, retentionSnapshot } from '../../src/removalRetention.js'
+import {
+  prepareCaptureCohort,
+  prepareCaptureOwner,
+  retentionSnapshot,
+} from '../../src/removalRetention.js'
 import { lookupReconciliation } from '../../src/pullReconciliation.js'
 import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
 import { expect, it } from 'vitest'
@@ -262,6 +266,85 @@ it('releases the public name of a capture after its only ledger is removed', asy
   })
   expect(found.ops).toContainEqual(expect.objectContaining({ op: 'create', path: base.path }))
 })
+
+it.each(
+  ['md', 'bin'].flatMap((extension) =>
+    [false, true].flatMap((identity) =>
+      [false, true].map((occupied) => ({ extension, identity, occupied }))
+    )
+  )
+)(
+  'publishes an edited orphaned $extension capture (identity=$identity, occupied=$occupied)',
+  async ({ extension, identity, occupied }) => {
+    const fs = new MemoryFileSystem()
+    if (!identity) Object.defineProperty(fs, 'fileIdentity', { value: undefined })
+    const owner = new MemoryStateStore()
+    const survivor = new MemoryStateStore()
+    const original = Uint8Array.of(1)
+    const edited = Uint8Array.of(2, 3)
+    const replacement = Uint8Array.of(4)
+    const path = `victim.${extension}`
+    const base = {
+      path,
+      wirePath: path,
+      fileId: 'old',
+      versionId: 'v1',
+      sha: await sha256(original),
+      size: original.length,
+      mtime: 1,
+    }
+    await fs.writeAtomic(path, original, 1)
+    await owner.put(base)
+    const port = { reconciliationOwner: 'owner', lookup: async () => ({ status: 'none' }) as const }
+    const cohort = await prepareCaptureCohort(fs, owner, [base], { peerPublications: port })
+    try {
+      expect(
+        await cohort.retain({
+          path,
+          expected: base,
+          effect: { kind: 'remove' },
+          authorize: async () => true,
+        })
+      ).toBe(true)
+    } finally {
+      await cohort.close()
+    }
+    const [capture] = await retentionSnapshot(fs)
+    expect(capture).toMatchObject({ phase: 'held', peerClaim: true })
+    const pendingCaptures = { paths: new Set<string>(), fileIds: new Set<string>() }
+    const recover = (peers: MemoryStateStore[]) =>
+      recoverRemovals(fs, survivor, {
+        peerPublications: {
+          ...port,
+          reconciliationOwner: 'survivor',
+          lookupReconciliation: (key) => lookupReconciliation(peers, key),
+        },
+        pendingCaptures,
+      })
+    await recover([owner])
+    expect(pendingCaptures.paths.has(path)).toBe(true)
+    expect(await fs.read(capture!.victim)).toEqual(original)
+    pendingCaptures.paths.clear()
+    pendingCaptures.fileIds.clear()
+
+    // Saving through the old handle changes the captured object in place.
+    fs.editInPlace(capture!.victim, edited, 2)
+    if (occupied) await fs.writeAtomic(path, replacement, 3)
+    await recover([owner])
+    expect(pendingCaptures.paths.has(path)).toBe(true)
+    expect(await fs.read(capture!.victim)).toEqual(edited)
+    pendingCaptures.paths.clear()
+    pendingCaptures.fileIds.clear()
+    await recover([])
+
+    expect(pendingCaptures.paths.has(path)).toBe(false)
+    expect(await retentionSnapshot(fs)).toEqual([])
+    expect([...fs.snapshot()].filter(([name]) => !name.startsWith('.abele-sync/'))).toEqual([
+      ...(occupied ? [[path, replacement]] : []),
+      [`${path}.sync-conflict-${capture!.id}`, edited],
+    ])
+  }
+)
 
 it('does not restore another connection’s unacknowledged removal capture', async () => {
   const fs = new MemoryFileSystem()

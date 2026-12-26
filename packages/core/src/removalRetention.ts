@@ -1320,23 +1320,24 @@ export async function recoverRemovals(
         row.phase !== 'restored'
       // Released records can lack durable attribution after a rollback.
       // Publish edited bytes under a conflict name without claiming the source.
-      const editedOrphan = !!ownerUnknown && !!state && !row.rollback && !row.replacement
+      let editedOrphan = !!ownerUnknown && !!state && !row.rollback && !row.replacement
       // Effect-specific recovery can use a lookup that masks the claim it may pass.
       // Only a full recovery pass can establish that all peer claims are gone.
-      if (
-        selected === undefined &&
-        ownerUnknown &&
-        row.peerClaim &&
-        !row.publication &&
-        (await policy.peerPublications?.lookupReconciliation?.({ path: row.path }))?.status ===
-          'none'
-      ) {
-        if (await retainedVictimMatches(fs, row)) {
+      if (ownerUnknown && row.peerClaim && !row.publication) {
+        if (
+          selected !== undefined ||
+          (await policy.peerPublications?.lookupReconciliation?.({ path: row.path }))?.status !==
+            'none'
+        )
+          continue
+        const victim = await version(fs, row.victim)
+        if (!victim) row.phase = 'restored'
+        else if (victim.sha === row.expected.sha && victim.size === row.expected.size) {
+          row.expected = { ...row.expected, ...victim, identity: victim.identity }
           row.phase = 'committed'
           // Give the newly settled orphan a full recovery window.
           row.capturedAt = now
-        } else if ((await fs.stat(row.victim)) === null) row.phase = 'restored'
-        else continue
+        } else editedOrphan = true
         phaseChanged = true
       } else if (ownerUnknown && !editedOrphan) continue
       // An unchanged victim can stay private if the remote identity is gone.
