@@ -1077,7 +1077,24 @@ export class Puller {
       const moveTarget = record.movedObject?.target ?? record.paths[0]
       const observedMoveTarget =
         record.interruptedMove && moveTarget ? await this.fs.stat(moveTarget) : null
-      for (const path of record.paths) {
+      const peerMoveSource =
+        peers &&
+        record.interruptedMove &&
+        record.baseline &&
+        record.baseline.sha === record.incoming?.sha &&
+        record.baseline.size === record.incoming?.size &&
+        row &&
+        moveTarget &&
+        row.path === moveTarget &&
+        row.sha !== record.baseline.sha &&
+        caseKey(record.baseline.path) !== caseKey(moveTarget)
+          ? record.baseline.path
+          : undefined
+      // Account for an independent source before retiring its equal old destination.
+      const paths = peerMoveSource
+        ? [peerMoveSource, ...record.paths.filter((path) => path !== peerMoveSource)]
+        : record.paths
+      for (const path of paths) {
         if (record.preservedCopies?.includes(path)) continue
         this.assertClaim()
         const stat = await this.fs.stat(path)
@@ -1159,18 +1176,14 @@ export class Puller {
           identity === undefined &&
           record.interruptedMove &&
           row?.path === path &&
-          (row.version_id === record.incoming?.versionId ||
-            (peers !== undefined &&
-              record.incoming?.sha === record.baseline?.sha &&
-              record.incoming?.size === record.baseline?.size &&
-              record.artifacts.some(({ kind }) => kind === 'receipt'))) &&
+          row.version_id === record.incoming?.versionId &&
           record.paths[0] === path &&
           record.baseline &&
           caseKey(record.baseline.path) !== caseKey(path) &&
           row.sha !== proof.sha &&
           record.baseline.sha === proof.sha &&
           record.baseline.size === proof.size &&
-          record.artifacts.some(({ kind }) => kind === 'stage' || kind === 'receipt') &&
+          record.artifacts.some(({ kind }) => kind === 'stage') &&
           (await this.fs.stat(record.baseline.path)) !== null
         ) {
           // Both names survive. Keep the source recreation and retain the
@@ -1196,6 +1209,22 @@ export class Puller {
           record.artifacts.some(({ kind }) => kind === 'stage')
         ) {
           for (const copy of record.preservedCopies ?? []) {
+            if (!(await this.fs.stat(copy))) continue
+            const saved = await freshFingerprintFile(this.fs, copy, this.hash, this.opts.signal)
+            if (saved.sha === proof.sha && saved.size === proof.size) {
+              oneCopyAlreadyPreserved = true
+              break
+            }
+          }
+        }
+        if (
+          peerMoveSource &&
+          path === moveTarget &&
+          proof.sha === record.baseline?.sha &&
+          proof.size === record.baseline.size
+        ) {
+          const sourceCopies = (await reconciliationById(this.state, id))?.preservedCopies ?? []
+          for (const copy of sourceCopies) {
             if (!(await this.fs.stat(copy))) continue
             const saved = await freshFingerprintFile(this.fs, copy, this.hash, this.opts.signal)
             if (saved.sha === proof.sha && saved.size === proof.size) {

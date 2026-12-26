@@ -1297,7 +1297,12 @@ it('checks either evidenced move name and rejects a differing conflict copy', ()
   expect(() => expectOneExactRecoveryCopy([baseline, moved], baseline, true, moved.path)).toThrow()
 })
 
-async function recoveryMutationStory(seed: number, pushCacheCut = false, expectRestore = false) {
+async function recoveryMutationStory(
+  seed: number,
+  pushCacheCut = false,
+  expectRestore = false,
+  expectedPublications?: number
+) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
   const effect = pick(['create', 'update', 'move', 'case rename', 'remove', 'depart'])
@@ -1838,6 +1843,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     const root = await remote.manifest()
     const files = root.items.filter((row) => row.kind !== 'directory')
     const published = files.filter((row) => row.file_id !== first.file_id)
+    if (expectedPublications !== undefined) expect(published).toHaveLength(expectedPublications)
     const writtenSha = written && (await sha256(written))
     const history = new V2EngineClient(server.token, { fetch: server.fetch })
     const originalVersions = await history.versions(first.file_id)
@@ -2515,7 +2521,7 @@ it('publishes the unclaimed edit once when the server no longer owns its path', 
 it('recognizes the committed restore after cleaning up its old stage', () =>
   recoveryMutationStory(19094))
 it('keeps a recreated source when preservation of the old destination spans a crash', () =>
-  recoveryMutationStory(20454))
+  recoveryMutationStory(20454, false, false, 1))
 it('releases an in-place stage when its head has settled under another name', () =>
   recoveryMutationStory(20523))
 it('retries a private case-alias stage against the verified tracked body', () =>
