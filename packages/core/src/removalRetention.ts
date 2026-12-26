@@ -1321,7 +1321,10 @@ export async function recoverRemovals(
       // Released records can lack durable attribution after a rollback.
       // Publish edited bytes under a conflict name without claiming the source.
       const editedOrphan = !!ownerUnknown && !!state && !row.rollback && !row.replacement
+      // Effect-specific recovery can use a lookup that masks the claim it may pass.
+      // Only a full recovery pass can establish that all peer claims are gone.
       if (
+        selected === undefined &&
         ownerUnknown &&
         row.peerClaim &&
         !row.publication &&
