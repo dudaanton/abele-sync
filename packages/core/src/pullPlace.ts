@@ -871,6 +871,7 @@ export class PullPlacer {
         !peers &&
         from !== null &&
         entry !== null &&
+        pending.seq !== undefined &&
         pending.sourceIdentity === undefined &&
         this.fs.pathKey !== undefined &&
         this.fs.pathKey(from) === this.fs.pathKey(target) &&
@@ -879,8 +880,14 @@ export class PullPlacer {
       ) {
         const current = await this.proof(from, entry)
         if (current?.sha === entry.sha && current.size === entry.size) {
-          await this.pending.retireDecision(change)
-          return false
+          // Reopening a stage cannot tell which spelling reached disk.
+          // Only retire it when the listing still shows the source spelling.
+          for await (const file of this.fs.list()) {
+            checkCancellation(this.opts.signal)
+            if (file.path !== from) continue
+            await this.pending.retireDecision(change)
+            return false
+          }
         }
       }
       if (
