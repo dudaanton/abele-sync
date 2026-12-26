@@ -193,7 +193,8 @@ export class PullPlacer {
   async adopt(
     change: ChangeItem,
     entry: StateEntry | null,
-    evidenceOnly = false
+    evidenceOnly = false,
+    exactPendingDestination = false
   ): Promise<boolean> {
     if (await this.refusal(change, entry)) return false
     if (change.op === 'delete' || change.sha === null) return false
@@ -246,12 +247,14 @@ export class PullPlacer {
     // A moved source recreated since the crash belongs to the user; do not remove it.
     if (
       !installed &&
+      !exactPendingDestination &&
       !moved &&
       pending.from !== null &&
       (await this.fs.stat(pending.from)) !== null
     )
       return notWritten()
-    if (evidenceOnly && (!installed || have.size !== change.size)) return false
+    if (evidenceOnly && ((!installed && !exactPendingDestination) || have.size !== change.size))
+      return false
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
     const fingerprint =
@@ -265,7 +268,7 @@ export class PullPlacer {
     if (sha !== change.sha && pending.from !== null && pending.base?.sha === sha) return false
     if (sha !== change.sha || fingerprint.size !== have.size || have.size !== change.size)
       return notWritten()
-    if (!installed && !moved) return notWritten()
+    if (!installed && !moved && !exactPendingDestination) return notWritten()
     const after = await this.fs.stat(pending.target)
     if (
       !sameStat(have, after) ||

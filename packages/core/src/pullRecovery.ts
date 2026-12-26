@@ -938,7 +938,16 @@ async function recoverPullWrites(
           await opts.retries?.succeeded(name, 'recovery')
         continue
       }
-      const adopted = move && (await placer.adopt(change, entry, true))
+      // Legacy standalone moves can settle from the exact durable destination
+      // fingerprint. Ledger adoption leaves any recreated source on disk.
+      const adopted =
+        move &&
+        (await placer.adopt(
+          change,
+          entry,
+          true,
+          !peers && intent.seq === undefined && intent.heldOrder === undefined
+        ))
       // Installation may have committed the ledger before retiring a formerly
       // held stage. Only unresolved refusals remain available to scan/push.
       if (!adopted && !pathsAbsent && intent.heldOrder !== undefined) {
