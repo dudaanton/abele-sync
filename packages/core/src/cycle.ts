@@ -776,9 +776,12 @@ export class SyncCycle {
         previous,
         withheld,
         verifyPaths,
-        // A shared rename must stay paired through review so a peer cannot
-        // publish its destination and later infer a deletion of its source.
-        pairMoves: !reconciliation || reconciliation.phase === 'complete' || peerPort !== undefined,
+        // On identityless shared hosts the digest pairing is the only rename
+        // evidence that survives a peer publishing the other name.
+        pairMoves:
+          !reconciliation ||
+          reconciliation.phase === 'complete' ||
+          (peerPort !== undefined && scanningFs.fileIdentity === undefined),
       })
     )
     for (const path of seen) {
