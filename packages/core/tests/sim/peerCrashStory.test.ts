@@ -1448,6 +1448,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     let restoredBase = false
     let interruptedCreate = false
     let undecidableMove = false
+    let equalReplacementAtAlias = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
@@ -1550,6 +1551,13 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         (trackedBefore !== null ||
           recreationBefore?.sha != null ||
           recreationBefore?.otherName === true) &&
+        (await matchesTrackedRecreation(path, written, first))
+      equalReplacementAtAlias =
+        provenReplacement &&
+        effect === 'case rename' &&
+        fs.pathKey(source) === fs.pathKey(target) &&
+        trackedBefore?.sha === first.sha &&
+        trackedBefore.size === first.size &&
         (await matchesTrackedRecreation(path, written, first))
       interruptedCreate =
         restoredBase &&
@@ -1674,7 +1682,12 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       expect(await fs.read(renamed.path)).toEqual(
         new Uint8Array(await scopedRemote.content(first.file_id, first.version_id))
       )
-    } else if (written && restoredBase) {
+    } else if (
+      written &&
+      (restoredBase ||
+        (equalReplacementAtAlias &&
+          !live.some((row) => row.sha === writtenSha && row.file_id !== first.file_id)))
+    ) {
       // Departures revoke scoped history access, even to a formerly visible version.
       expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(written)
       const copies = live.filter((row) => row.file_id !== first.file_id)
