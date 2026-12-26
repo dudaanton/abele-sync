@@ -572,7 +572,8 @@ export class PendingPullWrites {
         pending.sha !== change.sha ||
         pending.size !== change.size ||
         pending.mtime !== change.mtime ||
-        !sameEntry(pending.base, await tx.byFileId(change.file_id))
+        !sameEntry(pending.base, await tx.byFileId(change.file_id)) ||
+        (pending.base === null && (await this.fs!.stat(pending.target)) !== null)
       )
         return
       const { compatibilityHandoff: _, ...resumable } = pending

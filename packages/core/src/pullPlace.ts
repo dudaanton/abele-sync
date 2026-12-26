@@ -369,6 +369,7 @@ export class PullPlacer {
     if (!newest && entry === null) return 'held'
     const peers = this.opts.peerPublications
     if (peers && !(await peerPullAllowed(peers, this.state, change, entry, target))) return 'held'
+    if ((await this.opts.validatePreparedHead?.()) === false) return 'held'
     return this.remember(
       change,
       change.sha,
@@ -1809,6 +1810,7 @@ export class PullPlacer {
         return recorded
       }
     }
+    if ((await this.opts.validatePreparedAuthority?.(change.file_id)) === false) return false
     const have =
       verifiedObservation?.size === wrote.size && verifiedObservation.mtime === wrote.mtime
         ? verifiedObservation

@@ -1257,6 +1257,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         deleteGuard: false,
         prefetchBytes: transfer === 'eager' ? 64 : 0,
         transferBudget: new TransferBudget({ maxChunkBytes: 4 }),
+        log: process.env.PEER_STORY_TRACE ? (line) => console.info(index, line) : undefined,
         now: clock.now,
         ...(other && {
           peerPublications: {
@@ -1807,6 +1808,11 @@ it(
 it(
   'verifies restored base bytes after the file leaves the token scope',
   () => recoveryMutationStory(410),
+  120_000
+)
+it(
+  'adopts equal public bytes while retiring an interrupted create stage',
+  () => recoveryMutationStory(325),
   120_000
 )
 if (recoveryMutationSeeds.length)

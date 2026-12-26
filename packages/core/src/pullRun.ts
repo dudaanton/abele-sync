@@ -1029,7 +1029,10 @@ export class Puller {
       const record = await reconciliationById(this.state, id)
       if (
         !record ||
-        (!record.interruptedMove && !record.baselineIdentity && !peers?.reconciliationOwner)
+        (record.baseline &&
+          !record.interruptedMove &&
+          !record.baselineIdentity &&
+          !peers?.reconciliationOwner)
       )
         return true
       if (record.revision !== revision || (await generationOf(this.state)) !== generation)
@@ -1184,7 +1187,12 @@ export class Puller {
               record.interruptedMove ? record.incoming : null,
             ]
           : [path === base?.path ? record.baseline : null]
-        const matchesHead = row?.sha === proof.sha && row.size === proof.size
+        const matchesHead =
+          row?.sha === proof.sha &&
+          row.size === proof.size &&
+          (record.baseline !== null ||
+            (this.fs.pathKey?.(path) ?? caseKey(path)) ===
+              (this.fs.pathKey?.(row.path) ?? caseKey(row.path)))
         // A committed head can coexist with an intermediate name after a
         // second crash. Equal bytes cannot account for both physical files.
         const besideInstalledHead =
@@ -1208,7 +1216,16 @@ export class Puller {
             !occupiesHead &&
             knownBytes.some((item) => item?.sha === proof.sha && item.size === proof.size),
         })
-        if (ownership !== 'independent') continue
+        if (
+          planRecovery({
+            evidence: 'pending',
+            scope: 'included',
+            head: row ? 'live' : 'absent',
+            source: { kind: 'absent' },
+            target: { kind: 'present', ownership },
+          }) !== 'preserve'
+        )
+          continue
         const copy = await moveToCopy(
           this.client,
           this.fs,
@@ -2436,7 +2453,8 @@ export class Puller {
       (await attempt.placer.adoptExisting(
         change,
         entry,
-        this.latestSnapshot,
+        this.latestSnapshot ||
+          (entry === null && this.currentHeadPlacement && this.wantsCurrentHead(change.file_id)),
         placeAgain && this.recoveryOwners.has(change.file_id)
       ))
     if (adoption === 'held') {

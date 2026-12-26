@@ -309,7 +309,10 @@ export async function transferGenerationRestrictions(tx: StateStore, ids: Iterab
 
 type RecoveryName =
   | { kind: 'unobserved' | 'unreadable' | 'absent' }
-  | { kind: 'present'; ownership: 'baseline' | 'installation' | 'independent' | 'unverified' }
+  | {
+      kind: 'present'
+      ownership: 'baseline' | 'installation' | 'equal head' | 'independent' | 'unverified'
+    }
 
 /** Classify a stable observed object before deciding which bytes may be moved. */
 export function recoveryObjectOwnership(facts: {
@@ -317,7 +320,7 @@ export function recoveryObjectOwnership(facts: {
   independent: boolean
   matchesHead: boolean
   matchesBaseline: boolean
-}): Extract<RecoveryName, { kind: 'present' }>['ownership'] | 'equal head' {
+}): Extract<RecoveryName, { kind: 'present' }>['ownership'] {
   if (facts.installed) return 'installation'
   if (facts.independent) return 'independent'
   if (facts.matchesHead) return 'equal head'
