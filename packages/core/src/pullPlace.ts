@@ -272,6 +272,19 @@ export class PullPlacer {
     if (sha !== change.sha || fingerprint.size !== have.size || have.size !== change.size)
       return notWritten()
     if (!installed && !moved) return notWritten()
+    // Both names can resolve to the original object before a case-only move.
+    // The destination spelling must have reached disk before adoption.
+    if (moved && unreceiptedMove && caseKey(unreceiptedMove.from) === caseKey(pending.target)) {
+      let listedTarget = false
+      for await (const file of this.fs.list()) {
+        checkCancellation(this.opts.signal)
+        if (file.path === pending.target) {
+          listedTarget = true
+          break
+        }
+      }
+      if (!listedTarget) return notWritten()
+    }
     const after = await this.fs.stat(pending.target)
     if (
       !sameStat(have, after) ||
