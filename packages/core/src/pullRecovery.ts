@@ -1046,6 +1046,22 @@ async function recoverStandalonePullWrites(
           }
           const { stat: target, identity, sha, size } = proven
           const content = { sha, size }
+          if (
+            intent.stageId &&
+            intent.heldOrder === undefined &&
+            intent.from !== null &&
+            intent.from !== intent.target &&
+            fs.pathKey &&
+            fs.pathKey(intent.from) === fs.pathKey(intent.target) &&
+            sha !== intent.base.sha &&
+            sha !== intent.sha
+          ) {
+            // Both names address the edited object. Preserve it under the
+            // current-head restriction before releasing the tracked spelling.
+            const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+            report.held.push(...converted.held)
+            continue
+          }
           let renamedAlias = false
           if (
             intent.from !== null &&

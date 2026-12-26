@@ -2020,6 +2020,12 @@ it(
   120_000
 )
 
+it(
+  'preserves an edit at a case alias after a partial rename download (seed 9958)',
+  () => recoveryMutationStory(9958),
+  120_000
+)
+
 const recoveryMutationStart = Number(process.env.PEER_MUTATION_START ?? 1)
 const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
