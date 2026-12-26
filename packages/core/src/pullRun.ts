@@ -2204,6 +2204,32 @@ export class Puller {
       changes = changes.filter((change) => !this.wantsCurrentHead(change.file_id))
       history = history.filter((change) => !this.wantsCurrentHead(change.file_id))
     }
+    if (
+      this.walking &&
+      this.latestSnapshot &&
+      !this.stagedReplay &&
+      this.recoveryOwners.size === 0 &&
+      changes.length > 1 &&
+      changes.every(
+        (change) =>
+          changeProblem(change) === null &&
+          !this.passedOver(change) &&
+          (!this.opts.retries ||
+            (this.opts.retries.ready(change.path, 'pull') &&
+              !this.opts.retries.copying(change.file_id)))
+      ) &&
+      !(await hasStoredDirectoryRefusals(this.state)) &&
+      (await this.placer.adoptPage(changes))
+    ) {
+      for (const change of changes) {
+        this.seen.add(change.file_id)
+        this.resolve(change)
+      }
+      this.report.applied += changes.length
+      this.lastCompleted = changes.at(-1)!
+      this.localReuseIndex = undefined
+      return
+    }
     const peers = this.opts.peerPublications
       ? new PeerBaselines(
           this.opts.peerPublications,

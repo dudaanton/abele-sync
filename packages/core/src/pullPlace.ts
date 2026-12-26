@@ -1,3 +1,4 @@
+import { hasStoredDirectoryRefusals } from './v2Directories.js'
 import {
   peerOwnershipAllowed,
   peerPullAllowed,
@@ -15,7 +16,7 @@ import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
 import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
 import { generationOf, olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
-import { currentHeadOwners } from './pullReconciliation.js'
+import { currentHeadOwners, lookupReconciliationPage } from './pullReconciliation.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
 import { commitAppliedSettlement } from './settlement.js'
@@ -101,6 +102,7 @@ export class PullPlacer {
       | 'dirty'
       | 'expected'
       | 'filter'
+      | 'defer'
       | 'onAside'
       | 'log'
       | 'preserveMissing'
@@ -355,6 +357,142 @@ export class PullPlacer {
       undefined,
       destinationEdited ? null : target
     )
+  }
+
+  /** Settle a plain manifest page without granting authority to write the disk. */
+  async adoptPage(changes: readonly ChangeItem[]): Promise<boolean> {
+    const peers = this.opts.peerPublications
+    if (
+      changes.length < 2 ||
+      !this.sequenceKnown ||
+      !this.state.transactionScoped ||
+      !this.state.getMeta ||
+      !this.state.setMeta ||
+      !this.state.metadataKeys ||
+      (peers &&
+        (!peers.withEffectTurn ||
+          !peers.lookupReconciliationPage ||
+          !peers.lookupPage ||
+          !peers.record))
+    )
+      return false
+    const keys = changes.flatMap((change) => [{ fileId: change.file_id }, { path: change.path }])
+    const names = new Set<string>()
+    const ids = new Set<string>()
+    const prepared: { change: ChangeItem; entry: StateEntry; stat: FileInfo; identity: string }[] =
+      []
+    const generation = await generationOf(this.state)
+    for (const change of changes) {
+      checkCancellation(this.opts.signal)
+      if (
+        change.op !== 'create' ||
+        change.prev_path !== null ||
+        change.sha === null ||
+        change.size === null ||
+        names.has(caseKey(change.path)) ||
+        ids.has(change.file_id) ||
+        this.opts.filter.excluded(change.path, change.size) ||
+        this.opts.defer?.(change.path) ||
+        hostPathRefusal(this.fs, change.path) ||
+        this.client.pathRefusal?.(change.path)
+      )
+        return false
+      names.add(caseKey(change.path))
+      ids.add(change.file_id)
+      const stat = await this.fs.stat(change.path)
+      const identity = await this.fs.fileIdentity?.(change.path)
+      if (
+        !stat ||
+        stat.path !== change.path ||
+        stat.size !== change.size ||
+        stat.ctime === undefined ||
+        identity == null
+      )
+        return false
+      const proof = await this.proof(change.path, { sha: change.sha, size: change.size })
+      if (proof?.sha !== change.sha || proof.size !== change.size) return false
+      prepared.push({
+        change,
+        stat,
+        identity,
+        entry: {
+          path: change.path,
+          wirePath: change.path,
+          fileId: change.file_id,
+          versionId: change.version_id,
+          sha: change.sha,
+          size: stat.size,
+          mtime: stat.mtime,
+          ctime: stat.ctime,
+        },
+      })
+    }
+    const settle = async () =>
+      transact(this.state, async (tx) => {
+        if (
+          (await generationOf(tx)) !== generation ||
+          (await tx.getJournal()) ||
+          !tx.metadataKeys ||
+          (await tx.metadataKeys('pull-write:')).length ||
+          (await currentHeadOwners(tx)).size ||
+          (await hasStoredDirectoryRefusals(tx))
+        )
+          return false
+        if ((await lookupReconciliationPage([tx], keys)).some((row) => row.status !== 'none'))
+          return false
+        if (peers) {
+          const restrictions = await peers.lookupReconciliationPage!(keys)
+          if (
+            restrictions.length !== keys.length ||
+            restrictions.some((row) => row.status !== 'none')
+          )
+            return false
+          const publications = await peers.lookupPage!(keys)
+          if (
+            publications.length !== keys.length ||
+            publications.some((row) => row.status !== 'none')
+          )
+            return false
+        }
+        // Some hosts echo the requested alias in stat(). A listing proves
+        // all of the actual spellings before this page claims ownership.
+        const listed = new Set(changes.map(({ path }) => path))
+        for await (const file of this.fs.list()) {
+          checkCancellation(this.opts.signal)
+          listed.delete(file.path)
+          if (listed.size === 0) break
+        }
+        if (listed.size !== 0) return false
+        for (const { entry, stat, identity } of prepared) {
+          checkCancellation(this.opts.signal)
+          const current = await this.fs.stat(entry.path)
+          if (
+            current?.path !== entry.path ||
+            !sameIndexedStat(stat, current) ||
+            (await this.fs.fileIdentity?.(entry.path)) !== identity ||
+            (await tx.byFileId(entry.fileId)) !== null ||
+            (await pathOccupant(this.fs, tx, entry.path, entry.fileId)) !== null ||
+            (await tx.getMeta?.(`pull-base:${entry.path}`)) != null ||
+            (await tx.getMeta?.(pullHistoryKey(entry.fileId))) != null ||
+            (await tx.getMeta?.(`pull-evict:${entry.fileId}`)) != null
+          )
+            return false
+        }
+        for (const { change, entry } of prepared) {
+          checkCancellation(this.opts.signal)
+          await tx.put(entry)
+          await recordPull(tx, change, false, generation)
+          await publishPeerSettlement(peers, tx, entry, change, { status: 'published' })
+          await tx.setMeta?.(scanHintKey(entry.path), null)
+        }
+        checkCancellation(this.opts.signal)
+        return true
+      })
+    const adopted = peers?.withEffectTurn
+      ? await peers.withEffectTurn(settle, this.opts.signal)
+      : await settle()
+    if (adopted) for (const { change } of prepared) await this.notifyInstalled(change, null)
+    return adopted
   }
 
   /** A deferred path may adopt bytes already present, but never mutate the filesystem. */

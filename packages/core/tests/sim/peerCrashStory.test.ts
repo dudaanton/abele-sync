@@ -8,6 +8,7 @@ import {
 } from '../../src/pullReconciliation.js'
 
 import { TransferBudget, type AtomicStage } from '../../src/streaming.js'
+import type { StateStore } from '../../src/state.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { expect, it } from 'vitest'
 import type { CommitOp, CommitOpResult, V2CommitOp } from '@abele/sync-protocol'
@@ -2554,6 +2555,115 @@ it.each([false, true])(
     for (const disk of [fs, fs.reopen()]) {
       const key = (path: string) => (disk as FileSystem).pathKey?.(path) ?? path
       expect(key('Files/Name.bin') === key('Files/name.bin')).toBe(folding)
+    }
+  }
+)
+
+it.each(['inside', 'after'] as const)(
+  'reopens an equal-file join cut %s the page commit',
+  async (cut) => {
+    const clock = new SimScheduler(1)
+    const server = await simServer(new SimScheduler(1), { memoryDatabase: true })
+    const remote = new V2SyncClient(server.token, server.fetch)
+    let fs = new MemoryStreamingFS(clock)
+    let ledger = new DurableStateStore(clock)
+    const wanted = []
+    const content = new TextEncoder().encode('already present')
+    const upload = await remote.upload(Buffer.from(content))
+    try {
+      for (let index = 0; index < 3; index++) {
+        const path = `equal-${index}.bin`
+        await fs.writeAtomic(path, content, 1)
+        const [row] = (await remote.commit([{ op: 'create', path, mtime: 1, ...upload }])).results
+        expect(row?.status).toBe('applied')
+        if (row?.status === 'applied') wanted.push(row)
+      }
+      let armed = true
+      let crashed = false
+      const sync = async () => {
+        const disk = new Proxy(fs, {
+          get(target, key) {
+            if (key === 'stat')
+              return async (path: string) => {
+                const info = await target.stat(path)
+                return info && { ...info, ctime: Number(await target.fileIdentity(path)) }
+              }
+            const value = Reflect.get(target, key)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        })
+        const state = new Proxy(ledger, {
+          get(target, key) {
+            if (key === 'transaction')
+              return async <T>(work: (tx: StateStore) => Promise<T>) => {
+                let count = 0
+                const result = await target.transaction((tx) =>
+                  work(
+                    new Proxy(tx, {
+                      get(view, property) {
+                        if (property === 'put')
+                          return async (row: Parameters<StateStore['put']>[0]) => {
+                            await view.put(row)
+                            count++
+                            if (armed && cut === 'inside' && count === 2) {
+                              crashed = true
+                              clock.crash()
+                              throw new EpochError()
+                            }
+                          }
+                        const value = Reflect.get(view, property)
+                        return typeof value === 'function' ? value.bind(view) : value
+                      },
+                    })
+                  )
+                )
+                if (armed && cut === 'after' && count === 3) {
+                  crashed = true
+                  clock.crash()
+                  throw new EpochError()
+                }
+                return result
+              }
+            const value = Reflect.get(target, key)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        })
+        const engine = new SyncEngine({
+          fs: disk,
+          state,
+          client: new V2EngineClient(server.token, { fetch: server.fetch }),
+          selective: selectiveDefaults(),
+          now: clock.now,
+        })
+        try {
+          await engine.sync()
+        } catch (error) {
+          if (!(error instanceof EpochError)) throw error
+        } finally {
+          await engine.stop()
+        }
+      }
+      await sync()
+      expect(crashed).toBe(true)
+      fs = fs.reopen()
+      ledger = ledger.reopen()
+      expect(await ledger.getCursor()).toBeLessThan(wanted[0]!.seq)
+      for (const row of wanted) {
+        expect(await ledger.byFileId(row.file_id)).toEqual(
+          cut === 'inside' ? null : expect.objectContaining({ versionId: row.version_id })
+        )
+        const recorded = await ledger.getMeta(`pull-applied:${encodeURIComponent(row.file_id)}`)
+        expect(recorded === null ? null : JSON.parse(recorded)).toEqual(
+          cut === 'inside' ? null : expect.objectContaining({ version: row.version_id })
+        )
+        expect(await fs.read(row.path)).toEqual(content)
+      }
+      armed = false
+      await sync()
+      for (const row of wanted)
+        expect(await ledger.byFileId(row.file_id)).toMatchObject({ versionId: row.version_id })
+    } finally {
+      await server.close()
     }
   }
 )

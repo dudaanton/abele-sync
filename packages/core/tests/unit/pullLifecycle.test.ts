@@ -1096,3 +1096,74 @@ it('rechecks prepared removal authority inside the effect turn before capture', 
   expect(await f.state.byFileId(base.fileId)).toEqual(base)
   expect(await retentionSnapshot(f.fs)).toEqual([])
 })
+
+it.each([32, 256, 2048])(
+  'adopts %i already-present bodies in one settlement transaction',
+  async (count) => {
+    const f = await fixture()
+    const stat = f.fs.stat.bind(f.fs)
+    f.fs.stat = async (path) => {
+      const info = await stat(path)
+      return info && { ...info, ctime: Number(await f.fs.fileIdentity?.(path)) }
+    }
+    let transactions = 0
+    let cut = true
+    const publications: string[] = []
+    const transaction = f.state.transaction.bind(f.state)
+    f.state.transaction = async (work) => {
+      transactions++
+      return transaction(async (tx) => {
+        const result = await work(tx)
+        if (cut) throw new Error('page cut')
+        return result
+      })
+    }
+    const peers = {
+      withEffectTurn: peerEffectQueue(),
+      lookup: async () => ({ status: 'none' as const }),
+      lookupPage: async (keys: readonly unknown[]) => keys.map(() => ({ status: 'none' as const })),
+      lookupReconciliationPage: async (keys: readonly unknown[]) =>
+        keys.map(() => ({ status: 'none' as const })),
+      record: async (
+        tx: import('../../src/state.js').StateStore,
+        publication: import('../../src/peerPublications.js').PeerPublicationRecord
+      ) => {
+        if (publication.status !== 'published') throw new Error('expected placement')
+        const id = publication.entry.fileId
+        await tx.setMeta?.(`test-publication:${id}`, publication.entry.versionId)
+        tx.afterCommit?.(() => publications.push(id))
+      },
+    }
+    const placer = new PullPlacer(
+      f.client,
+      f.fs,
+      f.state,
+      {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        peerPublications: peers,
+      },
+      sha256
+    )
+    const changes = Array.from({ length: count }, (_, index): ChangeItem => ({
+      ...f.change,
+      op: 'create',
+      file_id: String(index),
+      path: `${index}.bin`,
+      seq: index + 2,
+    }))
+    for (const change of changes) await f.fs.writeAtomic(change.path, f.bytes, 1)
+    await expect(placer.adoptPage(changes)).rejects.toThrow('page cut')
+    expect(await f.state.byFileId(changes[0]!.file_id)).toBeNull()
+    expect(await f.state.getMeta('test-publication:0')).toBeNull()
+    expect(publications).toHaveLength(0)
+    cut = false
+    expect(await placer.adoptPage(changes)).toBe(true)
+    expect(transactions).toBe(2)
+    expect(publications).toHaveLength(count)
+    expect(await f.state.byFileId(changes.at(-1)!.file_id)).toMatchObject({ sha: f.sha })
+    expect(await f.state.getMeta('test-publication:0')).toBe(f.change.version_id)
+    expect(await f.state.getCursor()).toBe(0)
+  }
+)
