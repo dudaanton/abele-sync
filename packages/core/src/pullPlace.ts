@@ -395,7 +395,7 @@ export class PullPlacer {
       this.fs.pathKey(from) === this.fs.pathKey(target)
     if (from !== null && !caseAlias && (await this.fs.stat(from)) !== null) return false
     const before = await this.fs.stat(target)
-    if (before === null || (caseAlias && normalisePath(before.path) !== change.path)) return false
+    if (before === null) return false
     const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
     if (this.opts.peerPublications && occupant && occupant.fileId !== change.file_id) return 'held'
     if (
@@ -422,6 +422,18 @@ export class PullPlacer {
       (caseAlias && (after?.path !== before.path || !sameIndexedStat(before, after)))
     )
       return false
+    if (caseAlias) {
+      // stat may echo the requested alias. Only a listing proves the spelling on disk.
+      let listedTarget = false
+      for await (const file of this.fs.list()) {
+        checkCancellation(this.opts.signal)
+        if (normalisePath(file.path) === change.path && sameIndexedStat(file, after)) {
+          listedTarget = true
+          break
+        }
+      }
+      if (!listedTarget) return false
+    }
     // Absence observed before hashing is not authority to retire the old row:
     // a save can recreate the source while that observation is returning.
     if (from !== null && !caseAlias && (await this.fs.stat(from)) !== null) {
