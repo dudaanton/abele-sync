@@ -1562,6 +1562,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     let interruptedCreate = false
     let undecidableMoveTarget: string | undefined
     let equalTrackedReplacement = false
+    let replacedInstalledCreate = false
     let renamed: { path: string; version: string; sha: string | null } | undefined
     let userDeleted = false
     if (local === 'edit' || local === 'recreate') {
@@ -1572,6 +1573,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       let originalAtMoveTarget = false
       let exactPendingCreate = false
       const originalIdentities = new Set<string>()
+      let installedCreateIdentity: string | null = null
       if (local === 'recreate') {
         const present = fs.snapshot()
         const previous = present.get(path)
@@ -1626,6 +1628,12 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           }
         }
         if (identity) {
+          // In a create story there was no file before the first pull, and no
+          // local writer before this snapshot. Any exact source is its installation.
+          if (effect === 'create' && previous && (await sha256(previous)) === first.sha) {
+            installedCreateIdentity = await fs.fileIdentity(path)
+            if (installedCreateIdentity !== null) originalIdentities.add(installedCreateIdentity)
+          }
           for (const ledger of ledgers) {
             const rawIntent = await ledger.getMeta(`pull-write:${first.file_id}`)
             const intent = rawIntent ? decodePullIntent(rawIntent, first.file_id) : null
@@ -1669,6 +1677,10 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const recreatedIdentity = originalIdentities.size ? await fs.fileIdentity(path) : null
       const provenReplacement =
         recreatedIdentity !== null && !originalIdentities.has(recreatedIdentity)
+      replacedInstalledCreate =
+        installedCreateIdentity !== null &&
+        recreatedIdentity !== null &&
+        recreatedIdentity !== installedCreateIdentity
       // The host can resolve two spellings to the same tracked name.
       // Digest and size must still match, and durable identity evidence wins.
       restoredBase =
@@ -1747,6 +1759,18 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     const live = head.items
       .filter((row) => row.kind !== 'directory')
       .filter((row) => !excluded(row.path))
+    if (replacedInstalledCreate && remoteAction === 'depart' && written) {
+      expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(
+        bytes('original content')
+      )
+      expect(
+        await Promise.all(
+          live
+            .filter((row) => row.file_id !== first.file_id)
+            .map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
+        )
+      ).toContainEqual(written)
+    }
     if (effect === 'create' && local === 'none' && remoteAction === 'rename') {
       expect(live.map((row) => row.file_id)).toEqual([first.file_id])
       expect(await fs.stat(source)).toBeNull()
@@ -2342,6 +2366,10 @@ it(
   () => recoveryMutationStory(565),
   120_000
 )
+it('finishes a case-only move after a crash before the spelling changes', () =>
+  recoveryMutationStory(10581))
+it('publishes the new object after a same-byte recreation of an installed arrival departs', () =>
+  recoveryMutationStory(10521))
 it(
   'moves one verified same-content source after abandoning an unproven stage',
   () => recoveryMutationStory(2105),
