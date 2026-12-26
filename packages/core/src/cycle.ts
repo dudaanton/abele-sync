@@ -823,10 +823,12 @@ export class SyncCycle {
         }
         // A held create can be current-head recovery of a tracked identity.
         // An update at another name likewise proves our ledger path is stale.
+        // A current server tombstone should settle locally before another delete.
         if (
           row &&
           !confirmed.has(op.file_id) &&
           (pendingMove?.op === 'create' ||
+            (pendingMove?.op === 'delete' && !(await olderPull(state, pendingMove, row))) ||
             (pendingMove?.op === 'modify' &&
               (pendingMove.path !== row.wirePath || heldBytesElsewhere)) ||
             (peerPort &&

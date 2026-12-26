@@ -1985,6 +1985,11 @@ it(
   120_000
 )
 it(
+  'settles a held server tombstone without sending another delete (seed 7142)',
+  () => recoveryMutationStory(7142),
+  120_000
+)
+it(
   'does not review a missing stale name after a competing remote rename (seed 3033)',
   () => recoveryMutationStory(3033),
   120_000
