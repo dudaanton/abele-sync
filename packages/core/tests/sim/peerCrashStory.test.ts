@@ -1504,6 +1504,11 @@ it(
   () => recoveryMutationStory(38),
   120_000
 )
+it(
+  'cleans a partial create when its path is excluded (seed 55)',
+  () => recoveryMutationStory(55),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

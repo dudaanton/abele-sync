@@ -346,7 +346,22 @@ async function recoverPullWrites(
         await retire(raw)
         continue
       }
-      if (opts.filter?.excluded(intent.wirePath, intent.size!)) continue
+      if (opts.filter?.excluded(intent.wirePath, intent.size!)) {
+        // An excluded create owns no source to recover. Abandon its private
+        // download unless the host still owns a deferred decision.
+        if (
+          !entry &&
+          !intent.base &&
+          intent.from === null &&
+          !intent.rollback &&
+          intent.heldOrder === undefined &&
+          !(await readStaged(state)).some((decision) => decision.file_id === fileId)
+        ) {
+          await placer.pending.retireDecision(change)
+          if ((await state.getMeta?.(owner)) === null) await transact(state, clearRetries)
+        }
+        continue
+      }
       if (connection !== null || intent.rollback) {
         if (
           intent.heldOrder !== undefined ||
