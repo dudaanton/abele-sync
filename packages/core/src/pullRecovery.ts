@@ -526,6 +526,71 @@ async function recoverPullWrites(
           continue
         }
       }
+      if (
+        connection === null &&
+        !peers &&
+        client?.openVersion &&
+        intent.stageId &&
+        !intent.rollback &&
+        intent.from !== null &&
+        intent.sha !== null &&
+        intent.size !== null &&
+        entry?.path === intent.from &&
+        entry.versionId === intent.base?.versionId &&
+        caseKey(intent.from) === caseKey(intent.target) &&
+        fs.pathKey &&
+        fs.pathKey(intent.from) !== fs.pathKey(intent.target) &&
+        !opts.filter?.excluded(intent.wirePath, intent.size) &&
+        (await fs.stat(intent.from)) !== null &&
+        (await fs.stat(intent.target)) !== null
+      ) {
+        const source = await proveMoveTarget(fs, intent.from, null, entry, opts.signal)
+        const target = await proveMoveTarget(fs, intent.target, null, entry, opts.signal)
+        const sourceIsBase = source.sha === entry.sha && source.size === entry.size
+        const targetIsBase = target.sha === entry.sha && target.size === entry.size
+        if (
+          sourceIsBase &&
+          !targetIsBase &&
+          (target.sha !== intent.sha || target.size !== intent.size)
+        ) {
+          // The source is still tracked and the other spelling is independent.
+          // The private stage cannot authorize replacing that second file.
+          const retired = await placer.pending.retireDecision(change)
+          if (!retired.held.length) {
+            await transact(state, clearRetries)
+            continue
+          }
+        } else if (!sourceIsBase && targetIsBase) {
+          // The stage still expects the verified baseline at this destination.
+          // Rebind its ledger source to that name without consuming the edit.
+          const moved = { ...entry, path: intent.target, wirePath: intent.wirePath }
+          const rebound = await transact(state, async (tx) => {
+            if (
+              (await tx.getMeta?.(owner)) !== raw ||
+              (await tx.byFileId(fileId))?.versionId !== entry.versionId ||
+              (await pathOccupant(fs, tx, intent.target, fileId)) !== null ||
+              (await overlaps(tx)) ||
+              (await journalRecoveryRestrictions(tx))(fileId, protectedPaths)
+            )
+              return false
+            const writes = new PendingPullWrites(tx, fs, intent.seq !== undefined, client)
+            await writes.prepare(change, moved, intent.target, null, intent.stageId)
+            if ((await writes.matching(change, moved))?.from !== null) return false
+            await tx.delete(entry.path)
+            await tx.put(moved)
+            return true
+          })
+          if (rebound) {
+            if ((await placer.place(change, intent.sha, moved, new Map(), new Map())) !== true)
+              report.held.push(change)
+            else {
+              await placer.pending.flushCleanup()
+              await transact(state, clearRetries)
+            }
+            continue
+          }
+        }
+      }
       if (connection !== null || intent.rollback) {
         if (
           intent.heldOrder !== undefined ||
