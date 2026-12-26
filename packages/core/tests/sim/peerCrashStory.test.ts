@@ -1648,12 +1648,15 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           }
         }
         if (identity) {
-          // A standalone arrival had no other writer before this snapshot.
-          // Peer pending-create replay has its own ownership and retention rules.
+          const trackedCreate =
+            effect === 'create' && remoteAction === 'delete'
+              ? await ledgers[0]!.byFileId(first.file_id)
+              : null
+          // A standalone arrival has no other writer here. For a peer create,
+          // require its installed ledger row before classifying a replacement.
           if (
-            topology === 'standalone' &&
-            effect === 'create' &&
-            remoteAction === 'depart' &&
+            ((topology === 'standalone' && effect === 'create' && remoteAction === 'depart') ||
+              (trackedCreate?.path === path && trackedCreate.versionId === first.version_id)) &&
             previous &&
             (await sha256(previous)) === first.sha
           ) {
@@ -1794,17 +1797,13 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       expect(replacement).toBeDefined()
       expect(new Uint8Array(await scopedRemote.content(replacement!.file_id))).toEqual(written)
     }
-    if (replacedInstalledCreate && remoteAction === 'depart' && written) {
+    if (replacedInstalledCreate && written) {
       expect(new Uint8Array(await remote.content(first.file_id, first.version_id))).toEqual(
         bytes('original content')
       )
-      expect(
-        await Promise.all(
-          live
-            .filter((row) => row.file_id !== first.file_id)
-            .map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))
-        )
-      ).toContainEqual(written)
+      const replacement = live.find((row) => row.path === source && row.file_id !== first.file_id)
+      expect(replacement).toBeDefined()
+      expect(new Uint8Array(await scopedRemote.content(replacement!.file_id))).toEqual(written)
     }
     if (effect === 'create' && local === 'none' && remoteAction === 'rename') {
       expect(live.map((row) => row.file_id)).toEqual([first.file_id])
@@ -1891,24 +1890,32 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         for (const index of ledgers.keys()) await sync(index)
         expect((await scopedRemote.manifest()).items).toEqual(head.items)
         const expected = new Map(live.map((row) => [row.file_id, row.version_id]))
+        const recreatedAtVacatedSource =
+          undecidableMoveTarget && topology === 'standalone' && remoteAction === 'none'
+        if (recreatedAtVacatedSource) {
+          const replacement = copies.find((row) => row.path === source)
+          expect(replacement).toBeDefined()
+          expect(new Uint8Array(await scopedRemote.content(replacement!.file_id))).toEqual(written)
+        }
         for (const state of ledgers) {
           const tracked = new Map<string, string>()
           for await (const row of state.all()) tracked.set(row.fileId, row.versionId)
           expectOneExactRecoveryCopy(
             copies,
             {
-              path: undecidableMoveTarget
-                ? source.replace(
-                    /\.bin$/,
-                    ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
-                  )
-                : source,
+              path:
+                undecidableMoveTarget && !recreatedAtVacatedSource
+                  ? source.replace(
+                      /\.bin$/,
+                      ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
+                    )
+                  : source,
               sha: first.sha,
               size: first.size,
             },
             tracked.size === expected.size &&
               [...tracked].every(([id, version]) => expected.get(id) === version),
-            undecidableMoveTarget?.replace(
+            (recreatedAtVacatedSource ? undefined : undecidableMoveTarget)?.replace(
               /\.bin$/,
               ` (Conflicted copy local ${first.sha!.slice(0, 16)}).bin`
             )
@@ -2401,6 +2408,10 @@ it(
   () => recoveryMutationStory(565),
   120_000
 )
+it('keeps the recreated source at its name after an interrupted staged move', () =>
+  recoveryMutationStory(12571))
+it('keeps the replacement when a peer deletes the installed original', () =>
+  recoveryMutationStory(12413))
 it('settles a retried departure after an equal-byte replacement', () =>
   recoveryMutationStory(11016))
 it('settles a departure after replay advances the baseline to the same case alias', () =>
