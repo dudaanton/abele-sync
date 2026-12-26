@@ -40,7 +40,7 @@ import { isUnreceiptedMove, PendingPullWrites } from './pullWrite.js'
 import type { StateEntry, StateStore } from './state.js'
 import { LocalPaths, resolveLocalFile } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
-import { discardPullStage, stageMissing } from './pullStages.js'
+import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
 import { evictionKey } from './pullEvictions.js'
 import { scanHintKey } from './scanHints.js'
 import { sourceRecreation, sourceRecreationKey } from './sourceRecreation.js'
@@ -392,7 +392,18 @@ export class PullPlacer {
     if (!(await this.pending.authorizes(change, entry, target))) return false
     const pending = await this.pending.matching(change, entry)
     if (pending !== null && pending.target !== target) return false
-    if (pending?.stageId) return false
+    if (
+      pending?.stageId &&
+      !(
+        reconciledMissingSource &&
+        pending.from !== null &&
+        pending.sourceIdentity === undefined &&
+        entry?.sha === change.sha &&
+        entry.size === change.size &&
+        caseKey(pending.from) !== caseKey(target)
+      )
+    )
+      return false
     if (
       pending?.from &&
       pending.sourceIdentity !== undefined &&
@@ -867,6 +878,20 @@ export class PullPlacer {
             JSON.stringify({ base: entry, target })
           )
         return hold()
+      }
+      if (
+        !peers &&
+        from === null &&
+        entry !== null &&
+        pending.sourceIdentity !== undefined &&
+        firstTarget !== null &&
+        (await this.replacementIdentity(target, pending.sourceIdentity)) !== null &&
+        (await provenUninstalled(this.fs, pending))
+      ) {
+        // The private stage was prepared against a different object. Start
+        // again through ordinary placement, which rechecks the public bytes.
+        await this.pending.retireInPlaceUpdate(change.file_id)
+        return false
       }
       if (!this.client.openVersion) return hold()
       return this.streamPlace(
