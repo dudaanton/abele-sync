@@ -247,31 +247,15 @@ export class PeerBaselines {
       })
       if (result.status === 'unavailable') blocked = true
       if (!('revision' in result) || result.generation !== generation) continue
-      // An absent older placement has no physical claim on a later move.
-      if (
-        result.status === 'published' &&
-        result.observed === null &&
-        (await olderPull(
-          this.state,
-          { file_id: result.entry.fileId, seq: result.seq },
-          await this.state.byFileId(result.entry.fileId)
-        ))
-      )
+      const base = await this.state.byFileId(identity(result))
+      // A held feed can pin the cursor behind a version already recorded by
+      // this ledger. Older peer evidence cannot obstruct that version.
+      if (await olderPull(this.state, { file_id: identity(result), seq: result.seq }, base))
         continue
       if (result.seq <= cursor) {
-        const base = await this.state.byFileId(identity(result))
         if (result.status === 'removed') {
-          if (
-            base
-              ? await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base)
-              : (await this.state.getMeta?.(`pull-write:${result.fileId}`)) == null
-          )
-            continue
-        } else if (
-          base?.path === result.entry.path &&
-          (base.versionId === result.entry.versionId ||
-            (await olderPull(this.state, { file_id: base.fileId, seq: result.seq }, base)))
-        )
+          if (!base && (await this.state.getMeta?.(`pull-write:${result.fileId}`)) == null) continue
+        } else if (base?.path === result.entry.path && base.versionId === result.entry.versionId)
           continue
       }
       const id = identity(result)

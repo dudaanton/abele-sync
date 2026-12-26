@@ -1509,6 +1509,11 @@ it(
   () => recoveryMutationStory(55),
   120_000
 )
+it(
+  'ignores old peer evidence when a held feed pins the cursor (seed 56)',
+  () => recoveryMutationStory(56),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
