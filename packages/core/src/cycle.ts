@@ -776,7 +776,9 @@ export class SyncCycle {
         previous,
         withheld,
         verifyPaths,
-        pairMoves: !reconciliation || reconciliation.phase === 'complete',
+        // A shared rename must stay paired through review so a peer cannot
+        // publish its destination and later infer a deletion of its source.
+        pairMoves: !reconciliation || reconciliation.phase === 'complete' || peerPort !== undefined,
       })
     )
     for (const path of seen) {

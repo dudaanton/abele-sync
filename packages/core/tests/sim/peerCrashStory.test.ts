@@ -2502,6 +2502,8 @@ it('preserves an untracked edited alias while settling the server spelling', () 
   recoveryMutationStory(16423))
 it('accounts for the visible replacement at a marked departed alias', () =>
   recoveryMutationStory(16652))
+it('pairs a shared rename before delete review can split it into two operations', () =>
+  recoveryMutationStory(20795))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
