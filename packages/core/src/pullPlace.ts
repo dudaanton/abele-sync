@@ -1222,8 +1222,8 @@ export class PullPlacer {
     const withTurn = peers?.withEffectTurn?.bind(peers)
     const sourceIdentity =
       pending?.sourceIdentity ??
-      (pending === null && from !== null
-        ? ((await this.fs.fileIdentity?.(from)) ?? undefined)
+      (pending === null && (from !== null || (entry !== null && beforeTarget !== null))
+        ? ((await this.fs.fileIdentity?.(from ?? target)) ?? undefined)
         : undefined)
     // Persist authority from the ledger, never a fresh read that could already
     // contain an edit made after our inspection and before stage allocation.
@@ -1325,6 +1325,10 @@ export class PullPlacer {
               (pending.sourceIdentity === undefined || !this.fs.fileIdentity)) ||
               (await this.replacementIdentity(target, pending.sourceIdentity)) !== null)) ||
           !same(beforeTarget, await this.fs.stat(target)) ||
+          (from === null &&
+            beforeTarget !== null &&
+            sourceIdentity !== undefined &&
+            (await this.fs.fileIdentity?.(target)) !== sourceIdentity) ||
           !same(beforeFrom, from === null ? null : await this.fs.stat(from)) ||
           (!privateStage &&
             !pending?.stageId &&

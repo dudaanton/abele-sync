@@ -223,6 +223,8 @@ export class PendingPullWrites {
               interruptedMove: true as const,
               movedObject: { target, identity: sourceIdentity },
             }),
+          ...(from === null &&
+            sourceIdentity !== undefined && { baselineIdentity: sourceIdentity }),
           baseline: base,
           incoming:
             change.sha === null || change.size === null

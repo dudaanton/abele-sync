@@ -6,6 +6,7 @@ import { SimScheduler } from '../sim/scheduler.js'
 import { PendingPullWrites } from '../../src/pullWrite.js'
 import {
   lookupReconciliation,
+  reconciliationById,
   saveCurrentHeadOwners,
   writeReconciliation,
 } from '../../src/pullReconciliation.js'
@@ -823,3 +824,56 @@ it.each(['absent', 'edited', 'original', 'unproven'] as const)(
     expect(await lookupReconciliation([f.state], { path: target })).toEqual({ status: 'none' })
   }
 )
+
+it('records the original object identity before installing a streamed in-place update', async () => {
+  const f = await fixture()
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const old = new Uint8Array([1])
+  const base = {
+    path: f.change.path,
+    wirePath: f.change.path,
+    fileId: f.change.file_id,
+    versionId: 'old',
+    sha: await sha256(old),
+    size: old.length,
+    mtime: 1,
+  }
+  await fs.writeAtomic(base.path, old, base.mtime)
+  await f.state.put(base)
+  const identity = await fs.fileIdentity(base.path)
+  expect(identity).toBeTruthy()
+  const begin = fs.beginAtomicWrite.bind(fs)
+  let plannedIdentity: string | undefined
+  let restrictedIdentity: string | undefined
+  fs.beginAtomicWrite = async (...args) => {
+    const stage = await begin(...args)
+    const commit = stage.commit.bind(stage)
+    stage.commit = async (...commitArgs) => {
+      const raw = await f.state.getMeta('pull-write:' + base.fileId)
+      plannedIdentity = raw ? JSON.parse(raw).sourceIdentity : undefined
+      restrictedIdentity = (await reconciliationById(f.state, base.fileId))?.baselineIdentity
+      return commit(...commitArgs)
+    }
+    return stage
+  }
+  const client = {
+    ...f.client,
+    state: async () => ({ head_seq: 2 }),
+    manifest: async () => ({ items: [f.change], next: null, head_seq: 2 }),
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+  } as unknown as EngineClient
+  await pull(client, fs, f.state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    prefetchBytes: 0,
+    filter: { excluded: () => false },
+    peerPublications: {
+      lookup: async () => ({ status: 'none' as const }),
+      withEffectTurn: peerEffectQueue(),
+      reconciliationOwner: 'local',
+    },
+  })
+  expect(await fs.read(base.path)).toEqual(f.bytes)
+  expect(plannedIdentity).toBe(identity)
+  expect(restrictedIdentity).toBe(identity)
+})
