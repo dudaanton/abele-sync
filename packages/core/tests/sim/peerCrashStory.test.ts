@@ -1815,6 +1815,11 @@ it(
   () => recoveryMutationStory(325),
   120_000
 )
+it(
+  'preserves an edit at the shared spelling of a departing case-only move',
+  () => recoveryMutationStory(2022),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

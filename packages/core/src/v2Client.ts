@@ -1077,11 +1077,13 @@ export class V2EngineClient implements EngineClient {
           record.baseline?.path === base.path &&
           record.baseline.versionId === base.versionId &&
           record.paths.includes(event.path)
-        const separate = caseKey(base.wirePath) !== caseKey(event.path)
+        const separate =
+          (fs.pathKey?.(base.path) ?? caseKey(base.wirePath)) !==
+          (fs.pathKey?.(event.path) ?? caseKey(event.path))
         const paths =
           interrupted && separate
             ? [base.path, event.path]
-            : base.wirePath === event.path
+            : !separate
               ? [base.path]
               : separate && (await fs.stat(base.path)) === null
                 ? [event.path]
@@ -1094,11 +1096,18 @@ export class V2EngineClient implements EngineClient {
           const occupant = await pathOccupant(fs, state, path, base.fileId)
           if (occupant && occupant.fileId !== base.fileId) continue
           const content = await freshFingerprintFile(fs, path, sha256, signal)
-          if (
+          const independent =
             content.sha !== base.sha &&
             ((path === base.path && interrupted) ||
-              content.sha !==
-                (previous?.sha ?? (interrupted ? record.incoming?.sha : undefined))) &&
+              content.sha !== (previous?.sha ?? (interrupted ? record.incoming?.sha : undefined)))
+          if (
+            planRecovery({
+              evidence: 'pending',
+              scope: 'included',
+              head: 'sequenced removal',
+              source: { kind: 'present', ownership: independent ? 'independent' : 'baseline' },
+              target: { kind: 'absent' },
+            }) === 'preserve' &&
             !(await moveToCopy(
               this,
               fs,
