@@ -1593,6 +1593,11 @@ it(
   () => recoveryMutationStory(105),
   120_000
 )
+it.each([123, 126])(
+  'preserves edits at the tracked path when it leaves scope (seed %i)',
+  (seed) => recoveryMutationStory(seed),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

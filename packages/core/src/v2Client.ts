@@ -896,27 +896,29 @@ export class V2EngineClient implements EngineClient {
       // known versions before excluding the departed name from scanning.
       if (
         this.connectionInfo?.scope.kind === 'folder' &&
-        caseKey(base.wirePath) !== caseKey(event.path) &&
-        (await fs.stat(base.path)) === null
+        (base.wirePath === event.path ||
+          (caseKey(base.wirePath) !== caseKey(event.path) && (await fs.stat(base.path)) === null))
       ) {
         const previous = await previousDepartureContent(state, row)
-        const observed = previous && (await fs.stat(event.path))
-        if (previous && observed && !(await pathOccupant(fs, state, event.path, base.fileId))) {
-          const content = await freshFingerprintFile(fs, event.path, sha256, signal)
+        const path = base.wirePath === event.path ? base.path : event.path
+        const observed = (previous || path === base.path) && (await fs.stat(path))
+        const occupant = observed && (await pathOccupant(fs, state, path, base.fileId))
+        if (observed && (!occupant || occupant.fileId === base.fileId)) {
+          const content = await freshFingerprintFile(fs, path, sha256, signal)
           if (
             content.sha !== base.sha &&
-            content.sha !== previous.sha &&
+            content.sha !== previous?.sha &&
             !(await moveToCopy(
               this,
               fs,
               { excluded: (path) => this.departureExcluded(path) },
-              { path: event.path, label: 'local ', content: { ...content, mtime: observed.mtime } },
+              { path, label: 'local ', content: { ...content, mtime: observed.mtime } },
               undefined,
-              async (path) =>
+              async (copy) =>
                 (await allowed(state)) &&
-                !(await pathOccupant(fs, state, path, base.fileId)) &&
-                (await peerOwnershipAllowed(peers, state, [{ path: event.path }, { path }], {
-                  row: null,
+                !(await pathOccupant(fs, state, copy, base.fileId)) &&
+                (await peerOwnershipAllowed(peers, state, [{ path }, { path: copy }], {
+                  row: path === base.path ? base : null,
                 }))
             ))
           )
