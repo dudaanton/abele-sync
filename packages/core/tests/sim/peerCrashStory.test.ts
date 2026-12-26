@@ -1855,6 +1855,11 @@ it(
   () => recoveryMutationStory(2105),
   120_000
 )
+it(
+  'settles a missing recovery source after the person renames the installed file',
+  () => recoveryMutationStory(2292),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

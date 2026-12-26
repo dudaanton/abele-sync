@@ -2504,6 +2504,8 @@ export class Puller {
       this.opts.dirty.has(entry.wirePath) &&
       !this.opts.dirty.has(change.path) &&
       (await this.fs.stat(entry.path)) !== null
+    // The scan's missing-name hint predates recovery. Once the affected
+    // names are accounted for, the verified head may settle the restriction.
     if (
       this.isDirty(change, entry) &&
       !coveredMove &&
@@ -2511,7 +2513,7 @@ export class Puller {
       !(
         this.currentHeadPlacement &&
         this.wantsCurrentHead(change.file_id) &&
-        change.op === 'delete' &&
+        (change.op === 'delete' || (placeAgain && !this.isNoted(change, entry))) &&
         entry !== null &&
         (await this.fs.stat(entry.path)) === null &&
         (entry.path === change.path || (await this.fs.stat(change.path)) === null)
