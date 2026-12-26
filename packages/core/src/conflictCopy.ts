@@ -13,7 +13,7 @@ import {
 import type { EngineClient } from './engineClient.js'
 import { isFileFailure, type FileRetries } from './fileRetry.js'
 import type { FileSystem, FileVersion } from './fs.js'
-import { freshFingerprintFile } from './fs.js'
+import { EAGER_READ_CAP, freshFingerprintFile } from './fs.js'
 import { sha256 } from './hash.js'
 import type { ScanFilter } from './scanner.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -41,7 +41,8 @@ export interface CopySource {
 function* copyNames(
   client: Pick<EngineClient, 'includes'>,
   filter: ScanFilter | undefined,
-  { path, label, content }: CopySource
+  { path, label, content }: CopySource,
+  start = 0
 ): Generator<string> {
   const slash = path.lastIndexOf('/')
   const folder = path.slice(0, slash + 1)
@@ -49,7 +50,7 @@ function* copyNames(
   const dot = file.lastIndexOf('.')
   const stem = dot > 0 ? file.slice(0, dot) : file
   const ext = dot > 0 ? file.slice(dot) : ''
-  for (let n = 0; ; n++) {
+  for (let n = start; ; n++) {
     const wire = fitGeneratedName(
       folder.normalize('NFC'),
       stem.normalize('NFC'),
@@ -71,7 +72,8 @@ function* copyNames(
 
 /** Put a visible copy beside a file, unless one with the same bytes is there. Answers its path. */
 export async function keepCopy(
-  client: EngineClient,
+  client: Pick<EngineClient, 'includes' | 'openVersion'> &
+    Partial<Pick<EngineClient, 'versionBytes'>>,
   fs: FileSystem,
   filter: ScanFilter | undefined,
   source: CopySource,
@@ -91,6 +93,19 @@ export async function keepCopy(
           return install()
         }, turn.signal)
       : install()
+  const suffix = ` (Conflicted copy ${source.label}${content.sha.slice(0, 16)}`
+  for await (const file of fs.list()) {
+    const position = file.path.lastIndexOf(suffix)
+    if (position < 0 || file.size !== content.size) continue
+    const number = /^(?: ([1-9]\d*))?\)/.exec(file.path.slice(position + suffix.length))
+    if (!number) continue
+    const index = Number(number[1] ?? 0)
+    if (!Number.isSafeInteger(index)) continue
+    const candidate = copyNames(client, filter, source, index).next().value
+    if (candidate !== file.path || !(await fs.stat(candidate))) continue
+    const found = await freshFingerprintFile(fs, candidate, sha256)
+    if (found.sha === content.sha && found.size === content.size) return candidate
+  }
   for (const path of copyNames(client, filter, source)) {
     if (await fs.stat(path)) {
       if ((await freshFingerprintFile(fs, path, sha256)).sha === content.sha) return path
@@ -104,7 +119,11 @@ export async function keepCopy(
     ) {
       const from = remote
         ? await client.openVersion!(remote.fileId, remote.versionId, content)
-        : await fs.openRead!(source.path)
+        : await fs.openRead!(
+            source.path,
+            undefined,
+            (await fs.boundedReadAvailable?.(source.path)) === false ? EAGER_READ_CAP : undefined
+          )
       const mark = async (id: string) => {
         await turn.state.setMeta!('pull-private:' + id, '1')
       }
@@ -134,9 +153,9 @@ export async function keepCopy(
       if (content.size > MAX_TEXT_BYTES)
         throw new ConflictCopyError('restored conflict needs streaming copy support')
       const bytes = remote
-        ? await client.versionBytes(remote.fileId, remote.versionId)
+        ? await client.versionBytes?.(remote.fileId, remote.versionId)
         : await fs.read(source.path)
-      if (bytes.length !== content.size || (await sha256(bytes)) !== content.sha)
+      if (!bytes || bytes.length !== content.size || (await sha256(bytes)) !== content.sha)
         throw new ConflictCopyError('restored edit changed during recovery')
       if (!fs.conditionalFile)
         throw new ConflictCopyError('restored conflict needs conditional publication support')
