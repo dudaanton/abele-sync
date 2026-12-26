@@ -346,6 +346,7 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
       const requests: unknown[] = []
       const effects: unknown[] = []
       const verifiedNoOps = new Set<CommitOp>()
+      const mergedCreates: { fileId: string; path: string; sha: string; size: number }[] = []
       const makeClient = (token = server.token, connection = 'A') => {
         const client = new V2EngineClient(token, {
           fetch: (input, init) => {
@@ -377,6 +378,22 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
           const before = args[0].some((op) => op.op === 'move') ? await remote.manifest() : null
           try {
             const outcome = await send(...args)
+            for (const [index, op] of args[0].entries()) {
+              const result = outcome.body.results[index]
+              if (
+                op.op === 'create' &&
+                op.prefer === undefined &&
+                result?.status === 'merged' &&
+                result.sha !== op.sha &&
+                result.mtime > op.mtime
+              )
+                mergedCreates.push({
+                  fileId: result.file_id,
+                  path: op.path,
+                  sha: op.sha,
+                  size: op.size,
+                })
+            }
             const after = before ? await remote.manifest() : null
             if (before && after && before.next === null && after.next === null) {
               for (const [index, op] of args[0].entries()) {
@@ -1483,15 +1500,41 @@ for (const { intent, mode, event, local, checkpoint, large, extra, peer, recover
             (event === 'update' || event === 'withdrawal')
           ) {
             const recreated = bytes(equal)
+            const digest = await sha256(recreated)
+            const merged = mergedCreates.find(
+              (row) =>
+                row.fileId === id &&
+                row.path === target &&
+                row.sha === digest &&
+                row.size === recreated.length
+            )
             // A rename records these exact bytes at its pending destination.
             // A later head can replace them if the tracked bytes remain in history.
             if (
               interrupted.path === target &&
               interrupted.size === recreated.length &&
-              interrupted.sha === (await sha256(recreated))
+              interrupted.sha === digest
             ) {
               expect(
                 new Uint8Array(await makeClient().versionBytes(id, original.version_id))
+              ).toEqual(recreated)
+            } else if (
+              !peer &&
+              merged &&
+              ![...fs.snapshot()].some(
+                ([name, body]) =>
+                  !name.startsWith('.abele-sync/') && Buffer.from(body).equals(recreated)
+              )
+            ) {
+              // An independent recreation was uploaded. Newer-wins for a
+              // standalone attachment may leave the accepted bytes in history.
+              const history = makeClient()
+              const version = (await history.versions(merged.fileId)).find(
+                (row) => row.sha === digest && row.size === recreated.length
+              )
+              expect(version).toBeDefined()
+              expect(
+                new Uint8Array(await history.versionBytes(merged.fileId, version!.version_id))
               ).toEqual(recreated)
             } else {
               expect(
