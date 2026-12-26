@@ -352,7 +352,9 @@ export class PendingPullWrites {
     // the cleanup record owns the stage as soon as the ledger acknowledges it.
     if (pending.stageId && !underTurn)
       await tx.setMeta!(keyFor(pending.fileId), JSON.stringify(pending))
-    else await current.clear(pending.fileId)
+    // The restriction policy was applied above. clear() would also release
+    // a restriction that has just been handed to current-head recovery.
+    else await tx.setMeta!(keyFor(pending.fileId), null)
     const cleanup = { key, pending, acknowledged: false, done: false }
     const group = this.cleanups.get(pending.fileId) ?? []
     group.push(cleanup)

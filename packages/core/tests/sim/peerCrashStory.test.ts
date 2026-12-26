@@ -2013,6 +2013,11 @@ it(
   120_000
 )
 it(
+  'retains the head restriction when cleanup retires a superseded case move (seed 7271)',
+  () => recoveryMutationStory(7271),
+  120_000
+)
+it(
   'rechecks a held server move when its bytes survive at a third name (seed 7532)',
   () => recoveryMutationStory(7532),
   120_000
