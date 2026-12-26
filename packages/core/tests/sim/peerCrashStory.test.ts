@@ -1472,6 +1472,11 @@ it(
   () => recoveryMutationStory(3),
   120_000
 )
+it(
+  'clears an interrupted move when its paths are excluded (seed 18)',
+  () => recoveryMutationStory(18),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

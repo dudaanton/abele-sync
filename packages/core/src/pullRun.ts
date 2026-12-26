@@ -1861,6 +1861,24 @@ export class Puller {
         await finish(change)
         continue
       }
+      if (this.passedOver(change)) {
+        const base = await this.state.byFileId(change.file_id)
+        // No public path is affected when both ends are outside the selection.
+        // A peer restriction still fences placement, but cannot require it here.
+        if (!base || this.opts.filter.excluded(base.path, base.size)) {
+          try {
+            if (await this.passOver(change, base)) this.hold(change)
+            else {
+              await this.releaseExcludedMove(change)
+              this.resolve(change)
+            }
+          } catch (error) {
+            if (!(await this.retryFailure(change, error))) throw error
+          }
+          await finish(change)
+          continue
+        }
+      }
       if (peers?.blocks(change)) {
         this.hold(change)
         await finish(change)
@@ -2315,6 +2333,43 @@ export class Puller {
       const installed = await this.state.byFileId(change.file_id)
       if (installed?.sha === change.sha) local.set(change.sha, installed)
     } else attempt.held = true
+  }
+
+  private async releaseExcludedMove(change: ChangeItem): Promise<void> {
+    const peers = this.opts.peerPublications
+    if (!peers?.withEffectTurn || !peers.reconciliationOwner) return
+    const observed = await reconciliationById(this.state, change.file_id)
+    if (!observed || observed.connection !== peers.reconciliationOwner || observed.artifacts.length)
+      return
+    await peers.withEffectTurn(
+      () =>
+        transact(this.state, async (tx) => {
+          const record = await reconciliationById(tx, change.file_id)
+          if (
+            !record ||
+            record.revision !== observed.revision ||
+            record.artifacts.length ||
+            (await currentHeadOwners(tx)).has(change.file_id) ||
+            (await generationOf(tx)) !== record.generation
+          )
+            return
+          for (const path of record.paths) {
+            const stat = await this.fs.stat(path)
+            if (this.defers(path) || !this.opts.filter.excluded(path, stat?.size ?? 0)) return
+          }
+          if (record.incoming)
+            await this.placer.pending.publishCleanup(
+              tx,
+              { ...change, version_id: record.incoming.versionId },
+              false,
+              'retain'
+            )
+          await this.placer.pending.retireCompatibilityHandoff(tx, record.fileId)
+          if ((await tx.getMeta?.(`pull-write:${record.fileId}`)) == null)
+            await releaseReconciliation(tx, record.fileId, record.revision)
+        }),
+      this.opts.signal
+    )
   }
 
   /**
