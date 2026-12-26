@@ -14,7 +14,7 @@ import {
 import { pathOccupant } from './pathOccupant.js'
 import { retireConflictResidue } from './conflictResidue.js'
 import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
-import { olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
+import { generationOf, olderPull, pullHistoryKey, recordPull } from './pullHistory.js'
 import { currentHeadOwners } from './pullReconciliation.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
@@ -426,7 +426,7 @@ export class PullPlacer {
    * the disk would not let go of it — a folder or a link has taken the name — and the change
    * is held for a later pull, rather than the whole sync failing on it every time.
    */
-  async drop(entry: StateEntry, change?: ChangeItem): Promise<boolean> {
+  async drop(entry: StateEntry, change?: ChangeItem, skippedVersion = false): Promise<boolean> {
     if (await this.pending.refused(entry.fileId, [change?.path, change?.prev_path], entry))
       return false
     await this.settlement()
@@ -460,7 +460,31 @@ export class PullPlacer {
     const remove = async () => {
       if ((await this.opts.validatePreparedAuthority?.(entry.fileId)) === false) return false
       if (!(await authorized(this.state))) return false
-      if (!(await this.clearPath(entry.path, entry, () => authorized(this.state)))) return false
+      const historical =
+        skippedVersion && change?.op === 'delete' && change.seq > 0
+          ? await peers?.lookupInstallationHistory?.(entry.fileId)
+          : null
+      const newerInstallation =
+        historical?.entry.path === entry.path &&
+        historical.entry.versionId !== entry.versionId &&
+        historical.seq < change!.seq &&
+        historical.generation === (await generationOf(this.state)) &&
+        !(await olderPull(this.state, { file_id: entry.fileId, seq: historical.seq }, entry))
+      const unverifiedInstallation =
+        skippedVersion && historical === undefined && peers?.lookupInstallationHistory !== undefined
+      const observed =
+        newerInstallation || unverifiedInstallation ? await this.proof(entry.path, entry) : null
+      const keepRecreation =
+        observed?.sha === entry.sha &&
+        observed.size === entry.size &&
+        (unverifiedInstallation ||
+          observed.sha !== historical?.entry.sha ||
+          observed.size !== historical?.entry.size)
+      if (
+        !keepRecreation &&
+        !(await this.clearPath(entry.path, entry, () => authorized(this.state)))
+      )
+        return false
       if (!ownsTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
       let recorded = false
       await commitAppliedSettlement(

@@ -93,6 +93,11 @@ export interface PeerPublicationAccess {
   withEffectTurn?: PeerEffectTurn
 
   lookup(key: PeerPublicationKey): Promise<PeerPublication>
+  /** Recovery-only read of the existing installation row, without checking current bytes.
+   * Undefined means the host cannot establish whether a record exists. */
+  lookupInstallationHistory?(
+    fileId: string
+  ): Promise<Extract<PeerPublicationRecord, { status: 'published' }> | null | undefined>
   /** Stable connection ID enabling atomic registration in this ledger.
    * A host with one connection can omit both reconciliation ports. */
   reconciliationOwner?: string

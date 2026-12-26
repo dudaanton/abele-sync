@@ -1327,6 +1327,11 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
             withEffectTurn,
             reconciliationOwner: String(index),
             lookup: (key) => lookupPublication(disk, other, key, true),
+            lookupInstallationHistory: async (id) => {
+              const raw = await other.getMeta(publicationKey(id))
+              const row = raw ? (JSON.parse(raw) as StoredPublication) : null
+              return row?.status === 'published' ? row : null
+            },
             lookupReconciliation: (key) => lookupReconciliation([other], key),
             record: (tx, publication) => savePublication(disk, tx, publication),
           },

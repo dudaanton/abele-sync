@@ -309,6 +309,7 @@ export class SyncCycle {
     // without letting an inner recovery path enqueue itself behind that turn.
     const recoveryPeers = peerPort && {
       lookup: peerPort.lookup.bind(peerPort),
+      lookupInstallationHistory: peerPort.lookupInstallationHistory?.bind(peerPort),
       lookupReconciliation: peerPort.lookupReconciliation?.bind(peerPort),
       reconciliationOwner: peerPort.reconciliationOwner,
       record: peerPort.record?.bind(peerPort),

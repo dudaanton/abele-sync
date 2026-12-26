@@ -322,6 +322,7 @@ export class Puller {
         peerPublications: {
           withEffectTurn: peers.withEffectTurn.bind(peers),
           lookup: peers.lookup.bind(peers),
+          lookupInstallationHistory: peers.lookupInstallationHistory?.bind(peers),
           record: peers.record?.bind(peers),
           reconciliationOwner: peers.reconciliationOwner,
           lookupReconciliation: async (key) => {
@@ -2556,7 +2557,14 @@ export class Puller {
       // A delete of a file this device never had is nothing to do, not something done.
       if (entry === null) attempt.report.skipped++
       else if (await attempt.placer.edited(entry)) attempt.held = true
-      else if (await attempt.placer.drop(entry, change)) attempt.report.applied++
+      else if (
+        await attempt.placer.drop(
+          entry,
+          change,
+          (this.coverage.get(change.file_id) ?? change.seq) < change.seq
+        )
+      )
+        attempt.report.applied++
       else attempt.held = true
       return
     }

@@ -242,6 +242,7 @@ async function recoverPullWrites(
           ...opts,
           peerPublications: {
             lookup: peers.lookup.bind(peers),
+            lookupInstallationHistory: peers.lookupInstallationHistory?.bind(peers),
             lookupReconciliation: peers.lookupReconciliation?.bind(peers),
             reconciliationOwner: peers.reconciliationOwner,
             record: peers.record?.bind(peers),

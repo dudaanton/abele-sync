@@ -817,6 +817,7 @@ export class V2EngineClient implements EngineClient {
         peers = {
           ...port,
           lookup: port.lookup.bind(port),
+          lookupInstallationHistory: port.lookupInstallationHistory?.bind(port),
           withEffectTurn: port.withEffectTurn.bind(port),
           record: port.record?.bind(port),
           lookupReconciliation: async (key) => {
@@ -1056,7 +1057,43 @@ export class V2EngineClient implements EngineClient {
       (await replacesCapturedRemoval(fs, base?.path ?? event.path, base?.sha))
     const uninstalled =
       this.connectionInfo?.scope.kind === 'folder' ? await recreatedUninstalled(state) : null
-    const recreated = uninstalled !== null || (await recreatedAfterCapture(state))
+    let previousContent: ReturnType<typeof previousDepartureContent> | undefined
+    const readPrevious = () => (previousContent ??= previousDepartureContent(state, row))
+    const alreadyRecreated = uninstalled !== null || (await recreatedAfterCapture(state))
+    const previous =
+      !alreadyRecreated &&
+      base &&
+      peers?.lookupInstallationHistory &&
+      this.connectionInfo?.scope.kind === 'folder' &&
+      !this.authoredDepartures.has(event.path) &&
+      !this.onRemoval &&
+      !this.onRemovalCohort &&
+      !this.departureExcluded(event.path) &&
+      base.wirePath === event.path
+        ? await readPrevious()
+        : null
+    const newerInstallation =
+      base && previous && previous.version_id !== base.versionId
+        ? await peers?.lookupInstallationHistory?.(base.fileId)
+        : null
+    const installationBaseline =
+      newerInstallation?.generation === row.generation &&
+      newerInstallation?.entry.versionId === previous?.version_id &&
+      newerInstallation?.entry.path === base?.path &&
+      newerInstallation.seq < event.cursor
+        ? newerInstallation.entry
+        : newerInstallation === undefined
+          ? previous
+          : null
+    const observedAfterInstallation =
+      base && installationBaseline && (await fs.stat(base.path))
+        ? await freshFingerprintFile(fs, base.path, sha256, signal)
+        : null
+    const recreatedAfterInstallation =
+      observedAfterInstallation !== null &&
+      (observedAfterInstallation.sha !== installationBaseline?.sha ||
+        observedAfterInstallation.size !== installationBaseline?.size)
+    const recreated = alreadyRecreated || recreatedAfterInstallation
     const allowed = async (tx: StateStore) => {
       if (base && !recreated && row.sourceIdentity !== undefined) {
         const identity = await fs.fileIdentity?.(base.path)
@@ -1121,7 +1158,7 @@ export class V2EngineClient implements EngineClient {
           (fs.pathKey?.(base.path) ?? caseKey(base.wirePath)) !==
           (fs.pathKey?.(event.path) ?? caseKey(event.path))
         const paths = separate ? [base.path, event.path] : [base.path]
-        const previous = await previousDepartureContent(state, row)
+        const previous = await readPrevious()
         for (const path of paths) {
           if (path !== base.path && !previous && !interrupted) continue
           const observed = await fs.stat(path)
