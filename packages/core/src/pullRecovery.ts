@@ -1353,7 +1353,7 @@ async function recoverStandalonePullWrites(
       ) {
         if (intent.stageId !== undefined && (!client?.openVersion || !fs.reopenStage))
           throw new ExternalStateError('recovery-required')
-        if (preservedTarget && intent.seq !== undefined && client?.state && client.manifest) {
+        if (intent.seq !== undefined && client?.state && client.manifest) {
           const { head_seq: head } = await client.state()
           if (head > intent.seq) {
             const selected = await readCurrentHeads(
@@ -1369,6 +1369,7 @@ async function recoverStandalonePullWrites(
               // Use the same guarded return to the source as a withdrawn download.
               const from = intent.from
               if (
+                preservedTarget &&
                 from !== null &&
                 intent.sourceIdentity !== undefined &&
                 (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity &&

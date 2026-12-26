@@ -939,9 +939,13 @@ export class V2EngineClient implements EngineClient {
           return true
         }
     }
-    if (peers && base && !this.authoredDepartures.has(event.path)) {
+    if (peers && !this.authoredDepartures.has(event.path)) {
       const completedByPeer = async (tx: StateStore) => {
-        if ([event.path, base.path, base.wirePath].some((path) => this.departureExcluded(path)))
+        if (
+          [event.path, base?.path, base?.wirePath].some(
+            (path) => path !== undefined && this.departureExcluded(path)
+          )
+        )
           return null
         if (
           await new PendingPullWrites(tx, fs, true, this).refused(event.file_id, [event.path], base)
@@ -952,9 +956,18 @@ export class V2EngineClient implements EngineClient {
         if (
           proof.status !== 'removed' ||
           proof.generation !== row.generation ||
-          proof.fileId !== base.fileId
+          proof.fileId !== event.file_id
         )
           return null
+        // An interrupted replacement may have no ledger row here even
+        // though the peer installed and captured it before this departure.
+        if (!base)
+          return !current &&
+            proof.seq === event.cursor &&
+            proof.wirePath === event.path &&
+            (await fs.stat(proof.path)) === null
+            ? { proof, current }
+            : null
         // A prior peer capture can account for the missing object while this
         // ledger still carries the old baseline. Only acknowledge membership.
         if (proof.seq < event.cursor) {
@@ -1010,7 +1023,7 @@ export class V2EngineClient implements EngineClient {
           const confirmed = await completedByPeer(tx)
           if (!confirmed || confirmed.proof.revision !== completed.proof.revision) return false
           if (confirmed.current) await tx.delete(confirmed.current.path)
-          await commitRemoval(tx, base, fs)
+          if (base) await commitRemoval(tx, base, fs)
           await writeDepartureMark(tx, DEPARTURE_MARK, event.path, true)
           afterStateCommit(tx, () => {
             this.departed.add(event.path)
