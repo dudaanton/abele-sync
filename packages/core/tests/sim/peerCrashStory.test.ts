@@ -3,7 +3,7 @@ import { currentHeadOwners, lookupReconciliation } from '../../src/pullReconcili
 import { TransferBudget, type AtomicStage } from '../../src/streaming.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { expect, it } from 'vitest'
-import type { CommitOp, V2CommitOp } from '@abele/sync-protocol'
+import type { CommitOp, CommitOpResult, V2CommitOp } from '@abele/sync-protocol'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import {
   SyncEngine,
@@ -1158,6 +1158,10 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
   const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []
   const rejectedMoves: { op: Extract<CommitOp, { op: 'move' }>; message: string }[] = []
+  const acceptedMoves: {
+    op: Extract<CommitOp, { op: 'move' }>
+    receipt: Extract<CommitOpResult, { status: 'applied' }>
+  }[] = []
   const cuts: string[] = []
   const networkInsideTurn: string[] = []
   const stageSaves = new Set([
@@ -1220,7 +1224,9 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         return answer.then((outcome) => {
           for (const [index, op] of args[0].entries()) {
             const result = outcome.body.results[index]
-            if (op.op === 'move' && result?.status === 'rejected' && result.code === 'path_taken')
+            if (op.op !== 'move') continue
+            if (result?.status === 'applied') acceptedMoves.push({ op, receipt: result })
+            if (result?.status === 'rejected' && result.code === 'path_taken')
               rejectedMoves.push({ op, message: result.message })
           }
           return outcome
@@ -1411,10 +1417,11 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
       }
     }
     expect(fs.stages.size).toBe(0)
+    const writtenSha = written && (await sha256(written))
     const restoredRename =
       written &&
       renamed &&
-      renamed.sha === (await sha256(written)) &&
+      renamed.sha === writtenSha &&
       remoteAction === 'restore' &&
       live.some((row) => row.file_id === first.file_id && row.path === renamed?.path)
     const competingMove =
@@ -1428,11 +1435,29 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
               row.file_id === op.file_id && message === `the file has since moved to ${row.path}`
           )
       )
+    const acceptedRename =
+      written &&
+      renamed &&
+      acceptedMoves.find(
+        ({ op, receipt }) =>
+          op.file_id === first.file_id &&
+          op.to_path === renamed?.path &&
+          receipt.file_id === first.file_id &&
+          receipt.path === renamed?.path &&
+          receipt.sha !== writtenSha &&
+          live.some((row) => row.file_id === receipt.file_id && row.path === receipt.path)
+      )
     if (written && competingMove) {
       // The server explicitly rejected a divergent rename. Verify the
       // bytes the person moved are still retrievable from its exact base.
       expect(
         new Uint8Array(await scopedRemote.content(first.file_id, competingMove.op.base_version_id))
+      ).toEqual(written)
+    } else if (written && acceptedRename) {
+      // The rename carried the current server bytes. The exact submitted
+      // base must still contain the bytes that were moved on disk.
+      expect(
+        new Uint8Array(await scopedRemote.content(first.file_id, acceptedRename.op.base_version_id))
       ).toEqual(written)
     } else if (written && renamed && restoredRename) {
       // A server restore changes the live bytes. Prove the rename reached
@@ -1474,6 +1499,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false) {
         scenario,
         cuts,
         sent,
+        acceptedMoves,
         networkInsideTurn,
         disk: await fs.traceSnapshot(),
       }),
@@ -1489,6 +1515,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it(
+  'verifies the exact base of a rename accepted with newer bytes (seed 192)',
+  () => recoveryMutationStory(192),
+  120_000
+)
 it(
   'clears the standalone conflict-copy stage after interrupted recovery (seed 537)',
   () => recoveryMutationStory(537),
