@@ -483,9 +483,13 @@ export class Puller {
   private async reserveDisplacedSource(change: ChangeItem): Promise<boolean> {
     const peers = this.opts.peerPublications
     if (
-      !peers?.withEffectTurn ||
-      !peers.reconciliationOwner ||
-      !this.opts.protectMissing ||
+      (peers &&
+        (!peers.withEffectTurn || !peers.reconciliationOwner || !this.opts.protectMissing)) ||
+      (!peers &&
+        (change.op !== 'move' ||
+          change.prev_path === null ||
+          this.fs.pathKey === undefined ||
+          this.fs.pathKey(change.prev_path) !== this.fs.pathKey(change.path))) ||
       this.recoveryOwners.has(change.file_id) ||
       change.sha === null ||
       change.size === null
@@ -493,80 +497,81 @@ export class Puller {
       return false
     const { file_id: id, path: target, sha, size } = change
     const generation = await generationOf(this.state)
-    const revision = await peers.withEffectTurn(
-      () =>
-        transact(this.state, async (tx) => {
-          const base = await tx.byFileId(id)
-          const source = base?.path ?? change.prev_path
-          const aliases =
-            source !== null &&
-            source !== target &&
-            this.fs.pathKey !== undefined &&
-            this.fs.pathKey(source) === this.fs.pathKey(target)
+    const reserve = () =>
+      transact(this.state, async (tx) => {
+        const base = await tx.byFileId(id)
+        const source = base?.path ?? change.prev_path
+        const aliases =
+          source !== null &&
+          source !== target &&
+          this.fs.pathKey !== undefined &&
+          this.fs.pathKey(source) === this.fs.pathKey(target)
+        if (
+          source === null ||
+          (!peers && (base !== null || !aliases)) ||
+          (!base && (change.op !== 'move' || !aliases)) ||
+          base?.wirePath === target ||
+          (await generationOf(tx)) !== generation ||
+          (await olderPull(tx, change, base)) ||
+          (await tx.getJournal()) ||
+          (await tx.getMeta?.(`pull-write:${id}`)) != null ||
+          (await reconciliationById(tx, id)) ||
+          this.defers(target) ||
+          this.defers(base?.wirePath ?? source) ||
+          this.opts.filter.excluded(target, size) ||
+          this.opts.filter.excluded(base?.wirePath ?? source, base?.size ?? size) ||
+          hostPathRefusal(this.fs, target) ||
+          (await placementRefusal(this.client, tx, change, base))
+        )
+          return null
+        for (const path of [source, target])
+          if ((await reconciliationByPath(tx, path)).length) return null
+        if (peers && !(await peerPullAllowed(peers, tx, change, base))) return null
+        const sourcePresent = !aliases && (await this.fs.stat(source)) !== null
+        if (sourcePresent) return null
+        if ((await this.fs.stat(target)) === null) {
           if (
-            source === null ||
-            (!base && (change.op !== 'move' || !aliases)) ||
-            base?.wirePath === target ||
-            (await generationOf(tx)) !== generation ||
-            (await olderPull(tx, change, base)) ||
-            (await tx.getJournal()) ||
-            (await tx.getMeta?.(`pull-write:${id}`)) != null ||
-            (await reconciliationById(tx, id)) ||
-            this.defers(target) ||
-            this.defers(base?.wirePath ?? source) ||
-            this.opts.filter.excluded(target, size) ||
-            this.opts.filter.excluded(base?.wirePath ?? source, base?.size ?? size) ||
-            hostPathRefusal(this.fs, target) ||
-            (await placementRefusal(this.client, tx, change, base))
+            !base ||
+            !aliases ||
+            change.op !== 'move' ||
+            change.prev_path !== base.wirePath ||
+            this.isNoted(change, base)
           )
             return null
-          for (const path of [source, target])
-            if ((await reconciliationByPath(tx, path)).length) return null
-          if (!(await peerPullAllowed(peers, tx, change, base))) return null
-          const sourcePresent = !aliases && (await this.fs.stat(source)) !== null
-          if (sourcePresent) return null
-          if ((await this.fs.stat(target)) === null) {
-            if (
-              !base ||
-              !aliases ||
-              change.op !== 'move' ||
-              change.prev_path !== base.wirePath ||
-              this.isNoted(change, base)
-            )
-              return null
-            if (
-              planRecovery({
-                evidence: 'pending',
-                scope: 'included',
-                head: 'live',
-                source: { kind: 'absent' },
-                target: { kind: 'absent' },
-                absenceExplained: true,
-              }) !== 'restore head'
-            )
-              return null
-          }
-          this.assertClaim()
-          const revision = crypto.randomUUID()
-          await writeReconciliation(tx, id, {
-            schema: 1,
-            connection: peers.reconciliationOwner!,
-            generation,
-            revision,
-            fileId: id,
-            paths: [target, source],
-            interruptedMove: true,
-            baseline: base,
-            incoming: { versionId: change.version_id, sha, size },
-            artifacts: [],
-          })
-          const owners = await currentHeadOwners(tx)
-          owners.set(id, revision)
-          await saveCurrentHeadOwners(tx, owners)
-          return revision
-        }),
-      this.opts.signal
-    )
+          if (
+            planRecovery({
+              evidence: 'pending',
+              scope: 'included',
+              head: 'live',
+              source: { kind: 'absent' },
+              target: { kind: 'absent' },
+              absenceExplained: true,
+            }) !== 'restore head'
+          )
+            return null
+        }
+        this.assertClaim()
+        const revision = crypto.randomUUID()
+        await writeReconciliation(tx, id, {
+          schema: 1,
+          connection: peers?.reconciliationOwner ?? 'local',
+          generation,
+          revision,
+          fileId: id,
+          paths: [target, source],
+          interruptedMove: true,
+          baseline: base,
+          incoming: { versionId: change.version_id, sha, size },
+          artifacts: [],
+        })
+        const owners = await currentHeadOwners(tx)
+        owners.set(id, revision)
+        await saveCurrentHeadOwners(tx, owners)
+        return revision
+      })
+    const revision = peers?.withEffectTurn
+      ? await peers.withEffectTurn(reserve, this.opts.signal)
+      : await reserve()
     if (!revision) return false
     this.recoveryOwners.set(id, revision)
     return true
