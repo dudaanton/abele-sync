@@ -2,6 +2,7 @@ import { sourceRecreation } from './sourceRecreation.js'
 import type { FileSystem } from './fs.js'
 import { caseKey } from '@abele/sync-protocol'
 import type { StateEntry, StateStore } from './state.js'
+import { transact } from './stateTransaction.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 
 /** Names an uncertain commit can still publish when its result is replayed. */
@@ -250,11 +251,27 @@ export async function currentHeadOwners(state: StateStore): Promise<Map<string, 
   return new Map(JSON.parse((await state.getMeta?.(CURRENT_HEAD_OWNERS)) ?? '[]'))
 }
 
+async function releaseOwnerlessRestriction(state: StateStore, record: ReconciliationRecord) {
+  const { fileId, revision } = record
+  const owned = async (tx: StateStore) =>
+    (await tx.getMeta?.(`pull-write:${fileId}`)) != null ||
+    (await currentHeadOwners(tx)).get(fileId) === revision
+  if (!state.setMeta || record.artifacts.length || (await owned(state))) return false
+  return transact(state, async (tx) => {
+    const current = await reconciliationById(tx, fileId)
+    if (current?.revision !== revision || current.artifacts.length || (await owned(tx)))
+      return false
+    await releaseReconciliation(tx, fileId, revision)
+    return true
+  })
+}
+
 /** Names reserved by unfinished local effects, read without inspecting file bodies. */
 export async function recoveryScanPaths(
   state: StateStore,
   noPullIntents = false,
-  heldSources?: { fs: FileSystem; paths: Set<string> }
+  heldSources?: { fs: FileSystem; paths: Set<string> },
+  settleOwnerless = false
 ): Promise<Set<string>> {
   const paths = new Set<string>()
   const keys = await state.metadataKeys?.(prefix + 'file:')
@@ -266,6 +283,7 @@ export async function recoveryScanPaths(
     await work.step()
     const record = await reconciliationById(state, id)
     if (!record || (owners && owners.get(id) !== record.revision)) continue
+    if (settleOwnerless && (await releaseOwnerlessRestriction(state, record))) continue
     for (const path of record.paths) paths.add(caseKey(path))
   }
   for (const key of noPullIntents ? [] : ((await state.metadataKeys?.('pull-write:')) ?? [])) {

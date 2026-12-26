@@ -24,6 +24,31 @@ const original = { sha: 'original', size: 1, fileId: 'file' }
 const received = { sha: 'received', size: 1, fileId: 'file' }
 const local = { sha: 'local', size: 1, fileId: 'file' }
 
+it('settles an ownerless restriction before a standalone scan and keeps a live head handoff', async () => {
+  const state = new MemoryStateStore()
+  const fs = new MemoryFileSystem()
+  for (const id of ['orphan', 'handoff']) {
+    await writeReconciliation(state, id, {
+      schema: 1,
+      connection: 'former-peer',
+      generation: null,
+      revision: id,
+      fileId: id,
+      paths: [id + '.md'],
+      baseline: null,
+      incoming: null,
+      artifacts: [],
+    })
+  }
+  await state.setMeta('reconciliation-current-head', JSON.stringify([['handoff', 'handoff']]))
+
+  const result = await peerScanFilter(undefined, fs, state, { excluded: () => false }, {})
+
+  expect(result.filter.excluded('orphan.md', 1)).toBe(false)
+  expect(await reconciliationByPath(state, 'orphan.md')).toEqual([])
+  expect(result.filter.excluded('handoff.md', 1)).toBe(true)
+})
+
 it('skips per-file restriction lookups in an unchanged 30,000-entry vault', async () => {
   const fs = new MemoryFileSystem()
   const state = new MemoryStateStore()

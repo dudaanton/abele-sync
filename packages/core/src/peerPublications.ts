@@ -424,7 +424,7 @@ export async function peerScanFilter(
 ) {
   const protectedPaths = knownRecoveryPaths
     ? new Set(knownRecoveryPaths)
-    : await recoveryScanPaths(state, noPullIntents)
+    : await recoveryScanPaths(state, noPullIntents, undefined, !port)
   for (const path of pendingCaptures?.paths ?? []) protectedPaths.add(caseKey(path))
   for (const id of pendingCaptures?.fileIds ?? []) {
     const entry = await state.byFileId(id)
