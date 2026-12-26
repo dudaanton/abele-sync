@@ -1269,8 +1269,6 @@ export async function recoverRemovals(
           const settled = await transact(state, async (tx) => {
             const current = await tx.byFileId(base.fileId)
             if (
-              !current ||
-              !same(current, base) ||
               (await tx.getMeta?.(row.decision!)) !== raw ||
               (await tx.getMeta?.(pointerKey(base))) !== row.id ||
               (await generationOf(tx)) !== generation ||
@@ -1279,7 +1277,8 @@ export async function recoverRemovals(
             )
               return false
             checkCancellation(policy.signal)
-            await tx.delete(base.path)
+            // The capture owns the old victim. A newer ledger row settles with its own tombstone.
+            if (current && same(current, base)) await tx.delete(base.path)
             await commitRemoval(tx, base, fs)
             const eviction = `pull-evict:${base.fileId}`
             if ((await tx.getMeta?.(eviction)) === JSON.stringify(base)) {
