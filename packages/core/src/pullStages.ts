@@ -1,12 +1,11 @@
 import type { FileSystem } from './fs.js'
 import { EngineError } from './errors.js'
-import type { PendingPullWrite } from './pullRecovery.js'
 export const stageMissing = (error: unknown) =>
   (error as { code?: string } | null)?.code === 'ENOENT'
 
 export async function provenUninstalled(
   fs: FileSystem | undefined,
-  pending: PendingPullWrite
+  pending: { receiptId?: string; stageId?: string; target: string; sha: string | null }
 ): Promise<boolean> {
   if (pending.receiptId && !pending.stageId)
     return (
