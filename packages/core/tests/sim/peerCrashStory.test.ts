@@ -1588,6 +1588,11 @@ it(
   () => recoveryMutationStory(104),
   120_000
 )
+it(
+  'retires a tombstone beneath a verified peer replacement (seed 105)',
+  () => recoveryMutationStory(105),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

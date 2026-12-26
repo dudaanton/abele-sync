@@ -1900,7 +1900,12 @@ export class Puller {
           continue
         }
       }
-      if (change.op === 'delete' && (await this.publishRecoveredDeletion(change))) {
+      if (
+        change.op === 'delete' &&
+        ((await this.publishRecoveredDeletion(change)) ||
+          (peers?.blocks(change) &&
+            (await this.settleDeletionUnderReplacement(change, destinations.get(change.path)))))
+      ) {
         this.resolve(change)
         await finish(change)
         continue
@@ -2359,6 +2364,61 @@ export class Puller {
       const installed = await this.state.byFileId(change.file_id)
       if (installed?.sha === change.sha) local.set(change.sha, installed)
     } else attempt.held = true
+  }
+
+  /** Settle only a ledger entry when the feed and peer agree that a later
+   * identity already owns its public path. No filesystem removal is needed. */
+  private async settleDeletionUnderReplacement(change: ChangeItem, replacement?: ChangeItem) {
+    const peers = this.opts.peerPublications
+    if (
+      !peers?.withEffectTurn ||
+      !replacement ||
+      replacement.seq <= change.seq ||
+      replacement.file_id === change.file_id ||
+      this.defers(change.path)
+    )
+      return false
+    return peers.withEffectTurn(
+      () =>
+        transact(this.state, async (tx) => {
+          const base = await tx.byFileId(change.file_id)
+          if (
+            !base ||
+            base.path !== change.path ||
+            base.wirePath !== change.path ||
+            (await tx.getJournal()) ||
+            (await tx.getMeta?.(`pull-write:${change.file_id}`)) != null ||
+            (await reconciliationById(tx, change.file_id)) ||
+            (await olderPull(tx, change, base)) ||
+            (await readStaged(tx)).some(({ file_id }) => file_id === change.file_id)
+          )
+            return false
+          for (const key of [{ fileId: base.fileId }, { path: base.path }]) {
+            const restriction = await peers.lookupReconciliation?.(key)
+            if (restriction && restriction.status !== 'none') return false
+          }
+          const proof = await peers.lookup({ path: base.path })
+          const generation = await generationOf(tx)
+          if (
+            proof.status !== 'published' ||
+            proof.generation !== generation ||
+            proof.seq !== replacement.seq ||
+            proof.entry.fileId !== replacement.file_id ||
+            proof.entry.versionId !== replacement.version_id ||
+            proof.entry.sha !== replacement.sha ||
+            proof.entry.size !== replacement.size ||
+            proof.entry.wirePath !== replacement.path ||
+            proof.observed?.path !== base.path
+          )
+            return false
+          this.assertClaim()
+          await tx.delete(base.path)
+          await recordPull(tx, change, true, generation)
+          await publishPeerSettlement(peers, tx, base, change, { status: 'removed' })
+          return true
+        }),
+      this.opts.signal
+    )
   }
 
   /** A capture recovered against the manifest may retire its ledger entry
