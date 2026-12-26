@@ -16,7 +16,7 @@ import type { StateEntry, StateStore } from './state.js'
 import { replayAuthority } from './replayAuthority.js'
 import { pathOccupant } from './pathOccupant.js'
 import type { FileInfo, FileSystem } from './fs.js'
-import { discardPullStage, stageMissing } from './pullStages.js'
+import { discardPullStage, provenUninstalled } from './pullStages.js'
 import { DEFERRED_KEY, parse, type Filed } from './deferredFile.js'
 import { commitAppliedSettlement } from './settlement.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
@@ -696,22 +696,6 @@ export class PendingPullWrites {
     return (await this.read(fileId)) === null
   }
 
-  async provenUninstalled(pending: PendingPullWrite): Promise<boolean> {
-    if (pending.receiptId && !pending.stageId)
-      return (
-        !!pending.sha &&
-        (await this.fs?.installedFile?.(pending.receiptId, pending.target, pending.sha)) === false
-      )
-    if (!pending.stageId || pending.receiptId || !this.fs?.reopenStage) return false
-    try {
-      const stage = await this.fs.reopenStage(pending.stageId)
-      return (await stage.installed?.()) === false
-    } catch (error) {
-      if (stageMissing(error)) return false
-      throw error
-    }
-  }
-
   /** A peer can replace a move baseline once its original object has left the
    * source. At the old destination, that object must either be accounted for
    * by the peer installation or have left as well. A recreated object belongs
@@ -756,7 +740,7 @@ export class PendingPullWrites {
       if (pending.from !== null && !(await this.relinquishedMove(pending, false))) return false
       // The buffered move records its receipt before the installation.
       const onlyMove = pending.from !== null && !pending.stageId && !pending.receiptId
-      return (onlyMove || (await this.provenUninstalled(pending))) && (await reverify())
+      return (onlyMove || (await provenUninstalled(this.fs, pending))) && (await reverify())
     })
   }
 
@@ -793,7 +777,7 @@ export class PendingPullWrites {
       async () =>
         (pending.from !== null
           ? await this.relinquishedMove(pending, !movedBeyondTarget)
-          : sameVersion || (await this.provenUninstalled(pending))) && (await reverify())
+          : sameVersion || (await provenUninstalled(this.fs, pending))) && (await reverify())
     )
   }
 

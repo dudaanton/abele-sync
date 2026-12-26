@@ -1,4 +1,5 @@
 import { readStaged } from './defer.js'
+import { provenUninstalled } from './pullStages.js'
 import {
   currentHeadOwners,
   journalRecoveryRestrictions,
@@ -465,9 +466,7 @@ async function recoverPullWrites(
           continue
         }
         const uninstalledCreate =
-          intent.base === null &&
-          intent.from === null &&
-          (await placer.pending.provenUninstalled(intent))
+          intent.base === null && intent.from === null && (await provenUninstalled(fs, intent))
         const converted = await transact(state, async (tx) => {
           if (!tx.getMeta || !tx.setMeta)
             throw new EngineError('io', 'reconciliation storage unavailable')
