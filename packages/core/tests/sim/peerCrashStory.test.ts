@@ -1583,6 +1583,11 @@ it(
   () => recoveryMutationStory(110),
   120_000
 )
+it(
+  'clears a settled case-only move without host file identity (seed 104)',
+  () => recoveryMutationStory(104),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

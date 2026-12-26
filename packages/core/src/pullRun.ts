@@ -1141,6 +1141,19 @@ export class Puller {
                 const identity = await this.fs.fileIdentity?.(path)
                 if (identity != null && identity === (await this.fs.fileIdentity?.(entry.path)))
                   continue
+                if (identity == null) {
+                  // stat accepts aliases on a case-insensitive host. The
+                  // listing exposes the exact names when identity is absent.
+                  const work = new ScanWork(scanScheduling(tx))
+                  let onlyTarget = false
+                  for await (const listed of this.fs.list()) {
+                    await work.step()
+                    if (caseKey(listed.path) !== caseKey(entry.path)) continue
+                    onlyTarget = listed.path === entry.path
+                    if (!onlyTarget) break
+                  }
+                  if (onlyTarget) continue
+                }
               }
             }
             // A completed departure leaves excluded public bytes in place.
