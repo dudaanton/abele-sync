@@ -1080,14 +1080,7 @@ export class V2EngineClient implements EngineClient {
         const separate =
           (fs.pathKey?.(base.path) ?? caseKey(base.wirePath)) !==
           (fs.pathKey?.(event.path) ?? caseKey(event.path))
-        const paths =
-          interrupted && separate
-            ? [base.path, event.path]
-            : !separate
-              ? [base.path]
-              : separate && (await fs.stat(base.path)) === null
-                ? [event.path]
-                : []
+        const paths = separate ? [base.path, event.path] : [base.path]
         const previous = await previousDepartureContent(state, row)
         for (const path of paths) {
           if (path !== base.path && !previous && !interrupted) continue
