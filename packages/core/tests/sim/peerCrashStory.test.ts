@@ -1747,6 +1747,10 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
     const live = head.items
       .filter((row) => row.kind !== 'directory')
       .filter((row) => !excluded(row.path))
+    if (effect === 'create' && local === 'none' && remoteAction === 'rename') {
+      expect(live.map((row) => row.file_id)).toEqual([first.file_id])
+      expect(await fs.stat(source)).toBeNull()
+    }
     for (const state of ledgers) {
       expect(await currentHeadOwners(state)).toEqual(new Map())
       expect(await lookupReconciliation([state], { fileId: first.file_id })).toEqual({
@@ -2008,6 +2012,11 @@ it(
 it(
   'uses the exact peer installation as the baseline for a recreation (seed 8511)',
   () => recoveryMutationStory(8511),
+  120_000
+)
+it(
+  'retires a receipted create after a peer installs a newer name (seed 8667)',
+  () => recoveryMutationStory(8667),
   120_000
 )
 

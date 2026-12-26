@@ -43,6 +43,7 @@ import { generationOf, olderPull, recordKnown } from './pullHistory.js'
 import { replayAuthority } from './replayAuthority.js'
 import { GENERATION_KEY } from './restoreGeneration.js'
 import { pullDepartureAliasKey } from './departureMarks.js'
+import { finishRetainedArrival, retainRemoval } from './removalRetention.js'
 import { EngineError } from './errors.js'
 
 interface Intent {
@@ -539,6 +540,73 @@ async function recoverPullWrites(
       let priorPeerBase: { entry: StateEntry; seq: number } | undefined
       let peerOwnsDestination = false
       if (!(await allowed())) {
+        const peerHead = await peers?.lookup({ fileId })
+        if (
+          peers &&
+          entry === null &&
+          intent.base === null &&
+          intent.from === null &&
+          intent.receiptId &&
+          !intent.rollback &&
+          intent.seq !== undefined &&
+          intent.sha !== null &&
+          intent.size !== null &&
+          peerHead?.status === 'published' &&
+          peerHead.generation === (await generationOf(state)) &&
+          peerHead.entry.fileId === fileId &&
+          peerHead.observed?.path === peerHead.entry.path &&
+          peerHead.seq > intent.seq &&
+          peerHead.entry.sha === intent.sha &&
+          peerHead.entry.size === intent.size &&
+          (fs.pathKey?.(peerHead.entry.path) ?? caseKey(peerHead.entry.path)) !==
+            (fs.pathKey?.(intent.target) ?? caseKey(intent.target))
+        ) {
+          // A peer installed the newer name, leaving our earlier receipted
+          // create behind. Account for it before the peer can retire this intent.
+          const expected = { sha: intent.sha, size: intent.size }
+          const receipt = intent.receiptId
+          const authorize = async () => {
+            const current = await peers.lookup({ fileId })
+            const target = await peers.lookup({ path: intent.target })
+            return (
+              current.status === 'published' &&
+              current.revision === peerHead.revision &&
+              current.generation === (await generationOf(state)) &&
+              target.status === 'none' &&
+              (!peers.lookupReconciliation ||
+                ((await peers.lookupReconciliation({ fileId })).status === 'none' &&
+                  (await peers.lookupReconciliation({ path: intent.target })).status === 'none')) &&
+              (await state.getMeta?.(owner)) === raw &&
+              (await state.byFileId(fileId)) === null &&
+              (await pathOccupant(fs, state, intent.target, fileId)) === null &&
+              ((await fs.stat(intent.target)) === null ||
+                (await fs.installedFile?.(receipt, intent.target, expected.sha)) === true)
+            )
+          }
+          const source = await fs.stat(intent.target)
+          if (await authorize()) {
+            const identity = (await fs.fileIdentity?.(intent.target)) ?? undefined
+            if (!source) await finishRetainedArrival(fs, intent.target, expected, authorize)
+            const accountedFor = source
+              ? await retainRemoval(
+                  fs,
+                  {
+                    path: intent.target,
+                    expected: { ...expected, identity, mtime: source.mtime },
+                    effect: { kind: 'remove' },
+                    authorize,
+                  },
+                  { peerAware: true }
+                )
+              : (await fs.stat(intent.target)) === null
+            if (accountedFor) {
+              await placer.settled(change)
+              await placer.pending.flushCleanup()
+              await transact(state, clearRetries)
+              continue
+            }
+          }
+        }
         // A stopped peer's move can already have been completed by this
         // connection. A crash before publication leaves our receipt and
         // both restrictions. Its receipt can prove a newer install even
@@ -599,7 +667,7 @@ async function recoverPullWrites(
               destinationProof.observed?.path === intent.target))
         // A peer installed a newer source version before this ledger moved
         // a different object. Import its baseline without adopting the move.
-        const proof = await peers?.lookup({ fileId })
+        const proof = peerHead
         if (
           proof?.status === 'published' &&
           proof.observed === null &&
