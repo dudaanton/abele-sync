@@ -1274,8 +1274,8 @@ export async function recoverRemovals(
         (journalBlocks?.(decision?.base.fileId, [row.path]) ||
           (!(await pathAvailable(state, row.path)) &&
             !(
-              decision?.id === row.id &&
-              decision.base.path === row.path &&
+              ((!row.decision && !row.publication) ||
+                (decision?.id === row.id && decision.base.path === row.path)) &&
               row.phase === 'prepared' &&
               (await fs.stat(row.victim)) === null
             )))
