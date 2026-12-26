@@ -262,7 +262,14 @@ export class PeerBaselines {
       const base = await this.state.byFileId(identity(result))
       // A held feed can pin the cursor behind a version already recorded by
       // this ledger. Older peer evidence cannot obstruct that version.
-      if (await olderPull(this.state, { file_id: identity(result), seq: result.seq }, base))
+      if (
+        await olderPull(
+          this.state,
+          { file_id: identity(result), seq: result.seq },
+          base,
+          result.status === 'removed' && base !== null && base.wirePath !== result.wirePath
+        )
+      )
         continue
       if (result.seq <= cursor) {
         if (result.status === 'removed') {
@@ -506,7 +513,15 @@ export async function peerOwnershipAllowed(
     const id = identity(proof)
     const row = base ? base.row : await state.byFileId(id)
     if (proof.status === 'removed') {
-      if (row?.fileId === id && !(await olderPull(state, { file_id: id, seq: proof.seq }, row)))
+      if (
+        row?.fileId === id &&
+        !(await olderPull(
+          state,
+          { file_id: id, seq: proof.seq },
+          row,
+          row.wirePath !== proof.wirePath
+        ))
+      )
         return false
       continue
     }

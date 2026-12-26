@@ -19,7 +19,8 @@ export const generationOf = async (state: StateStore): Promise<string | null> =>
 export async function olderPull(
   state: StateStore,
   change: Pick<ChangeItem, 'file_id' | 'seq'> & Partial<Pick<ChangeItem, 'version_id'>>,
-  entry: StateEntry | null
+  entry: StateEntry | null,
+  includeEqualLive = false
 ): Promise<boolean> {
   const raw = await state.getMeta?.(pullHistoryKey(change.file_id))
   if (raw == null) return false
@@ -37,6 +38,7 @@ export async function olderPull(
   // upload gets every one of its own files back this way.
   return (
     (change.seq < applied.seq ||
+      (includeEqualLive && !applied.absent && change.seq === applied.seq) ||
       (applied.absent && change.seq === applied.seq && change.version_id === applied.version)) &&
     (applied.absent ? entry === null : entry?.versionId === applied.version) &&
     applied.generation === (await generationOf(state))

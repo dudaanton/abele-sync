@@ -27,6 +27,45 @@ import type { PushDisk } from '../../src/pushDisk.js'
 import type { Verdicts } from '../../src/pushVerdicts.js'
 import { SimScheduler } from './scheduler.js'
 
+it('keeps a wider connection placement when the same move removes the narrow placement', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const peer = new MemoryStateStore()
+  const bytes = new Uint8Array([1])
+  const old = {
+    fileId: 'f',
+    path: 'old.bin',
+    wirePath: 'old.bin',
+    versionId: 'v1',
+    sha: await sha256(bytes),
+    size: bytes.length,
+    mtime: 1,
+  }
+  await state.put(old)
+  await recordPull(state, { file_id: 'f', version_id: 'v1', seq: 1 })
+  await savePublication(fs, peer, {
+    status: 'removed',
+    fileId: 'f',
+    path: old.path,
+    wirePath: old.wirePath,
+    versionId: 'departure:v1',
+    seq: 2,
+    generation: null,
+  })
+  const moved = { ...old, path: 'new.bin', wirePath: 'new.bin', versionId: 'v2' }
+  await fs.writeAtomic(moved.path, bytes, 1)
+  await state.delete(old.path)
+  await state.put(moved)
+  await recordPull(state, { file_id: 'f', version_id: moved.versionId, seq: 2 })
+  await state.setCursor(2)
+  const port = {
+    lookup: (key: Parameters<typeof lookupPublication>[2]) => lookupPublication(fs, peer, key),
+  }
+  await new PeerBaselines(port, fs, state, { excluded: () => false }).reconcile({ fileId: 'f' })
+  expect(await state.byFileId('f')).toEqual(moved)
+  expect(await peerOwnershipAllowed(port, state, [{ fileId: 'f' }])).toBe(true)
+})
+
 it('allows a later placement to pass an absent older peer publication', async () => {
   const fs = new MemoryFileSystem()
   const state = new MemoryStateStore()
