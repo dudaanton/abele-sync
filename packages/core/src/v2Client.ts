@@ -1020,23 +1020,38 @@ export class V2EngineClient implements EngineClient {
     }
     const recreatedSource = !retain && (await this.recreatedDepartureSource(state, fs, row))
     if (base && !retain && !recreated && !recreatedSource) {
-      // A missed move can leave edits at the departed name while the ledger
-      // still points to an absent source. Preserve bytes distinct from both
-      // known versions before excluding the departed name from scanning.
-      if (
-        this.connectionInfo?.scope.kind === 'folder' &&
-        (base.wirePath === event.path ||
-          (caseKey(base.wirePath) !== caseKey(event.path) && (await fs.stat(base.path)) === null))
-      ) {
+      // An unfinished move can leave edits at either name. Its departure
+      // must account for both before revoking the placement intent.
+      if (this.connectionInfo?.scope.kind === 'folder') {
+        const record = await reconciliationById(state, base.fileId)
+        const interrupted =
+          record?.interruptedMove &&
+          record.generation === row.generation &&
+          record.baseline?.path === base.path &&
+          record.baseline.versionId === base.versionId &&
+          record.paths.includes(event.path)
+        const separate = caseKey(base.wirePath) !== caseKey(event.path)
+        const paths =
+          interrupted && separate
+            ? [base.path, event.path]
+            : base.wirePath === event.path
+              ? [base.path]
+              : separate && (await fs.stat(base.path)) === null
+                ? [event.path]
+                : []
         const previous = await previousDepartureContent(state, row)
-        const path = base.wirePath === event.path ? base.path : event.path
-        const observed = (previous || path === base.path) && (await fs.stat(path))
-        const occupant = observed && (await pathOccupant(fs, state, path, base.fileId))
-        if (observed && (!occupant || occupant.fileId === base.fileId)) {
+        for (const path of paths) {
+          if (path !== base.path && !previous && !interrupted) continue
+          const observed = await fs.stat(path)
+          if (!observed) continue
+          const occupant = await pathOccupant(fs, state, path, base.fileId)
+          if (occupant && occupant.fileId !== base.fileId) continue
           const content = await freshFingerprintFile(fs, path, sha256, signal)
           if (
             content.sha !== base.sha &&
-            content.sha !== previous?.sha &&
+            ((path === base.path && interrupted) ||
+              content.sha !==
+                (previous?.sha ?? (interrupted ? record.incoming?.sha : undefined))) &&
             !(await moveToCopy(
               this,
               fs,
@@ -1045,6 +1060,8 @@ export class V2EngineClient implements EngineClient {
               undefined,
               async (copy) =>
                 (await allowed(state)) &&
+                (!interrupted ||
+                  (await reconciliationById(state, base.fileId))?.revision === record.revision) &&
                 !(await pathOccupant(fs, state, copy, base.fileId)) &&
                 (await peerOwnershipAllowed(peers, state, [{ path }, { path: copy }], {
                   row: path === base.path ? base : null,
