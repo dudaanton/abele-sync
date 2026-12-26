@@ -1328,8 +1328,11 @@ export async function recoverRemovals(
         (await policy.peerPublications?.lookupReconciliation?.({ path: row.path }))?.status ===
           'none'
       ) {
-        if (await retainedVictimMatches(fs, row)) row.phase = 'committed'
-        else if ((await fs.stat(row.victim)) === null) row.phase = 'restored'
+        if (await retainedVictimMatches(fs, row)) {
+          row.phase = 'committed'
+          // Give the newly settled orphan a full recovery window.
+          row.capturedAt = now
+        } else if ((await fs.stat(row.victim)) === null) row.phase = 'restored'
         else continue
         phaseChanged = true
       } else if (ownerUnknown && !editedOrphan) continue

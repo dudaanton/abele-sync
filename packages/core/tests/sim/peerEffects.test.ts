@@ -234,6 +234,7 @@ it('releases the public name of a capture after its only ledger is removed', asy
     )
   ).toBe(true)
   const pendingCaptures = { paths: new Set<string>(), fileIds: new Set<string>() }
+  const afterRetentionWindow = Date.now() + 8 * 24 * 60 * 60 * 1000
   const recover = (peers: MemoryStateStore[]) =>
     recoverRemovals(fs, survivors[0]!, {
       peerPublications: {
@@ -242,6 +243,7 @@ it('releases the public name of a capture after its only ledger is removed', asy
         lookupReconciliation: (key) => lookupReconciliation(peers, key),
       },
       pendingCaptures,
+      now: () => afterRetentionWindow,
     })
   await recover([owner, survivors[1]!])
   expect(pendingCaptures.paths.has(base.path)).toBe(true)
