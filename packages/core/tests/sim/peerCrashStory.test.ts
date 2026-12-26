@@ -1154,6 +1154,11 @@ it('keeps a differing byte subject to the visible-edit oracle', async () => {
   expect(await matchesTrackedRecreation(baseline.path, tracked, baseline)).toBe(true)
   expect(await matchesTrackedRecreation(baseline.path, edited, baseline)).toBe(false)
   expect(() => expectVisibleEdit([tracked], edited)).toThrow()
+  const pending = { ...baseline, path: 'pending.bin' }
+  expect(await matchesTrackedRecreation(pending.path, tracked, pending)).toBe(true)
+  expect(await matchesTrackedRecreation(pending.path, edited, pending)).toBe(false)
+  expect(await matchesTrackedRecreation(baseline.path, tracked, pending)).toBe(false)
+  expect(await matchesTrackedRecreation(pending.path, tracked, { ...pending, sha: null })).toBe(false)
   expectVisibleEdit([edited], edited)
 })
 
