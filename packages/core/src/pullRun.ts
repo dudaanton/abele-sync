@@ -1029,7 +1029,8 @@ export class Puller {
       const record = await reconciliationById(this.state, id)
       if (
         !record ||
-        (record.baseline &&
+        (row &&
+          record.baseline &&
           !record.interruptedMove &&
           !record.baselineIdentity &&
           !peers?.reconciliationOwner)
@@ -1177,6 +1178,10 @@ export class Puller {
         const occupiesHead = row && caseKey(path) === caseKey(row.path) && base?.path !== path
         // A tombstone can retire the unchanged tracked source. Elsewhere,
         // unproven bytes must stay visible before the restriction is released.
+        const aliasesBase =
+          base !== null &&
+          this.fs.pathKey !== undefined &&
+          this.fs.pathKey(path) === this.fs.pathKey(base.path)
         const knownBytes = row
           ? [
               record.movedObject?.target === path &&
@@ -1186,7 +1191,7 @@ export class Puller {
                 : record.baseline,
               record.interruptedMove ? record.incoming : null,
             ]
-          : [path === base?.path ? record.baseline : null]
+          : [path === base?.path || aliasesBase ? record.baseline : null]
         const matchesHead =
           row?.sha === proof.sha &&
           row.size === proof.size &&
@@ -2497,7 +2502,19 @@ export class Puller {
       this.opts.dirty.has(entry.wirePath) &&
       !this.opts.dirty.has(change.path) &&
       (await this.fs.stat(entry.path)) !== null
-    if (this.isDirty(change, entry) && !coveredMove && !splitTrackedMove) {
+    if (
+      this.isDirty(change, entry) &&
+      !coveredMove &&
+      !splitTrackedMove &&
+      !(
+        this.currentHeadPlacement &&
+        this.wantsCurrentHead(change.file_id) &&
+        change.op === 'delete' &&
+        entry !== null &&
+        (await this.fs.stat(entry.path)) === null &&
+        (entry.path === change.path || (await this.fs.stat(change.path)) === null)
+      )
+    ) {
       await attempt.settle()
       if (await this.goneBoth(change, entry)) return
       if (this.walking && !this.heldFiles.has(change.file_id) && this.isNoted(change, entry))

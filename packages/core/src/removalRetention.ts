@@ -1216,12 +1216,20 @@ export async function recoverRemovals(
         (await reconciliationByPath(ledger, path)).every(
           (claim) => claim.fileId === decision?.base.fileId && claim.revision === row.id
         )
+      // Another claim can fence public writes while our empty allocation still
+      // needs cleanup. With no victim, retiring that allocation touches no file.
       if (
         state &&
         !decision?.committed &&
         (row.phase === 'held' || row.phase === 'prepared') &&
         (journalBlocks?.(decision?.base.fileId, [row.path]) ||
-          !(await pathAvailable(state, row.path)))
+          (!(await pathAvailable(state, row.path)) &&
+            !(
+              decision?.id === row.id &&
+              decision.base.path === row.path &&
+              row.phase === 'prepared' &&
+              (await fs.stat(row.victim)) === null
+            )))
       )
         continue
       const rolledBack = row.rollback && row.rollback.owner === owner ? row.rollback.base : null
