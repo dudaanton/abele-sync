@@ -202,6 +202,37 @@ async function proveMoveTarget(
   })
 }
 
+export async function matchesPendingPullInstallation(
+  state: StateStore,
+  candidate: { path: string; sha: string; size: number; generation: string | null }
+): Promise<boolean> {
+  const prefix = 'pull-write:'
+  if (!state.metadataKeys || (await generationOf(state)) !== candidate.generation) return false
+  for (const key of await state.metadataKeys(prefix)) {
+    const raw = await state.getMeta?.(key)
+    if (!raw) continue
+    let intent: Intent
+    try {
+      intent = decodePullIntent(raw, key.slice(prefix.length))
+    } catch (error) {
+      if (!(error instanceof ExternalStateError)) throw error
+      continue
+    }
+    if (
+      !intent.retiring &&
+      !intent.rollback &&
+      intent.heldOrder === undefined &&
+      (intent.from !== null || intent.base === null) &&
+      intent.wirePath === candidate.path &&
+      normalisePath(intent.target) === candidate.path &&
+      intent.sha === candidate.sha &&
+      intent.size === candidate.size
+    )
+      return true
+  }
+  return false
+}
+
 /** Convert startup intents before the scanner or publisher can use their paths. */
 export function recoverPullIntents(
   fs: FileSystem,

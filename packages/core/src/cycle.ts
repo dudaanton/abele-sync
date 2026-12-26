@@ -775,6 +775,18 @@ export class SyncCycle {
     for (const op of found.ops) {
       const checkpoint = work.step()
       if (checkpoint) await checkpoint
+      if (
+        op.op === 'create' &&
+        peerPort?.matchesPendingInstallation &&
+        !(await state.get(op.path)) &&
+        (await peerPort.matchesPendingInstallation({
+          path: op.path,
+          sha: op.sha,
+          size: op.size,
+          generation,
+        }))
+      )
+        continue
       if (op.op === 'delete' && peerPort) {
         const row = await state.byFileId(op.file_id)
         const pendingMove = heldById.get(op.file_id)

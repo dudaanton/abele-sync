@@ -1155,9 +1155,15 @@ export class Puller {
             }
           }
         }
+        const exactUnsettledArrival =
+          record.uninstalledCreate === true &&
+          record.baseline === null &&
+          record.paths[0] === path &&
+          record.incoming?.sha === proof.sha &&
+          record.incoming.size === proof.size
         if (
           oneCopyAlreadyPreserved ||
-          (movedBaseline &&
+          ((movedBaseline || exactUnsettledArrival) &&
             (!row ||
               row.sha !== proof.sha ||
               row.size !== proof.size ||

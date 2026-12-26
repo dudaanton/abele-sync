@@ -1,4 +1,4 @@
-import { decodePullIntent } from '../../src/pullRecovery.js'
+import { decodePullIntent, matchesPendingPullInstallation } from '../../src/pullRecovery.js'
 import { retainedVictimMatches, retentionSnapshot } from '../../src/removalRetention.js'
 import {
   currentHeadOwners,
@@ -1181,7 +1181,8 @@ function expectOneExactRecoveryCopy(
   for (const copy of copies) {
     expect(copy).toMatchObject({
       ...baseline,
-      path: alternatePath !== undefined && copy.path === alternatePath ? alternatePath : baseline.path,
+      path:
+        alternatePath !== undefined && copy.path === alternatePath ? alternatePath : baseline.path,
     })
   }
 }
@@ -1349,6 +1350,8 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
               return row?.status === 'published' ? row : null
             },
             lookupReconciliation: (key) => lookupReconciliation([other], key),
+            matchesPendingInstallation: (candidate) =>
+              matchesPendingPullInstallation(other, candidate),
             record: (tx, publication) => savePublication(disk, tx, publication),
           },
         }),
@@ -1821,7 +1824,7 @@ it(
   120_000
 )
 it(
-  "settles the remote update after a confirmed delete at a case alias (seed 5090)",
+  'settles the remote update after a confirmed delete at a case alias (seed 5090)',
   () => recoveryMutationStory(5090),
   120_000
 )
@@ -1832,10 +1835,9 @@ it(
   120_000
 )
 
-// BUG: A peer uploads an equal recreation before the pending create can follow departure.
-it.fails(
-  "settles an equal pending create before a peer republishes it (seed 5133)",
-  () => recoveryMutationStory(5133),
+it.each([5133, 5956, 5546, 5417])(
+  'settles the equal recreation of a pending create before upload (seed %i)',
+  (seed) => recoveryMutationStory(seed),
   120_000
 )
 

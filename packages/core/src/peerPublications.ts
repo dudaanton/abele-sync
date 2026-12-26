@@ -106,6 +106,13 @@ export interface PeerPublicationAccess {
    * if an applicable ledger could not be checked. Never start an engine, read
    * file contents, or acquire the effect turn to answer this lookup. */
   lookupReconciliation?(key: PeerPublicationKey): Promise<ReconciliationLookup>
+  /** Probe existing pull intents only for a fresh upload candidate. */
+  matchesPendingInstallation?(candidate: {
+    path: string
+    sha: string
+    size: number
+    generation: string | null
+  }): Promise<boolean>
   /** Optional scan hint. False requires a successful check of every overlapping
    * ledger, including stopped peers. Effect authorization still checks each key. */
   hasUnresolvedReconciliation?(): Promise<boolean>

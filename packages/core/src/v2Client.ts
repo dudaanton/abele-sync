@@ -14,6 +14,8 @@ import {
   replacesCapturedRemoval,
   retainedVictimMatches,
   retentionSnapshot,
+  retainRemoval,
+  finishRetainedArrival,
   prepareCaptureCohort,
   type RemovalCohort,
 } from './removalRetention.js'
@@ -79,6 +81,7 @@ import type {
 import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
 import { planRecovery, reconciliationById, releaseReconciliation } from './pullReconciliation.js'
 import { olderPull, pullHistoryKey } from './pullHistory.js'
+import { decodePullIntent } from './pullRecovery.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
@@ -1034,7 +1037,7 @@ export class V2EngineClient implements EngineClient {
         }
       )
     }
-    const recreatedUninstalled = async (tx: StateStore) => {
+    const uninstalledClaim = async (tx: StateStore) => {
       if (
         base ||
         this.onRemoval ||
@@ -1049,10 +1052,19 @@ export class V2EngineClient implements EngineClient {
         !path ||
         !record?.uninstalledCreate ||
         record.baseline !== null ||
-        record.generation !== row.generation ||
-        (await fs.stat(path)) === null
+        record.generation !== row.generation
       )
         return null
+      return record
+    }
+    const recreatedUninstalled = async (tx: StateStore) => {
+      const record = await uninstalledClaim(tx)
+      if (!record || (await fs.stat(event.path)) === null) return null
+      if (record.incoming) {
+        const observed = await freshFingerprintFile(fs, event.path, sha256, signal)
+        if (observed.sha === record.incoming.sha && observed.size === record.incoming.size)
+          return null
+      }
       return planRecovery({
         evidence: 'pending',
         scope: 'included',
@@ -1155,6 +1167,55 @@ export class V2EngineClient implements EngineClient {
       signal?.throwIfAborted()
       if (!(await this.directories!.departed(event.file_id, retain, event.cursor)))
         return false as const
+    }
+    const intentKey = `pull-write:${event.file_id}`
+    let keepDifferentArrival = false
+    if (!base && !retain && !recreated && this.connectionInfo?.scope.kind === 'folder') {
+      const claim = await uninstalledClaim(state)
+      const raw = claim ? null : await state.getMeta?.(intentKey)
+      const pending = raw ? decodePullIntent(raw, event.file_id) : null
+      const exactIntent =
+        pending?.base === null &&
+        pending.from === null &&
+        !pending.rollback &&
+        !pending.retiring &&
+        pending.heldOrder === undefined &&
+        pending.target === event.path &&
+        pending.wirePath === event.path &&
+        pending.seq !== undefined &&
+        pending.seq < event.cursor &&
+        pending.sha !== null &&
+        pending.size !== null
+          ? pending
+          : null
+      const incoming = claim?.incoming ?? exactIntent
+      const path = event.path
+      const stat = incoming ? await fs.stat(path) : null
+      const authorize = async () =>
+        (claim
+          ? (await uninstalledClaim(state))?.revision === claim.revision
+          : (await state.getMeta?.(intentKey)) === raw) && (await allowed(state))
+      if (incoming?.sha != null && incoming.size != null && !stat)
+        await finishRetainedArrival(fs, path, { sha: incoming.sha, size: incoming.size }, authorize)
+      if (incoming && stat) {
+        const identity = (await fs.fileIdentity?.(path)) ?? undefined
+        const content = await freshFingerprintFile(fs, path, sha256, signal)
+        if (content.sha !== incoming.sha || content.size !== incoming.size) {
+          keepDifferentArrival = true
+        } else {
+          const retained = await retainRemoval(
+            fs,
+            {
+              path,
+              expected: { ...content, identity, mtime: stat.mtime },
+              effect: { kind: 'remove' },
+              authorize,
+            },
+            { peerAware: !!peers }
+          )
+          if (!retained) return false as const
+        }
+      }
     }
     const recreatedSource = !retain && (await this.recreatedDepartureSource(state, fs, row))
     if (base && !retain && !recreated && !recreatedSource) {
@@ -1266,6 +1327,7 @@ export class V2EngineClient implements EngineClient {
         (await tx.getMeta?.(aliasKey)) === JSON.stringify([row.generation, event.path])
       if (releasedAlias) await tx.setMeta?.(aliasKey, null)
       const keepLocal =
+        keepDifferentArrival ||
         releasedAlias ||
         untrackedFolderPath ||
         recreated ||

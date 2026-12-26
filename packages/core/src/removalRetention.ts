@@ -764,6 +764,36 @@ export async function retainRemoval(
   })
 }
 
+// A still-pending terminal effect can finish an exact capture whose victim
+// landed before the capture summary recorded its committed phase.
+export async function finishRetainedArrival(
+  fs: FileSystem,
+  path: string,
+  incoming: { sha: string; size: number },
+  authorize: () => Promise<boolean>
+): Promise<boolean> {
+  return exclusive(async () => {
+    const rows = await retentionSnapshot(fs)
+    for (const row of rows) {
+      if (
+        row.path !== path ||
+        row.decision ||
+        row.publication ||
+        (row.phase !== 'prepared' && row.phase !== 'held') ||
+        row.expected.sha !== incoming.sha ||
+        row.expected.size !== incoming.size ||
+        !(await retainedVictimMatches(fs, row))
+      )
+        continue
+      if (!(await authorize())) return false
+      row.phase = 'committed'
+      await save(fs, rows)
+      return true
+    }
+    return false
+  })
+}
+
 async function executeRetained(
   fs: FileSystem,
   op: ConditionalFileOperation,
