@@ -277,6 +277,7 @@ export class Puller {
   private followedCheckpoint = false
   private latestSnapshot = false
   private currentHeadPlacement = false
+  private validatePreparedHead?: () => Promise<boolean>
   private peerCapturePlacement: {
     fileId: string
     revision: string
@@ -903,8 +904,20 @@ export class Puller {
     }
     if (items.length) await this.client.rememberManifest?.(items)
     this.currentHeadPlacement = true
+    this.validatePreparedHead = async () => {
+      if (this.report.currentHeadUnavailable) return false
+      if (
+        (await this.client.state()).head_seq === head &&
+        (await generationOf(this.state)) === generation
+      )
+        return true
+      this.report.currentHeadUnavailable = true
+      this.report.currentHeadAbsent = undefined
+      return false
+    }
     try {
       if (changes.length) await this.page(changes)
+      if (this.report.currentHeadUnavailable) return
       for (const { change, fileId, revision, adoptedMove, uninstalledMove } of captures) {
         if (
           fileId !== change.file_id &&
@@ -926,6 +939,7 @@ export class Puller {
         }
         try {
           await this.page([change])
+          if (this.report.currentHeadUnavailable) return
         } finally {
           this.peerCapturePlacement = null
         }
@@ -938,6 +952,7 @@ export class Puller {
       if (items.length || changes.length || clearedAbsentHold) await this.save()
     } finally {
       this.currentHeadPlacement = false
+      this.validatePreparedHead = undefined
     }
   }
 
@@ -2095,7 +2110,7 @@ export class Puller {
               this.client,
               this.fs,
               this.state,
-              { ...this.opts, signal },
+              { ...this.opts, signal, validatePreparedHead: this.validatePreparedHead },
               this.hash,
               true,
               () => settle(serial),

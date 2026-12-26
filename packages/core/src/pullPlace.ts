@@ -102,7 +102,10 @@ export class PullPlacer {
       | 'onApplied'
       | 'prefetchBytes'
       | 'heldStageLimits'
-    > & { peerPublications?: PeerPublicationAccess },
+    > & {
+      peerPublications?: PeerPublicationAccess
+      validatePreparedHead?: () => Promise<boolean>
+    },
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly sequenceKnown = true,
     private readonly settlement: () => Promise<void> = async () => {},
@@ -966,6 +969,7 @@ export class PullPlacer {
       bytes ??= await this.bytesOf(sha, fetched, local, change.size ?? undefined)
       if (bytes === null) return false
     }
+    if (this.opts.validatePreparedHead && !(await this.opts.validatePreparedHead())) return false
     if (!sameStat(beforeTarget, await this.fs.stat(target))) return false
     if (from !== null && !sameStat(beforeFrom, await this.fs.stat(from))) return false
     // Even a same-size, same-mtime write while the download was in flight is local work.
@@ -1406,8 +1410,12 @@ export class PullPlacer {
           await this.fs.stat(target),
           withTurn !== undefined
         )
-      if (withTurn) {
+      const validatePreparedHead = this.opts.validatePreparedHead
+      if (withTurn || validatePreparedHead) {
         await receiveToStage(source, stage, identity, this.budget, this.opts.signal)
+        if (validatePreparedHead && !(await validatePreparedHead())) return false
+      }
+      if (withTurn) {
         if (privateStage && entry !== null && (await this.edited(entry, target))) return false
         await this.settlement()
         const installed = await withTurn(async () => {
@@ -1462,7 +1470,11 @@ export class PullPlacer {
         if (installed) await this.notifyInstalled(change, from)
         return installed
       }
-      await downloadToStage(source, stage, identity, this.budget, this.opts.signal, beforeCommit)
+      if (validatePreparedHead) {
+        await beforeCommit()
+        await stage.commit(this.opts.signal)
+      } else
+        await downloadToStage(source, stage, identity, this.budget, this.opts.signal, beforeCommit)
       const remembered = await remember()
       if (
         !remembered &&
