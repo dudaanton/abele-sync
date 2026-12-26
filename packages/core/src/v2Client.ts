@@ -804,7 +804,20 @@ export class V2EngineClient implements EngineClient {
     if (row.supersededBy) {
       if (row.supersededBy.file_id !== event.file_id || row.supersededBy.cursor <= event.cursor)
         throw new Error('invalid departure supersession proof')
-      return async (_tx: StateStore) => true
+      return async (tx: StateStore) => {
+        // A crash can leave this pending departure's exclusion in place.
+        if (
+          this.departed.has(event.path) &&
+          this.connectionInfo?.scope.kind === 'folder' &&
+          !this.onRemoval &&
+          !this.onRemovalCohort &&
+          !this.authoredDepartures.has(event.path)
+        ) {
+          await writeDepartureMark(tx, DEPARTURE_MARK, event.path, false)
+          afterStateCommit(tx, () => this.departed.delete(event.path))
+        }
+        return true
+      }
     }
     let peers = port
     if (port?.lookupReconciliation && evidence) {

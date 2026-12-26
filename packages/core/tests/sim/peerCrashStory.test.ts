@@ -1793,10 +1793,9 @@ it(
   () => recoveryMutationStory(5256),
   120_000
 )
-// BUG: A recreated local edit remains visible but is never published after departure.
-it.fails.each([5611])(
-  "publishes the independent edit after a scoped departure (seed %i)",
-  (seed) => recoveryMutationStory(seed),
+it(
+  'publishes a recreated edit after the departure is superseded (seed 5611)',
+  () => recoveryMutationStory(5611),
   120_000
 )
 // BUG: An interrupted case rename stays held after a confirmed local delete.
