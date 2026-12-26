@@ -75,7 +75,7 @@ import type {
 } from './departureSettlement.js'
 import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
 import { reconciliationById } from './pullReconciliation.js'
-import { pullHistoryKey } from './pullHistory.js'
+import { olderPull, pullHistoryKey } from './pullHistory.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
 import { replayAuthority } from './replayAuthority.js'
@@ -764,6 +764,56 @@ export class V2EngineClient implements EngineClient {
         )
       }
       return !this.onRemoval || (await this.onRemoval(event.file_id, event.path))
+    }
+    // A replacement may already own the new spelling of a case-only move.
+    // Finish the old identity without removing the object or excluding its name.
+    if (
+      base &&
+      this.connectionInfo?.scope.kind === 'folder' &&
+      base.wirePath !== event.path &&
+      caseKey(base.wirePath) === caseKey(event.path) &&
+      !this.onRemoval &&
+      !this.onRemovalCohort &&
+      !this.authoredDepartures.has(event.path)
+    ) {
+      const replacementOwnsPath = async (tx: StateStore) => {
+        if ([base.path, event.path].some((path) => this.departureExcluded(path))) return false
+        const identity = await fs.fileIdentity?.(base.path)
+        if (!identity || identity !== (await fs.fileIdentity?.(event.path))) return false
+        const current = await tx.byFileId(event.file_id)
+        if (current && (current.path !== base.path || current.versionId !== base.versionId))
+          return false
+        if (
+          await new PendingPullWrites(tx, fs, true, this).refused(event.file_id, [event.path], base)
+        )
+          return false
+        const local = await tx.get(event.path)
+        if (
+          local &&
+          local.fileId !== base.fileId &&
+          (await olderPull(tx, { file_id: local.fileId, seq: event.cursor }, local))
+        )
+          return true
+        const proof = await peers?.lookup({ path: event.path })
+        return (
+          proof?.status === 'published' &&
+          proof.generation === row.generation &&
+          proof.seq > event.cursor &&
+          proof.entry.fileId !== base.fileId &&
+          proof.entry.wirePath === event.path &&
+          proof.observed?.path === event.path
+        )
+      }
+      if (await replacementOwnsPath(state))
+        return async (tx: StateStore) => {
+          signal?.throwIfAborted()
+          if (!(await replacementOwnsPath(tx))) return false
+          if ((await tx.byFileId(base.fileId)) !== null) await tx.delete(base.path)
+          await commitRemoval(tx, base, fs)
+          await writeDepartureMark(tx, DEPARTURE_MARK, event.path, false)
+          afterStateCommit(tx, () => this.departed.delete(event.path))
+          return true
+        }
     }
     if (peers && base && !this.authoredDepartures.has(event.path)) {
       const completedByPeer = async (tx: StateStore) => {

@@ -1603,6 +1603,11 @@ it(
   () => recoveryMutationStory(131),
   120_000
 )
+it(
+  'settles a case-only departure after the recreation is published (seed 134)',
+  () => recoveryMutationStory(134),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
