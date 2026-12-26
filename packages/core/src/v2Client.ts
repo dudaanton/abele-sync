@@ -12,6 +12,7 @@ import {
   commitRemoval,
   recoverRemovals,
   replacesCapturedRemoval,
+  retentionSnapshot,
   prepareCaptureCohort,
   type RemovalCohort,
 } from './removalRetention.js'
@@ -53,6 +54,7 @@ import {
 } from '@abele/sync-protocol'
 import type { EngineClient, CommitOutcome, VersionsQuery } from './engineClient.js'
 import { EngineError } from './errors.js'
+import { isFileFailure } from './fileRetry.js'
 import { MEMBERS_KEY, reconcileGeneration } from './restoreGeneration.js'
 import type { StateEntry } from './state.js'
 import { Http, idempotency, type ClientOptions } from './http.js'
@@ -280,6 +282,62 @@ export class V2EngineClient implements EngineClient {
     for (const path of this.localNoteCache.keys())
       if (changed?.has(path.normalize('NFC'))) this.localNoteCache.delete(path)
     if (this.connectionInfo?.scope.kind === 'group') await this.groupEligibility(fs, signal)
+    if (
+      this.connectionInfo?.scope.kind === 'folder' &&
+      this.departed.size &&
+      this.ports &&
+      !this.onRemoval &&
+      !this.onRemovalCohort
+    )
+      await this.reconsiderDepartedFiles(fs, this.ports.state, signal)
+  }
+
+  private async reconsiderDepartedFiles(fs: FileSystem, state: StateStore, signal?: AbortSignal) {
+    const scope = this.connectionInfo?.scope
+    if (scope?.kind !== 'folder') return
+    const work = new ScanWork({ ...scanScheduling(state), signal })
+    for (const capture of await retentionSnapshot(fs, { signal })) {
+      await work.step()
+      const path = capture.path.normalize('NFC')
+      if (
+        capture.phase !== 'committed' ||
+        !this.departed.has(path) ||
+        this.authoredDepartures.has(path) ||
+        this.departureExcluded(path) ||
+        path.startsWith('.obsidian/') ||
+        (scope.path !== '/' && !path.startsWith(scope.path + '/')) ||
+        (await state.get(capture.path)) ||
+        !(await fs.stat(capture.path))
+      )
+        continue
+      const identity = await fs.fileIdentity?.(capture.path)
+      const observed = await freshFingerprintFile(fs, capture.path, sha256, signal).catch(
+        (error: unknown) => {
+          if (
+            isFileFailure(error) ||
+            (error instanceof EngineError && (error.code === 'io' || error.code === 'conflict'))
+          )
+            return null
+          throw error
+        }
+      )
+      if (!observed) continue
+      if (
+        observed.sha === capture.expected.sha &&
+        observed.size === capture.expected.size &&
+        (identity == null ||
+          capture.expected.identity === undefined ||
+          identity === capture.expected.identity)
+      )
+        continue
+      if ((await fs.fileIdentity?.(capture.path)) !== identity) continue
+      await transact(state, async (tx) => {
+        signal?.throwIfAborted()
+        if (await tx.get(capture.path)) return
+        await writeDepartureMark(tx, DEPARTURE_MARK, path, false)
+        afterStateCommit(tx, () => this.departed.delete(path))
+      })
+    }
   }
   /** Only note frontmatter grants local eligibility. Attachments remain tracked-only until
    * an explicit host publication call. The same bounded resolver runs on both ends. */
