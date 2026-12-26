@@ -1130,6 +1130,33 @@ it.each(reviewShards)(
   120_000
 )
 
+async function matchesTrackedRecreation(
+  path: string,
+  content: Uint8Array,
+  baseline: { path: string; size: number | null; sha: string | null }
+): Promise<boolean> {
+  return (
+    path === baseline.path &&
+    content.length === baseline.size &&
+    (await sha256(content)) === baseline.sha
+  )
+}
+
+function expectVisibleEdit(visible: Uint8Array[], edited: Uint8Array): void {
+  expect(visible).toContainEqual(edited)
+}
+
+it('keeps a differing byte subject to the visible-edit oracle', async () => {
+  const tracked = new TextEncoder().encode('original content')
+  const baseline = { path: 'Name.bin', size: tracked.length, sha: await sha256(tracked) }
+  const edited = tracked.slice()
+  edited[0] = edited[0]! ^ 1
+  expect(await matchesTrackedRecreation(baseline.path, tracked, baseline)).toBe(true)
+  expect(await matchesTrackedRecreation(baseline.path, edited, baseline)).toBe(false)
+  expect(() => expectVisibleEdit([tracked], edited)).toThrow()
+  expectVisibleEdit([edited], edited)
+})
+
 async function recoveryMutationStory(seed: number, pushCacheCut = false, expectRestore = false) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
@@ -1398,25 +1425,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       }
       if (local === 'edit' && (await fs.stat(path))) await fs.editInPlace(path, written, 3)
       else await fs.writeAtomic(path, written, value === 'original content' ? 1 : 3)
-      if (recreationBefore) {
-        const after = await fs.stat(path)
-        const priorWasBase =
-          recreationBefore.sha === first.sha && recreationBefore.mtime === first.mtime
-        // A crash before ledger settlement can leave an in-place update on
-        // disk while the original version remains the tracked base.
-        const priorWasInPlaceUpdate =
-          effect === 'update' &&
-          recreationBefore.sha === current.sha &&
-          recreationBefore.mtime === current.mtime &&
-          (await ledgers[0]!.byFileId(first.file_id))?.versionId === first.version_id
-        restoredBase =
-          !identity &&
-          !recreationBefore.otherName &&
-          (priorWasBase || priorWasInPlaceUpdate) &&
-          after?.mtime === first.mtime &&
-          after.size === first.size &&
-          (await sha256(written)) === first.sha
-      }
+      restoredBase = local === 'recreate' && (await matchesTrackedRecreation(path, written, first))
     } else if (local === 'delete' && (await fs.stat(diskPath))) {
       await fs.remove(diskPath)
       userDeleted = true
@@ -1554,7 +1563,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       const visible = [...fs.snapshot()]
         .filter(([name]) => !name.startsWith('.abele-sync/'))
         .map(([, content]) => content)
-      expect(visible).toContainEqual(written)
+      expectVisibleEdit(visible, written)
       expect(
         await Promise.all(
           live.map(async (row) => new Uint8Array(await scopedRemote.content(row.file_id)))

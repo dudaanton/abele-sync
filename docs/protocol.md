@@ -26,3 +26,5 @@ latest original input mtime; receipt/audit time is never its modification time.
 The retained-engine test fixtures are not a deployed server or evidence of v2
 file convergence. A missing v2 engine binding remains an explicit expected
 failure in the numbered acceptance harness.
+
+During crash recovery, a file at the tracked name with the tracked digest and size follows the tracked version through a departure, remote deletion, move, or update, even after recreation. Its bytes remain available in retention or version history, and recovery creates no duplicate. Existing durable evidence of a different object permits separate preservation. Recovery needs no additional ownership record, read, or review for byte-identical content. Bytes differing from the tracked version are local edits and must be preserved without capture, overwrite, or loss.
