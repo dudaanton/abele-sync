@@ -1951,11 +1951,17 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
       for (const state of ledgers) await loadDepartureMarks(state, DEPARTURE_MARK, departed)
       const markedDeparture = (path: string) =>
         [...departed].some((name) => fs.pathKey(name) === fs.pathKey(path))
+      const departedWrittenSource = (path: string) =>
+        remoteAction === 'depart' &&
+        fs.pathKey(path) === fs.pathKey(source) &&
+        !live.some((row) => row.file_id === first.file_id) &&
+        files.some((row) => row.file_id === first.file_id && row.path === 'departed.bin')
       const visibleDepartedWrite = (
         await Promise.all(
           liveBytes.map(
             async ([path]) =>
-              markedDeparture(path) && (await fs.fileIdentity(path)) === writtenIdentity
+              (markedDeparture(path) || departedWrittenSource(path)) &&
+              (await fs.fileIdentity(path)) === writtenIdentity
           )
         )
       ).some(Boolean)
@@ -2010,9 +2016,9 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
           continue
         const remoteHead = files.find((row) => row.file_id === first.file_id)
         expect(remoteHead && !live.some((row) => row.file_id === first.file_id)).toBeTruthy()
-        expect(markedDeparture(path)).toBe(true)
-        if (!hasBytes(content) || (await fs.fileIdentity(path)) !== writtenIdentity)
-          expect(await sha256(content)).toBe(first.sha)
+        const exactWrite = hasBytes(content) && (await fs.fileIdentity(path)) === writtenIdentity
+        expect(markedDeparture(path) || (exactWrite && departedWrittenSource(path))).toBe(true)
+        if (!exactWrite) expect(await sha256(content)).toBe(first.sha)
       }
     }
     if (expectRestore) expect(restoredHolds).not.toHaveLength(0)
@@ -2504,6 +2510,20 @@ it('accounts for the visible replacement at a marked departed alias', () =>
   recoveryMutationStory(16652))
 it('pairs a shared rename before delete review can split it into two operations', () =>
   recoveryMutationStory(20795))
+it('publishes the unclaimed edit once when the server no longer owns its path', () =>
+  recoveryMutationStory(19420))
+it('recognizes the committed restore after cleaning up its old stage', () =>
+  recoveryMutationStory(19094))
+it('keeps a recreated source when preservation of the old destination spans a crash', () =>
+  recoveryMutationStory(20454))
+it('releases an in-place stage when its head has settled under another name', () =>
+  recoveryMutationStory(20523))
+it('retries a private case-alias stage against the verified tracked body', () =>
+  recoveryMutationStory(20763))
+it('retires the held intermediate body after confirming the identity left scope', () =>
+  recoveryMutationStory(20634))
+it('proves an edited departure survivor by its exact visible object', () =>
+  recoveryMutationStory(17572))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
