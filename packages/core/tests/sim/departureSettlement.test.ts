@@ -191,16 +191,19 @@ describe.each(['remove', 'retain', 'defer'] as const)(
     }
     // Partition only the outer cuts: each keeps its entire recovery-cut matrix.
     // The capacity assertion prevents new boundaries from silently falling out.
+    // Removing touches retention storage, which adds recovery cuts per trace.
+    const cutsPerShard = mode === 'remove' ? 1 : 8
+    const shardCount = mode === 'remove' ? 288 : 32
     let cuts: string[] | undefined
-    it.each(Array.from({ length: 32 }, (_, shard) => shard))(
-      'cuts shard %i (at most 8, with every recovery cut)',
+    it.each(Array.from({ length: shardCount }, (_, shard) => shard))(
+      `cuts shard %i (at most ${cutsPerShard}, with every recovery cut)`,
       async (shard) => {
         if (!cuts) {
           cuts = (await execute()).cuts
           console.info(`departureSettlement host=${mode}: ${cuts.length} initial crash cuts`)
         }
-        expect(cuts.length).toBeLessThanOrEqual(32 * 8)
-        for (const cut of cuts.slice(shard * 8, (shard + 1) * 8)) {
+        expect(cuts.length).toBeLessThanOrEqual(shardCount * cutsPerShard)
+        for (const cut of cuts.slice(shard * cutsPerShard, (shard + 1) * cutsPerShard)) {
           const { recoveryCuts } = await execute(cut)
           for (const recoveryCut of recoveryCuts) await execute(cut, recoveryCut)
         }
