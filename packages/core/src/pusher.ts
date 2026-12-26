@@ -1235,18 +1235,12 @@ class Pusher {
             return await moved()
           })
         }
-        const copy = await keepCopy(
-          this.client,
-          this.fs,
-          this.opts.filter,
-          source,
-          peers && {
-            peers,
-            state: this.state,
-            authorize: authorizeCopy,
-            signal: this.opts.signal,
-          }
-        )
+        const copy = await keepCopy(this.client, this.fs, this.opts.filter, source, {
+          peers,
+          state: this.state,
+          authorize: authorizeCopy,
+          signal: this.opts.signal,
+        })
         tell(`is kept as ${copy}`)
       }
       return {

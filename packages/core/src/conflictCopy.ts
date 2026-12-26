@@ -75,43 +75,48 @@ export async function keepCopy(
   fs: FileSystem,
   filter: ScanFilter | undefined,
   source: CopySource,
-  turn?: {
-    peers: PeerPublicationAccess
+  turn: {
+    peers?: PeerPublicationAccess
     state: StateStore
     authorize: (path: string) => Promise<boolean>
     signal?: AbortSignal
   }
 ): Promise<string> {
   const { content, remote } = source
-  const withTurn = turn?.peers.withEffectTurn?.bind(turn.peers)
+  const withTurn = turn.peers?.withEffectTurn?.bind(turn.peers)
   const publish = (path: string, install: () => Promise<boolean>) =>
     withTurn
       ? withTurn(async () => {
-          if (!(await turn!.authorize(path))) throw new ConflictCopyError('copy authority changed')
+          if (!(await turn.authorize(path))) throw new ConflictCopyError('copy authority changed')
           return install()
-        }, turn!.signal)
+        }, turn.signal)
       : install()
   for (const path of copyNames(client, filter, source)) {
     if (await fs.stat(path)) {
       if ((await freshFingerprintFile(fs, path, sha256)).sha === content.sha) return path
       continue
     }
-    if (fs.beginAtomicWrite && (remote ? client.openVersion : fs.openRead)) {
+    if (
+      fs.beginAtomicWrite &&
+      turn.state.setMeta &&
+      turn.state.metadataKeys &&
+      (remote ? client.openVersion : fs.openRead)
+    ) {
       const from = remote
         ? await client.openVersion!(remote.fileId, remote.versionId, content)
         : await fs.openRead!(source.path)
       const mark = async (id: string) => {
-        await turn?.state.setMeta?.('pull-private:' + id, '1')
+        await turn.state.setMeta!('pull-private:' + id, '1')
       }
       const stage = await fs
-        .beginAtomicWrite(path, content.mtime, null, withTurn ? mark : undefined)
+        .beginAtomicWrite(path, content.mtime, null, mark)
         .catch(async (error) => {
           await from.close()
           throw error
         })
       try {
         if (withTurn) {
-          await receiveToStage(from, stage, content, new TransferBudget(), turn!.signal)
+          await receiveToStage(from, stage, content, new TransferBudget(), turn.signal)
           if (
             !(await publish(path, async () => {
               if (await fs.stat(path)) return false
@@ -120,10 +125,10 @@ export async function keepCopy(
             }))
           )
             continue
-        } else await downloadToStage(from, stage, content, new TransferBudget())
+        } else await downloadToStage(from, stage, content, new TransferBudget(), turn.signal)
       } finally {
         await stage.discard()
-        if (withTurn) await turn!.state.setMeta?.('pull-private:' + stage.id, null)
+        await turn.state.setMeta('pull-private:' + stage.id, null)
       }
     } else {
       if (content.size > MAX_TEXT_BYTES)

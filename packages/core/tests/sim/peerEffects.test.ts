@@ -1,3 +1,6 @@
+import { MemoryStreamingFS } from './streamingMemoryFs.js'
+import { SimScheduler } from './scheduler.js'
+import { recoverOrphanStages } from '../../src/stageRecovery.js'
 import { captureConflictSource, markConflictResidue } from '../../src/conflictResidue.js'
 import { expect, it } from 'vitest'
 import { peerOwnershipAllowed, type PeerPublications } from '../../src/peerPublications.js'
@@ -398,4 +401,46 @@ it('checks conflict copy coverage and retires the push residue in one turn', asy
   expect(await fs.stat(path)).toBeNull()
   expect(await fs.read(copyPath)).toEqual(bytes)
   expect(await state.getMeta('conflict-residue:source.bin')).toBeNull()
+})
+
+it('reclaims a standalone conflict-copy stage interrupted during allocation', async () => {
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const state = new MemoryStateStore()
+  const bytes = new Uint8Array([5])
+  const content = { sha: await sha256(bytes), size: bytes.length, mtime: 1 }
+  const client = {
+    openVersion: async () => ({
+      size: bytes.length,
+      read: async () => bytes,
+      assertUnchanged: async () => {},
+      close: async () => {},
+    }),
+  } as unknown as EngineClient
+  const begin = fs.beginAtomicWrite.bind(fs)
+  fs.beginAtomicWrite = async (...args) => {
+    await begin(...args)
+    throw new Error('interrupted after allocation')
+  }
+  await expect(
+    keepCopy(
+      client,
+      fs,
+      undefined,
+      {
+        path: 'file.bin',
+        label: 'remote ',
+        content,
+        remote: { fileId: 'file', versionId: 'v1' },
+      },
+      {
+        state,
+        peers: { lookup: async () => ({ status: 'none' }) },
+        authorize: async () => true,
+      }
+    )
+  ).rejects.toThrow('interrupted after allocation')
+  expect(fs.stages.size).toBe(1)
+  await recoverOrphanStages(fs, state)
+  expect(fs.stages.size).toBe(0)
+  expect(await state.metadataKeys('pull-private:')).toEqual([])
 })

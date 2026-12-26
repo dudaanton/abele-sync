@@ -1489,6 +1489,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it(
+  'clears the standalone conflict-copy stage after interrupted recovery (seed 537)',
+  () => recoveryMutationStory(537),
+  120_000
+)
 it.each([196, 239])(
   'uploads a local save after a captured departure (seed %i)',
   (seed) => recoveryMutationStory(seed),

@@ -223,7 +223,7 @@ export class VerdictPlanner {
             this.fs,
             this.opts.filter,
             { path: file, label: 'local ', content: op },
-            peers && {
+            {
               peers,
               state: this.state,
               authorize: (path) =>

@@ -419,10 +419,12 @@ export async function preserveRestoredEdits(
         content: copy,
         ...(copyRemote ? { remote: { fileId: entry.fileId, versionId: head.version_id } } : {}),
       },
-      turns && {
-        ...turns,
+      {
+        state,
+        peers: turns?.peers,
+        signal: turns?.signal,
         authorize: (path) =>
-          peerOwnershipAllowed(turns.peers, turns.state, [
+          peerOwnershipAllowed(turns?.peers, state, [
             { path: entry.path },
             { path },
             { fileId: entry.fileId },
