@@ -1835,6 +1835,16 @@ it(
   () => recoveryMutationStory(728),
   120_000
 )
+it(
+  'keeps a peer replacement when the departing identity was never tracked locally',
+  () => recoveryMutationStory(298),
+  120_000
+)
+it(
+  'uses physical identity to preserve a recreation at a departing case alias',
+  () => recoveryMutationStory(301),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

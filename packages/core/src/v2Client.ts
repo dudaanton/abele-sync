@@ -692,10 +692,17 @@ export class V2EngineClient implements EngineClient {
         (record.incoming?.sha !== current.sha || record.incoming.size !== current.size)
       )
     }
+    if (record.movedObject?.target !== event.path || identity === record.movedObject.identity)
+      return false
+    if ((await fs.fileIdentity?.(event.path)) === record.movedObject.identity) return true
+    // At a case alias the replacement occupies both spellings. The old
+    // object need not still have a second physical name to prove replacement.
     return (
-      record.movedObject?.target === event.path &&
-      identity !== record.movedObject.identity &&
-      (await fs.fileIdentity?.(event.path)) === record.movedObject.identity
+      this.connectionInfo?.scope.kind === 'folder' &&
+      fs.pathKey !== undefined &&
+      fs.pathKey(base.path) === fs.pathKey(event.path) &&
+      (!record.incoming || !(await fs.verifiedInstallation?.(event.path, record.incoming))) &&
+      (await fs.fileIdentity?.(base.path)) === identity
     )
   }
   async prepareDepartureCohort(rows: readonly DepartureObligation[], signal?: AbortSignal) {
@@ -854,24 +861,24 @@ export class V2EngineClient implements EngineClient {
     // A replacement may already own the departing name or its new spelling.
     // Finish the old identity without removing the object or excluding its name.
     if (
-      base &&
       this.connectionInfo?.scope.kind === 'folder' &&
-      (base.wirePath !== event.path || peers) &&
-      caseKey(base.wirePath) === caseKey(event.path) &&
+      (base ? base.wirePath !== event.path || peers : peers) &&
+      caseKey(base?.wirePath ?? event.path) === caseKey(event.path) &&
       !this.onRemoval &&
       !this.onRemovalCohort &&
       !this.authoredDepartures.has(event.path)
     ) {
       const replacementOwnsPath = async (tx: StateStore) => {
-        if ([base.path, event.path].some((path) => this.departureExcluded(path))) return false
-        if (base.path !== event.path && fs.pathKey?.(base.path) !== fs.pathKey?.(event.path))
-          return false
-        if (base.path !== event.path && !fs.pathKey) {
-          const identity = await fs.fileIdentity?.(base.path)
+        if (!base && (await this.directories?.knows(event.file_id))) return false
+        const from = base?.path ?? event.path
+        if ([from, event.path].some((path) => this.departureExcluded(path))) return false
+        if (from !== event.path && fs.pathKey?.(from) !== fs.pathKey?.(event.path)) return false
+        if (from !== event.path && !fs.pathKey) {
+          const identity = await fs.fileIdentity?.(from)
           if (!identity || identity !== (await fs.fileIdentity?.(event.path))) return false
         }
         const current = await tx.byFileId(event.file_id)
-        if (current && (current.path !== base.path || current.versionId !== base.versionId))
+        if (current && (current.path !== from || current.versionId !== base?.versionId))
           return false
         if (
           await new PendingPullWrites(tx, fs, true, this).refused(event.file_id, [event.path], base)
@@ -880,7 +887,7 @@ export class V2EngineClient implements EngineClient {
         const local = await tx.get(event.path)
         const publishedLocally =
           local &&
-          local.fileId !== base.fileId &&
+          local.fileId !== event.file_id &&
           (await olderPull(tx, { file_id: local.fileId, seq: event.cursor }, local))
         const proof = publishedLocally ? undefined : await peers?.lookup({ path: event.path })
         const replacement =
@@ -888,7 +895,7 @@ export class V2EngineClient implements EngineClient {
           (proof?.status === 'published' &&
             proof.generation === row.generation &&
             proof.seq > event.cursor &&
-            proof.entry.fileId !== base.fileId &&
+            proof.entry.fileId !== event.file_id &&
             proof.entry.wirePath === event.path &&
             proof.observed?.path === event.path)
         return (
@@ -905,8 +912,10 @@ export class V2EngineClient implements EngineClient {
         return async (tx: StateStore) => {
           signal?.throwIfAborted()
           if (!(await replacementOwnsPath(tx))) return false
-          if ((await tx.byFileId(base.fileId)) !== null) await tx.delete(base.path)
-          await commitRemoval(tx, base, fs)
+          if (base) {
+            if ((await tx.byFileId(base.fileId)) !== null) await tx.delete(base.path)
+            await commitRemoval(tx, base, fs)
+          }
           await writeDepartureMark(tx, DEPARTURE_MARK, event.path, false)
           afterStateCommit(tx, () => this.departed.delete(event.path))
           return true
@@ -1200,7 +1209,12 @@ export class V2EngineClient implements EngineClient {
         await releaseReconciliation(tx, event.file_id, uninstalled.revision)
       } else if (recreated && !(await recreatedAfterCapture(tx))) return false
       if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
-      const keepLocal = recreated || (recreatedSource && base?.wirePath === event.path)
+      const keepLocal =
+        recreated ||
+        (recreatedSource &&
+          base !== null &&
+          (base.wirePath === event.path ||
+            (fs.pathKey !== undefined && fs.pathKey(base.path) === fs.pathKey(event.path))))
       await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !keepLocal)
       if (base) {
         await tx.delete(base.path)
