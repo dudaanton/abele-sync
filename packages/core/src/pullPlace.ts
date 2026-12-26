@@ -257,7 +257,7 @@ export class PullPlacer {
       (await this.fs.stat(pending.from)) !== null
     )
       return notWritten()
-    if (evidenceOnly && (!installed || have.size !== change.size)) return false
+    if (evidenceOnly && ((!installed && !moved) || have.size !== change.size)) return false
     // A failed read is not evidence that this installation did not happen.
     // Keep the exact intent/receipt so a later recovery can retry verification.
     const fingerprint =

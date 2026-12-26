@@ -536,6 +536,17 @@ async function recoverPullWrites(
         report.held.push(change)
         continue
       }
+      // A private create that never installed has no public object to
+      // settle. Competing peer intents cannot prevent its retirement.
+      if (
+        peers &&
+        entry === null &&
+        !intent.rollback &&
+        (await placer.pending.retireUnwrittenCreate(fileId))
+      ) {
+        await transact(state, clearRetries)
+        continue
+      }
       const allowed = () => !peers || peerPullAllowed(peers, state, change, entry, intent.target)
       let priorPeerBase: { entry: StateEntry; seq: number } | undefined
       let peerOwnsDestination = false
@@ -779,7 +790,10 @@ async function recoverPullWrites(
         if (
           unverifiableIntentImage === undefined &&
           (intent.stageId ||
-            (!opts.omitLegacyMoveGuard && intent.format === undefined && intent.from !== null))
+            (!peers &&
+              !opts.omitLegacyMoveGuard &&
+              intent.format === undefined &&
+              intent.from !== null))
         ) {
           // Keep a resumable stage and the released scanner's move guard.
           // Neither authorizes placement before current-head selection.
