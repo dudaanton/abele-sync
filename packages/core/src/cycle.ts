@@ -314,6 +314,7 @@ export class SyncCycle {
       record: peerPort.record?.bind(peerPort),
     }
     const connectionPrepared = !!peerPort && !!client.prepareConnection
+    const pendingCaptures = { paths: new Set<string>(), fileIds: new Set<string>() }
     const recover = async (preparedHead?: Awaited<ReturnType<typeof prepareRemovalHeads>>) => {
       await this.retries.load()
       if (this.retryRefusedDirectories) this.rewind = true
@@ -363,6 +364,7 @@ export class SyncCycle {
         ...this.ctx.opts.removalRetention,
         currentHead: peerPort ? undefined : client,
         preparedHead,
+        pendingCaptures,
         peerPublications: recoveryPeers,
         log,
         signal: this.ctx.signal?.(),
@@ -527,7 +529,8 @@ export class SyncCycle {
         scanningFs,
         state,
         this.scanFilter,
-        scheduling
+        scheduling,
+        pendingCaptures
       )
       if (peers?.changed) invalidateInventory()
       return reconciliationScan(
@@ -668,7 +671,14 @@ export class SyncCycle {
       client.pathRefusal?.(path) !== undefined ||
       !this.retries.ready(path, 'push', retryAttempt(op))
     const { filter: currentFilter, peers } = await this.scanWork(() =>
-      peerScanFilter(this.ctx.opts.peerPublications, scanningFs, state, this.scanFilter, scheduling)
+      peerScanFilter(
+        this.ctx.opts.peerPublications,
+        scanningFs,
+        state,
+        this.scanFilter,
+        scheduling,
+        pendingCaptures
+      )
     )
     if (peers?.changed) invalidateInventory()
     const known = peers?.changed || currentFilter !== this.scanFilter ? undefined : observed

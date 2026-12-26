@@ -35,6 +35,8 @@ export interface RemovalRetentionPolicy extends ScanScheduling {
   peerPublications?: PeerPublicationAccess
   currentHead?: CurrentHeadClient
   preparedHead?: Awaited<ReturnType<typeof prepareRemovalHeads>>
+  /** Startup scan reservations for captures whose disposition is still pending. */
+  pendingCaptures?: { paths: Set<string>; fileIds: Set<string> }
 }
 export interface RemovalPublication {
   kind: 'installation' | 'stage'
@@ -1369,6 +1371,18 @@ export async function recoverRemovals(
       rows = await work.collect(rows, (row) => !gone.has(row.id))
       await save(fs, rows)
     }
+    if (policy.pendingCaptures)
+      for (const row of rows) {
+        await work.step()
+        if (row.phase !== 'committed' && row.phase !== 'restored') {
+          const base = decisions.get(row.id)?.decision?.base ?? row.rollback?.base
+          policy.pendingCaptures.paths.add(row.path)
+          if (base) {
+            policy.pendingCaptures.paths.add(base.wirePath)
+            policy.pendingCaptures.fileIds.add(base.fileId)
+          }
+        }
+      }
     // Standalone departure replay owns recovery of its capture, not the host's
     // reclamation policy. Cycle/host maintenance supplies that policy separately.
     if (onlyPath !== undefined) return

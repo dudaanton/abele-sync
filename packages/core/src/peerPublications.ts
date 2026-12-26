@@ -405,9 +405,15 @@ export async function peerScanFilter(
   fs: FileSystem,
   state: StateStore,
   filter: ScanFilter,
-  scheduling: ScanScheduling
+  scheduling: ScanScheduling,
+  pendingCaptures?: { paths: ReadonlySet<string>; fileIds: ReadonlySet<string> }
 ) {
   const protectedPaths = await recoveryScanPaths(state)
+  for (const path of pendingCaptures?.paths ?? []) protectedPaths.add(caseKey(path))
+  for (const id of pendingCaptures?.fileIds ?? []) {
+    const entry = await state.byFileId(id)
+    if (entry) protectedPaths.add(caseKey(entry.wirePath))
+  }
   const excluded = (path: string, size: number) =>
     protectedPaths.has(caseKey(path)) || filter.excluded(path, size)
   const peers = port
