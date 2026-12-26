@@ -1751,7 +1751,7 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         restoredBase &&
         effect === 'create' &&
         (exactPendingCreate ||
-          (!identity && trackedBefore === null && recreationBefore?.sha === first.sha))
+          (!identity && recreationBefore?.sha === first.sha))
       equalTrackedReplacement =
         provenReplacement &&
         (trackedBefore?.path === path ||
