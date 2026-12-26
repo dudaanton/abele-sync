@@ -1,4 +1,8 @@
-import { releaseReconciliation, writeReconciliation } from './pullReconciliation.js'
+import {
+  reconciliationByPath,
+  releaseReconciliation,
+  writeReconciliation,
+} from './pullReconciliation.js'
 import { generationOf } from './pullHistory.js'
 import { peerOwnershipAllowed, type PeerPublicationAccess } from './peerPublications.js'
 import type { ConditionalFileOperation, FileInfo, FileSystem, FileVersion } from './fs.js'
@@ -1188,6 +1192,17 @@ export async function recoverRemovals(
       if (row.decision && !state && !ephemeral) continue
       let raw = row.decision && !ephemeral ? ((await state!.getMeta?.(row.decision)) ?? null) : null
       let decision = raw ? (JSON.parse(raw) as Decision) : null
+      const pathAvailable = async (ledger: StateStore, path: string) =>
+        (await reconciliationByPath(ledger, path)).every(
+          (claim) => claim.fileId === decision?.base.fileId && claim.revision === row.id
+        )
+      if (
+        state &&
+        !decision?.committed &&
+        (row.phase === 'held' || row.phase === 'prepared') &&
+        !(await pathAvailable(state, row.path))
+      )
+        continue
       const rolledBack = row.rollback && row.rollback.owner === owner ? row.rollback.base : null
       // Separate connections can share the retention namespace. Only the
       // ledger that owns an unresolved capture may put its bytes back.
@@ -1229,7 +1244,8 @@ export async function recoverRemovals(
               !same(current, base) ||
               (await tx.getMeta?.(row.decision!)) !== raw ||
               (await tx.getMeta?.(pointerKey(base))) !== row.id ||
-              (await generationOf(tx)) !== generation
+              (await generationOf(tx)) !== generation ||
+              !(await pathAvailable(tx, row.path))
             )
               return false
             checkCancellation(policy.signal)
@@ -1264,16 +1280,17 @@ export async function recoverRemovals(
           await restore(
             fs,
             row,
-            state && policy.peerPublications
-              ? (path) =>
-                  peerOwnershipAllowed(
+            state
+              ? async (path) =>
+                  (await pathAvailable(state, path)) &&
+                  (await peerOwnershipAllowed(
                     policy.peerPublications,
                     state,
                     [{ path }, ...(decision?.restricted ? [{ fileId: decision.base.fileId }] : [])],
                     {
                       row: path === row.path ? (decision?.base ?? rolledBack ?? null) : null,
                     }
-                  )
+                  ))
               : undefined,
             editedOrphan
           )

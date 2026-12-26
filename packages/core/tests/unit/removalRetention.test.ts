@@ -1,3 +1,4 @@
+import { releaseReconciliation, writeReconciliation } from '../../src/pullReconciliation.js'
 import { PeerBaselines } from '../../src/peerPublications.js'
 import { expect, it, vi } from 'vitest'
 import { MemoryFileSystem, MemoryStateStore, sha256 } from '../../src/index.js'
@@ -408,4 +409,27 @@ it('acknowledges metadata-less ownership across wrappers without treating identi
   await recoverRemovals(wrap(), hide(state), { now: () => 1 })
   expect(await fs.stat(base.path)).toBeNull()
   expect((await retentionSnapshot(fs))[0]?.phase).toBe('committed')
+})
+
+it('waits for a competing path claim before replaying a removal', async () => {
+  const { fs, state, base, bytes } = await fixture()
+  expect(await captureRemoval(fs, state, base, async () => true)).toBe(true)
+  await writeReconciliation(state, 'other', {
+    schema: 1,
+    connection: 'local',
+    generation: null,
+    revision: 'move',
+    fileId: 'other',
+    paths: [base.path, 'elsewhere.bin'],
+    baseline: null,
+    incoming: null,
+    artifacts: [],
+  })
+  await recoverRemovals(fs, state)
+  expect(await fs.stat(base.path)).toBeNull()
+  expect(await state.metadataKeys('removal-decision:')).toHaveLength(1)
+  await releaseReconciliation(state, 'other', 'move')
+  await recoverRemovals(fs, state)
+  expect(await fs.read(base.path)).toEqual(bytes)
+  expect(await state.metadataKeys('removal-decision:')).toEqual([])
 })
