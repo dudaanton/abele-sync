@@ -1,3 +1,4 @@
+import { decodePullIntent } from '../../src/pullRecovery.js'
 import { retainedVictimMatches, retentionSnapshot } from '../../src/removalRetention.js'
 import {
   currentHeadOwners,
@@ -1471,6 +1472,14 @@ async function recoveryMutationStory(seed: number, pushCacheCut = false, expectR
         }
         if (identity) {
           for (const ledger of ledgers) {
+            const rawIntent = await ledger.getMeta(`pull-write:${first.file_id}`)
+            const intent = rawIntent ? decodePullIntent(rawIntent, first.file_id) : null
+            if (
+              intent?.sourceIdentity !== undefined &&
+              intent.base?.path === path &&
+              intent.base.versionId === first.version_id
+            )
+              originalIdentities.add(intent.sourceIdentity)
             const claim = await reconciliationById(ledger, first.file_id)
             if (claim?.baseline?.path === path && claim.baseline.versionId === first.version_id) {
               if (claim.baselineIdentity) originalIdentities.add(claim.baselineIdentity)
