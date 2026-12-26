@@ -1020,13 +1020,20 @@ export class V2EngineClient implements EngineClient {
       )
     }
     const recreatedUninstalled = async (tx: StateStore) => {
-      if (base || this.onRemoval || this.onRemovalCohort || this.departureExcluded(event.path))
+      if (
+        base ||
+        this.onRemoval ||
+        this.onRemovalCohort ||
+        this.authoredDepartures.has(event.path) ||
+        this.departureExcluded(event.path)
+      )
         return null
       const record = await reconciliationById(tx, event.file_id)
       const path = record?.paths.find((name) => name.normalize('NFC') === event.path)
       if (
         !path ||
         !record?.uninstalledCreate ||
+        record.baseline !== null ||
         record.generation !== row.generation ||
         (await fs.stat(path)) === null
       )
