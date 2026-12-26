@@ -276,7 +276,7 @@ export async function fenceRestoredJournal(
   fs?: FileSystem,
   liveJournalKey?: string,
   client?: EngineClient
-): Promise<void> {
+): Promise<Journal | undefined> {
   let journal = await state.getJournal()
   if (!journal?.ops.some((op) => op.op === 'delete' || op.op === 'move')) return
   if (await supersededCreates(state, journal, fs, client)) {
@@ -371,6 +371,7 @@ export async function fenceRestoredJournal(
       await tx.setMeta!(tallyKey, 'yes')
     }
   })
+  return journal
 }
 
 /** Binary conflict rules retain the older variant only in history. During recovery retain
@@ -552,7 +553,12 @@ export async function reconciliationScan(
   observedCursor?: number,
   retries?: FileRetries,
   yieldTask?: () => Promise<void>
-): Promise<{ found: ScanResult; reconciliation: ReconciliationState | null; basis: StateStore }> {
+): Promise<{
+  found: ScanResult
+  reconciliation: ReconciliationState | null
+  basis: StateStore
+  fencedMoves: Journal[]
+}> {
   const scheduling = { signal, yieldTask }
   const work = new ScanWork(scheduling)
   checkCancellation(signal)
@@ -745,7 +751,7 @@ export async function reconciliationScan(
       'restored directory publication requires manual review; directory journal preserved'
     )
   }
-  await fenceRestoredJournal(state, head, fs, liveJournalKey, client)
+  const fenced = await fenceRestoredJournal(state, head, fs, liveJournalKey, client)
   reconciliation = await readReconciliation(state)
   // Onto what was just read again, which knows nothing of this scan's evidence.
   if (retiredEntries && reason && reconciliation?.phase === 'requested')
@@ -882,5 +888,14 @@ export async function reconciliationScan(
     throw new Error(
       `content reconciliation incomplete: ${unread.length} paths could not be inspected`
     )
-  return { found, reconciliation, basis }
+  const fencedMoves: Journal[] = fenced ? [fenced] : []
+  if (!fenced && reconciliation && reconciliation.phase !== 'complete') {
+    for (const key of (await state.metadataKeys?.('reconciliation-journal:')) ?? []) {
+      const checkpoint = work.step()
+      if (checkpoint) await checkpoint
+      const raw = await state.getMeta?.(key)
+      if (raw) fencedMoves.push(JSON.parse(raw) as Journal)
+    }
+  }
+  return { found, reconciliation, basis, fencedMoves }
 }

@@ -617,7 +617,34 @@ export class SyncCycle {
         if (checkpoint) await checkpoint
         if (inspection.found.dirty.has(entry.wirePath)) protect.add(entry.wirePath)
       }
-    const first = earlyPull ?? (await this.pull(protect, scope.recheck, holding))
+    const recheck = new Set(scope.recheck)
+    const fencedGeneration = inspection.fencedMoves.length
+      ? ((await state.getMeta?.(GENERATION_KEY)) ?? null)
+      : null
+    for (const fenced of inspection.fencedMoves) {
+      if (
+        !fenced.commitAttempted ||
+        !fenced.origin ||
+        fenced.origin.generation !== fencedGeneration
+      )
+        continue
+      for (const op of fenced.ops) {
+        if (op.op !== 'move') continue
+        const base = await state.byFileId(op.file_id)
+        if (
+          base?.versionId !== op.base_version_id ||
+          holding.has(base.wirePath) ||
+          (await fs.stat(base.path)) !== null ||
+          (await fs.stat(op.to_path)) === null
+        )
+          continue
+        // The archived local move accounts for the missing source. Recheck
+        // its remote identity before scan can infer a delete at the old name.
+        recheck.add(op.file_id)
+        protect.delete(base.wirePath)
+      }
+    }
+    const first = earlyPull ?? (await this.pull(protect, recheck, holding))
     if (earlyPull === null && first.applied > 0) invalidateInventory()
     if (reconciling)
       await preserveGenerationConflicts(
