@@ -887,14 +887,23 @@ export class SyncCycle {
     for (const path of peers?.blocked ?? [])
       if (this.unsettled.has(path) || this.kept.has(path)) unsettled.add(path)
     this.unsettled = unsettled
-    const judged = await this.gate.judge(await this.staging.settleDeletes(ops), confirmed)
+    const judged = await this.gate.judge(
+      await this.staging.settleDeletes(ops),
+      confirmed,
+      await work.set(await work.map(first.held, (change) => change.file_id))
+    )
     this.ctx.set({ pending: judged.length })
     await this.noteCollisions(found.collisions, work)
     this.noteUnsyncable(found.unsyncable ?? [])
 
     let before = first
     if (first.held.length > 0) {
-      const again = await this.pull(await work.set(chain(found.dirty, this.kept)), movedSources)
+      const holding = await this.holds.held()
+      const again = await this.pull(
+        await work.set(chain(found.dirty, this.kept, holding)),
+        movedSources,
+        holding
+      )
       before = await fold(first, again, work)
       this.ctx.set({ cursor: again.cursor })
     }

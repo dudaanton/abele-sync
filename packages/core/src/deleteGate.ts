@@ -40,7 +40,11 @@ export class DeleteGate {
    * The scan's ops as the delete guard lets them go: everything, or everything but the deletes
    * it holds, which are filed for a host to list and said once in the log each time they change.
    */
-  async judge(ops: CommitOp[], confirmed: ReadonlySet<string>): Promise<CommitOp[]> {
+  async judge(
+    ops: CommitOp[],
+    confirmed: ReadonlySet<string>,
+    heldPull: ReadonlySet<string> = new Set()
+  ): Promise<CommitOp[]> {
     const entries: StateEntry[] = []
     const work = new ScanWork(scanScheduling(this.ctx.state))
     for await (const entry of this.ctx.state.all()) {
@@ -52,7 +56,8 @@ export class DeleteGate {
       reconciliation && reconciliation.phase !== 'complete'
         ? { count: 1, floor: 1, share: 0 }
         : (this.ctx.deleteGuard ?? DEFAULT_DELETE_GUARD)
-    const before = await work.set(await work.map(await this.ctx.holds.list(), (one) => one.fileId))
+    const previous = await this.ctx.holds.list()
+    const before = await work.set(await work.map(previous, (one) => one.fileId))
     const recent = await this.ctx.holds.recent(this.ctx.now(), this.deleteWindow())
     const { send, held, inScope } = await judgeDeletes(
       ops,
@@ -69,6 +74,25 @@ export class DeleteGate {
     // A held file back on the disk leaves the hold with no decision. If a walk passed over a
     // change to one, the next run walks the vault again so that change arrives.
     const now = await work.set(await work.map(held, (one) => one.fileId))
+    // A held pull can suppress the scan's delete proposal while the original
+    // delete still needs a decision. Keep its protection on subsequent pulls.
+    for (const decision of previous) {
+      if (
+        !heldPull.has(decision.fileId) ||
+        now.has(decision.fileId) ||
+        confirmed.has(decision.fileId)
+      )
+        continue
+      const entry = await this.ctx.state.byFileId(decision.fileId)
+      if (
+        entry?.wirePath !== decision.path ||
+        this.ctx.filter.excluded(entry.wirePath, entry.size) ||
+        (await this.ctx.fs.stat(entry.path)) !== null
+      )
+        continue
+      held.push(decision)
+      now.add(decision.fileId)
+    }
     const left = (await work.collect(before, (id) => !now.has(id) && !confirmed.has(id))).length > 0
     if (left && (await this.ctx.holds.noted())) {
       await this.ctx.holds.setNoted(false)
