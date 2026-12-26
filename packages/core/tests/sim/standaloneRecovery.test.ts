@@ -420,8 +420,11 @@ async function recoveryMutationStory(
         const reads: string[] = []
         await sync(undefined, reads)
         expect(
-          reads.filter((prefix) => prefix === 'pull-write:' || prefix === 'conflict-copy-stage:')
-        ).toEqual(['pull-write:'])
+          reads.filter(
+            (prefix) =>
+              prefix === 'pull-' || prefix === 'pull-write:' || prefix === 'conflict-copy-stage:'
+          )
+        ).toEqual(['pull-'])
       }
       if (!ordinaryHistory)
         expect(
