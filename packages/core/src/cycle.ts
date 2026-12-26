@@ -316,6 +316,7 @@ export class SyncCycle {
     }
     const connectionPrepared = !!peerPort && !!client.prepareConnection
     const pendingCaptures = { paths: new Set<string>(), fileIds: new Set<string>() }
+    const absentIntents = state.metadataKeys ? undefined : new Set<string>()
     const recover = async (preparedHead?: Awaited<ReturnType<typeof prepareRemovalHeads>>) => {
       await this.retries.load()
       if (this.retryRefusedDirectories) this.rewind = true
@@ -383,6 +384,7 @@ export class SyncCycle {
         }
       await recoverPullIntents(fs, state, await work.collect(pendingFiles), client, {
         filter: this.filter,
+        absentIntents,
         peerPublications: recoveryPeers,
         log,
         expected: this.ctx.expected,
@@ -516,6 +518,10 @@ export class SyncCycle {
     }
     await this.scanWork(() =>
       refreshLocalPaths(scanningFs, state, {
+        absentIntents:
+          earlyPull?.applied === 0 && earlyPull.held.length === 0 && !earlyPull.deferred
+            ? absentIntents
+            : undefined,
         signal: this.ctx.signal?.(),
         yieldTask: this.ctx.opts.yieldTask,
       })

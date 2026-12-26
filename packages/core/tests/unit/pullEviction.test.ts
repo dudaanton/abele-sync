@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem } from '../../src/fs.js'
 import { MemoryStateStore } from '../../src/state.js'
@@ -8,6 +8,38 @@ import { pull } from '../../src/puller.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { sha256 } from '../../src/hash.js'
 import type { EngineClient } from '../../src/engineClient.js'
+
+it('reads an absent pull intent once per cycle without metadata enumeration', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const bytes = Uint8Array.of(1)
+  await fs.writeAtomic('file.bin', bytes, 1)
+  await state.put({
+    path: 'file.bin',
+    wirePath: 'file.bin',
+    fileId: 'tracked',
+    versionId: 'base',
+    sha: await sha256(bytes),
+    size: bytes.length,
+    mtime: 1,
+  })
+  await state.setCursor(1)
+  Object.defineProperty(state, 'metadataKeys', { value: undefined })
+  const reads = vi.spyOn(state, 'getMeta')
+  const client = {
+    state: async () => ({ head_seq: 1, settings: { max_file_bytes: 10000, quota_bytes: null } }),
+    changes: async () => ({ items: [], next_since: 1, head_seq: 1 }),
+  } as unknown as EngineClient
+  const engine = new SyncEngine({ fs, state, client, selective: selectiveDefaults() })
+  try {
+    await engine.recordScope()
+    reads.mockClear()
+    await engine.sync()
+    expect(reads.mock.calls.filter(([key]) => key === 'pull-write:tracked')).toHaveLength(1)
+  } finally {
+    await engine.stop()
+  }
+})
 
 it('D-017 recovers an engine eviction before a missing occupant can become a local delete', async () => {
   const fs = new MemoryFileSystem(),

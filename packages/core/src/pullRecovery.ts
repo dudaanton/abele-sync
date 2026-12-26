@@ -203,6 +203,7 @@ export function recoverPullIntents(
 }
 
 interface PullRecoveryOptions {
+  absentIntents?: Set<string>
   signal?: AbortSignal
   filter?: ScanFilter
   expected?: ExpectedWrites
@@ -281,7 +282,10 @@ async function recoverPullWrites(
   for (const fileId of fileIds) {
     checkCancellation(opts.signal)
     const raw = await state.getMeta?.(`pull-write:${fileId}`)
-    if (raw == null) continue
+    if (raw == null) {
+      opts.absentIntents?.add(fileId)
+      continue
+    }
     let path = `pull-write:${fileId}`
     if (opts.retries && !opts.retries.ready(path)) continue
     // A broken record may have displaced its original name. Keep that ledger
