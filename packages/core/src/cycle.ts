@@ -808,6 +808,14 @@ export class SyncCycle {
       if (op.op === 'delete') {
         const row = await state.byFileId(op.file_id)
         const pendingMove = heldById.get(op.file_id)
+        const heldMoveAtLocalDestination =
+          row &&
+          pendingMove?.op === 'move' &&
+          pendingMove.prev_path === row.wirePath &&
+          pendingMove.path !== row.wirePath &&
+          found.hashes.get(pendingMove.path) === row.sha &&
+          found.infos.get(pendingMove.path)?.size === row.size &&
+          !(await olderPull(state, pendingMove, row))
         // Matching bytes elsewhere explain why the old name may be missing.
         // They do not prove ownership of the file at the other name.
         let heldBytesElsewhere = false
@@ -834,10 +842,12 @@ export class SyncCycle {
         // A held create can be current-head recovery of a tracked identity.
         // An update at another name likewise proves our ledger path is stale.
         // A current server tombstone should settle locally before another delete.
+        // A held move can find the old bytes already at its exact destination.
         if (
           row &&
           !confirmed.has(op.file_id) &&
-          (pendingMove?.op === 'create' ||
+          (heldMoveAtLocalDestination ||
+            pendingMove?.op === 'create' ||
             (pendingMove?.op === 'delete' && !(await olderPull(state, pendingMove, row))) ||
             (pendingMove?.op === 'modify' &&
               (pendingMove.path !== row.wirePath || heldBytesElsewhere)) ||
