@@ -261,25 +261,34 @@ export async function recoveryScanPaths(state: StateStore): Promise<Set<string>>
     if (!record || (owners && owners.get(id) !== record.revision)) continue
     for (const path of record.paths) paths.add(caseKey(path))
   }
+  for (const key of (await state.metadataKeys?.('pull-write:')) ?? []) {
+    await work.step()
+    const names = legacyMoveNames(await state.getMeta?.(key))
+    if (!names) continue
+    const base = await state.byFileId(key.slice('pull-write:'.length))
+    if (base) paths.add(caseKey(base.wirePath))
+    for (const path of names) paths.add(caseKey(path))
+  }
   return paths
 }
 
-/** Before conversion, only a pending move can explain a missing tracked name.
- * A deferred in-place write still permits an ordinary local deletion. */
-export async function legacyPullDeleteHold(state: StateStore) {
-  const keys = await state.metadataKeys?.('pull-write:')
-  const pending = keys && new Set(keys)
-  return async (id: string): Promise<boolean> => {
-    const key = `pull-write:${id}`
-    if (pending && !pending.has(key)) return false
-    const raw = await state.getMeta?.(key)
-    if (raw == null) return false
-    try {
-      return JSON.parse(raw)?.from !== null
-    } catch {
-      return true
-    }
+function legacyMoveNames(raw: string | null | undefined): string[] | null {
+  if (raw == null) return null
+  try {
+    const intent = JSON.parse(raw)
+    if (intent?.from === null) return null
+    return [intent?.from, intent?.target, intent?.wirePath].filter(
+      (path): path is string => typeof path === 'string'
+    )
+  } catch {
+    // The intent key still reserves its ledger baseline.
+    return []
   }
+}
+
+/** A legacy store without enumeration can still protect a missing baseline by ID. */
+export async function legacyPullDeleteHeld(state: StateStore, id: string): Promise<boolean> {
+  return legacyMoveNames(await state.getMeta?.(`pull-write:${id}`)) !== null
 }
 
 export async function saveCurrentHeadOwners(tx: StateStore, owners: Map<string, string>) {

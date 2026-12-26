@@ -18,7 +18,7 @@ import { ScanDigests, scanHintEpoch, readScanHint, writeScanHint } from './scanH
 import { isFileFailure } from './fileRetry.js'
 import { sourceRecreation, type SourceRecreation } from './sourceRecreation.js'
 import { heldDirectoryPaths } from './v2Directories.js'
-import { legacyPullDeleteHold, recoveryScanPaths } from './pullReconciliation.js'
+import { legacyPullDeleteHeld, recoveryScanPaths } from './pullReconciliation.js'
 import {
   decidingSizes,
   holdRenamed,
@@ -919,7 +919,6 @@ export async function scan(
     dirty.add(path)
     dirty.add(record.target.normalize('NFC'))
   }
-  const legacyDeleteHeld = missing.length ? await legacyPullDeleteHold(state) : undefined
   for (const entry of missing) {
     const checkpoint = work.step()
     if (checkpoint) await checkpoint
@@ -929,7 +928,7 @@ export async function scan(
       !unresolvedRename(entry) &&
       !held.has(entry) &&
       !doubted.has(entry.size) &&
-      !(await legacyDeleteHeld?.(entry.fileId))
+      (state.metadataKeys || !(await legacyPullDeleteHeld(state, entry.fileId)))
     ) {
       const op = opOf(entry, undefined)
       ops.push(op)

@@ -71,6 +71,9 @@ it('holds an inferred delete while the missing identity has a pull intent', asyn
   })
   await state.setMeta('pull-write:moving', '{"from":"source.bin","target":"target.bin"}')
   expect((await scan(fs, state, ALL)).ops).toEqual([])
+  await fs.writeAtomic('target.bin', encodeText('original'), 1)
+  expect((await scan(fs, state, ALL)).ops).toEqual([])
+  await fs.remove('target.bin')
   await state.setMeta('pull-write:moving', '{"from":null,"target":"source.bin","heldOrder":1}')
   expect((await scan(fs, state, ALL)).ops).toEqual([
     { op: 'delete', file_id: 'moving', base_version_id: 'v1' },
