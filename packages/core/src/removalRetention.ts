@@ -641,7 +641,10 @@ async function version(fs: FileSystem, path: string): Promise<FileVersion | null
     ...(identity ? { identity } : {}),
   }
 }
-async function matches(fs: FileSystem, row: RetainedRemoval): Promise<boolean> {
+export async function retainedVictimMatches(
+  fs: FileSystem,
+  row: RetainedRemoval
+): Promise<boolean> {
   const got = await version(fs, row.victim)
   return (
     got !== null &&
@@ -804,7 +807,7 @@ async function executeRetained(
   await held()
   let accepted = false
   try {
-    accepted = (!op.authorize || (await op.authorize())) && (await matches(fs, row))
+    accepted = (!op.authorize || (await op.authorize())) && (await retainedVictimMatches(fs, row))
   } finally {
     if (!accepted && (await restore(fs, row, peerAware ? op.authorize : undefined))) {
       await fs.removeDirectory?.(row.victim.slice(0, row.victim.lastIndexOf('/')))
@@ -1246,7 +1249,7 @@ export async function recoverRemovals(
         row.decision === decisionKey(decision.id) &&
         decision.id === row.id &&
         decision.base.path === row.path &&
-        (await matches(fs, row))
+        (await retainedVictimMatches(fs, row))
       ) {
         const base = decision.base
         const generation = await generationOf(state)
@@ -1387,7 +1390,7 @@ export async function recoverRemovals(
         (total <= cap && now - row.capturedAt < 7 * DAY)
       )
         continue
-      if (!(await matches(fs, row))) {
+      if (!(await retainedVictimMatches(fs, row))) {
         if (
           !(await restore(
             fs,

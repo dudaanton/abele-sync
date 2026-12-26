@@ -12,6 +12,7 @@ import {
   commitRemoval,
   recoverRemovals,
   replacesCapturedRemoval,
+  retainedVictimMatches,
   retentionSnapshot,
   prepareCaptureCohort,
   type RemovalCohort,
@@ -76,7 +77,7 @@ import type {
   MembershipEvent,
 } from './departureSettlement.js'
 import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
-import { reconciliationById } from './pullReconciliation.js'
+import { planRecovery, reconciliationById } from './pullReconciliation.js'
 import { olderPull, pullHistoryKey } from './pullHistory.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -306,31 +307,49 @@ export class V2EngineClient implements EngineClient {
         this.departureExcluded(path) ||
         path.startsWith('.obsidian/') ||
         (scope.path !== '/' && !path.startsWith(scope.path + '/')) ||
-        (await state.get(capture.path)) ||
-        !(await fs.stat(capture.path))
+        (await state.get(capture.path))
       )
         continue
+      const before = await fs.stat(capture.path)
+      if (!before) continue
       const identity = await fs.fileIdentity?.(capture.path)
-      const observed = await freshFingerprintFile(fs, capture.path, sha256, signal).catch(
-        (error: unknown) => {
-          if (
-            isFileFailure(error) ||
-            (error instanceof EngineError && (error.code === 'io' || error.code === 'conflict'))
-          )
-            return null
-          throw error
-        }
-      )
-      if (!observed) continue
+      const decide = async () => {
+        const observed = await freshFingerprintFile(fs, capture.path, sha256, signal)
+        const sameContent =
+          observed.sha === capture.expected.sha && observed.size === capture.expected.size
+        const identitiesKnown = identity != null && capture.expected.identity !== undefined
+        // A committed capture with a verified victim accounts for the displaced
+        // name even when the new occupant has identical bytes and no identity.
+        const independent =
+          !sameContent ||
+          (identitiesKnown
+            ? identity !== capture.expected.identity
+            : await retainedVictimMatches(fs, capture))
+        return planRecovery({
+          evidence: 'committed',
+          scope: 'included',
+          head: 'sequenced removal',
+          source: { kind: 'absent' },
+          target: { kind: 'present', ownership: independent ? 'independent' : 'unverified' },
+        })
+      }
+      const action = await decide().catch((error: unknown) => {
+        if (
+          isFileFailure(error) ||
+          (error instanceof EngineError && (error.code === 'io' || error.code === 'conflict'))
+        )
+          return null
+        throw error
+      })
+      if (action !== 'preserve') continue
+      const after = await fs.stat(capture.path)
       if (
-        observed.sha === capture.expected.sha &&
-        observed.size === capture.expected.size &&
-        (identity == null ||
-          capture.expected.identity === undefined ||
-          identity === capture.expected.identity)
+        after?.path !== before.path ||
+        after.size !== before.size ||
+        after.mtime !== before.mtime ||
+        (await fs.fileIdentity?.(capture.path)) !== identity
       )
         continue
-      if ((await fs.fileIdentity?.(capture.path)) !== identity) continue
       await transact(state, async (tx) => {
         signal?.throwIfAborted()
         if (await tx.get(capture.path)) return

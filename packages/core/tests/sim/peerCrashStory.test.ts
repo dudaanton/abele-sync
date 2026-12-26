@@ -1790,6 +1790,11 @@ it(
   () => recoveryMutationStory(134),
   120_000
 )
+it(
+  'uploads a same-byte recreation after a completed folder departure without file identity',
+  () => recoveryMutationStory(910),
+  120_000
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
