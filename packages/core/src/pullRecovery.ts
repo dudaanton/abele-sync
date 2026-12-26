@@ -525,7 +525,9 @@ async function recoverPullWrites(
       if (!(await allowed())) {
         // A stopped peer's move can already have been completed by this
         // connection. A crash before publication leaves our receipt and
-        // both restrictions. Admit only ledger settlement from that receipt.
+        // both restrictions. Its receipt can prove a newer install even
+        // while the stopped peer's restriction names the withdrawn version.
+        // Adoption below revalidates the receipt before ledger settlement.
         const lookup = peers?.lookupReconciliation?.bind(peers)
         const blocked = await lookup?.({ fileId })
         const previous =
@@ -541,9 +543,12 @@ async function recoverPullWrites(
           previous.baseline?.path === entry.path &&
           previous.baseline.versionId === entry.versionId &&
           previous.baseline.sha === entry.sha &&
-          previous.incoming?.versionId === intent.versionId &&
-          previous.incoming.sha === intent.sha &&
-          previous.incoming.size === intent.size &&
+          ((previous.incoming?.versionId === intent.versionId &&
+            previous.incoming.sha === intent.sha &&
+            previous.incoming.size === intent.size) ||
+            (intent.receiptId !== undefined &&
+              intent.sha !== null &&
+              (await fs.installedFile?.(intent.receiptId, intent.target, intent.sha)) === true)) &&
           (await fs.stat(entry.path)) === null
         ) {
           const completed = placerFor(intent.seq !== undefined, {
