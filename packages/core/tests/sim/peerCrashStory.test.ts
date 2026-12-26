@@ -1683,6 +1683,11 @@ const recoveryMutationCount = Number(process.env.PEER_MUTATION_COUNT ?? 0)
 const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
+it.fails(
+  "BUG: does not review a missing stale name after a competing remote rename (seed 3033)",
+  () => recoveryMutationStory(3033),
+  120_000
+)
 it.each([3166, 3201, 3291])(
   'preserves a standalone edit before recovering a newer remote head (seed %i)',
   (seed) => recoveryMutationStory(seed),
