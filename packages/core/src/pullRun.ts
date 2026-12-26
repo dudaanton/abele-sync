@@ -1132,13 +1132,24 @@ export class Puller {
             ]
           : [path === base?.path ? record.baseline : null]
         const matchesHead = row?.sha === proof.sha && row.size === proof.size
+        // A committed head can coexist with an intermediate name after a
+        // second crash. Equal bytes cannot account for both physical files.
+        const besideInstalledHead =
+          record.interruptedMove &&
+          row !== null &&
+          base?.versionId === row.version_id &&
+          base.wirePath === row.path &&
+          (this.fs.pathKey?.(path) ?? caseKey(path)) !==
+            (this.fs.pathKey?.(base.path) ?? caseKey(base.path)) &&
+          (await this.fs.stat(base.path)) !== null
         const ownership = recoveryObjectOwnership({
           installed:
             !!matchesHead &&
             !recreatedSource &&
+            !besideInstalledHead &&
             replacedBaseline &&
             (await this.fs.verifiedInstallation?.(path, proof)) === true,
-          independent: !!(recreatedSource || replacedBaseline),
+          independent: !!(recreatedSource || replacedBaseline || besideInstalledHead),
           matchesHead: !!matchesHead,
           matchesBaseline:
             !occupiesHead &&

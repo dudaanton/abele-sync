@@ -1616,6 +1616,11 @@ const recoveryMutationSeeds =
   process.env.PEER_MUTATION_SEEDS?.split(',').map(Number) ??
   Array.from({ length: recoveryMutationCount }, (_, index) => recoveryMutationStart + index)
 it(
+  'preserves an intermediate file beside the installed head after a second crash (seed 408)',
+  () => recoveryMutationStory(408),
+  120_000
+)
+it(
   'preserves an edited case alias before following the server spelling (seed 946)',
   () => recoveryMutationStory(946),
   120_000
