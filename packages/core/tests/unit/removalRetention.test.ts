@@ -16,6 +16,15 @@ import {
 
 const DAY = 86400000
 
+it('does not read the journal during empty startup and pruning passes', async () => {
+  const state = new MemoryStateStore()
+  const fs = new MemoryFileSystem()
+  const journal = vi.spyOn(state, 'getJournal')
+  await recoverRemovals(fs, state, { pendingCaptures: { paths: new Set(), fileIds: new Set() } })
+  await recoverRemovals(fs, state)
+  expect(journal).not.toHaveBeenCalled()
+})
+
 it('visits the ledger once for standalone removal recovery without metadata enumeration', async () => {
   const { fs, state, base } = await fixture()
   Object.defineProperty(state, 'metadataKeys', { value: undefined })

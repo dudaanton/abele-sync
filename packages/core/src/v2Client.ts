@@ -300,19 +300,26 @@ export class V2EngineClient implements EngineClient {
   private async reconsiderDepartedFiles(fs: FileSystem, state: StateStore, signal?: AbortSignal) {
     const scope = this.connectionInfo?.scope
     if (scope?.kind !== 'folder') return
+    // The cycle shares this inventory with the push scan.
+    const present = new Set<string>()
+    for await (const file of fs.list()) {
+      signal?.throwIfAborted()
+      const path = file.path.normalize('NFC')
+      if (
+        this.departed.has(path) &&
+        !this.authoredDepartures.has(path) &&
+        !this.departureExcluded(path) &&
+        !path.startsWith('.obsidian/') &&
+        (scope.path === '/' || path.startsWith(scope.path + '/'))
+      )
+        present.add(path)
+    }
+    if (present.size === 0) return
     const work = new ScanWork({ ...scanScheduling(state), signal })
     for (const capture of await retentionSnapshot(fs, { signal })) {
       await work.step()
       const path = capture.path.normalize('NFC')
-      if (
-        capture.phase !== 'committed' ||
-        !this.departed.has(path) ||
-        this.authoredDepartures.has(path) ||
-        this.departureExcluded(path) ||
-        path.startsWith('.obsidian/') ||
-        (scope.path !== '/' && !path.startsWith(scope.path + '/')) ||
-        (await state.get(capture.path))
-      )
+      if (capture.phase !== 'committed' || !present.has(path) || (await state.get(capture.path)))
         continue
       const before = await fs.stat(capture.path)
       if (!before) continue

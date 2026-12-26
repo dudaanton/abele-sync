@@ -1270,7 +1270,8 @@ export async function recoverRemovals(
       { raw: string | null; decision: Decision | null; ephemeral: boolean }
     >()
     const owner = policy.peerPublications ? await state?.getMeta?.(captureOwnerKey) : null
-    const journalBlocks = state && (await journalRecoveryRestrictions(state))
+    const journalBlocks =
+      rows.length > 0 && state ? await journalRecoveryRestrictions(state) : undefined
     for (const row of rows) {
       const pause = work.step()
       if (pause) await pause

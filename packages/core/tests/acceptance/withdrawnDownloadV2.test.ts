@@ -115,6 +115,44 @@ it('captures a second departure after the same bytes return to the share', async
   }
 })
 
+it('scans an unchanged folder after a departure without opening retention history', async () => {
+  const s = await shared()
+  try {
+    const file = await s.create('Shared/Gone.md', 'retained bytes\n')
+    await s.b.sync('shared')
+    await s.withdraw(file, 'Private/Gone.md')
+    await s.b.sync('shared')
+    expect(await s.b.fs.stat(file.path)).toBeNull()
+    const { client } = s.b.connection('shared').binding
+    const scan = client.scanLocal!.bind(client)
+    let maintenanceReads = 0
+    let scanReads = 0
+    let scanning = false
+    const fs = s.b.fs
+    const read = fs.openRead.bind(fs)
+    fs.openRead = async (path, ...args) => {
+      if (path === '.abele-sync/retained-removals/summary.json') {
+        if (scanning) scanReads++
+        else maintenanceReads++
+      }
+      return read(path, ...args)
+    }
+    client.scanLocal = async (...args) => {
+      scanning = true
+      try {
+        return await scan(...args)
+      } finally {
+        scanning = false
+      }
+    }
+    await s.b.sync('shared')
+    expect(maintenanceReads).toBeGreaterThan(0)
+    expect(scanReads).toBe(0)
+  } finally {
+    await s.f.close()
+  }
+})
+
 it('an interrupted download whose version the server no longer keeps gives way to the newer one', async () => {
   const s = await shared()
   try {
