@@ -826,7 +826,7 @@ export class V2EngineClient implements EngineClient {
     )
       return false as const
     const { state, fs, peers: port } = this.ports
-    const { event, base } = row
+    const { event, base: queuedBase } = row
     if (row.supersededBy) {
       if (row.supersededBy.file_id !== event.file_id || row.supersededBy.cursor <= event.cursor)
         throw new Error('invalid departure supersession proof')
@@ -845,6 +845,24 @@ export class V2EngineClient implements EngineClient {
         return true
       }
     }
+    // A replayed case move can advance the baseline after the departure was
+    // queued. Use the exact membership version at the same physical name.
+    let aliasBase: StateEntry | null = null
+    if (
+      queuedBase &&
+      queuedBase.wirePath !== event.path &&
+      fs.pathKey &&
+      fs.pathKey(queuedBase.path) === fs.pathKey(event.path) &&
+      !this.onRemoval &&
+      !this.onRemovalCohort
+    ) {
+      const current = await state.byFileId(event.file_id)
+      const previous = await previousDepartureContent(state, row)
+      if (current?.wirePath === event.path && current.versionId === previous?.version_id)
+        aliasBase = current
+    }
+    const base = aliasBase ?? queuedBase
+    let sourceIdentity = aliasBase ? undefined : row.sourceIdentity
     let peers = port
     if (port?.lookupReconciliation && evidence) {
       const claim = await this.departureClaim(row)
@@ -1185,10 +1203,28 @@ export class V2EngineClient implements EngineClient {
       )
     }
     const replacedAfterObservation = !recreated && (await changedDepartureObject())
+    if (
+      base?.wirePath === event.path &&
+      !recreated &&
+      !replacedAfterObservation &&
+      sourceIdentity != null &&
+      this.connectionInfo?.scope.kind === 'folder' &&
+      !this.onRemoval &&
+      !this.onRemovalCohort &&
+      !this.authoredDepartures.has(event.path)
+    ) {
+      // An equal-byte recreation can settle as the baseline. Bind capture
+      // to the current object only after proving the bytes still match.
+      const identity = await fs.fileIdentity?.(base.path)
+      if (identity != null && identity !== sourceIdentity) {
+        const content = await freshFingerprintFile(fs, base.path, sha256, signal)
+        if (content.sha === base.sha && content.size === base.size) sourceIdentity = identity
+      }
+    }
     const allowed = async (tx: StateStore) => {
-      if (base && !recreated && !replacedAfterObservation && row.sourceIdentity !== undefined) {
+      if (base && !recreated && !replacedAfterObservation && sourceIdentity !== undefined) {
         const identity = await fs.fileIdentity?.(base.path)
-        if (identity != null && identity !== row.sourceIdentity) return false
+        if (identity != null && identity !== sourceIdentity) return false
       }
       const current = await tx.byFileId(event.file_id)
       if (
@@ -1353,7 +1389,7 @@ export class V2EngineClient implements EngineClient {
           base,
           () => allowed(state),
           undefined,
-          row.sourceIdentity,
+          sourceIdentity,
           base,
           signal,
           this.departureCohort,
