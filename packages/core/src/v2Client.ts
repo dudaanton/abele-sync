@@ -74,6 +74,7 @@ import type {
   MembershipEvent,
 } from './departureSettlement.js'
 import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
+import { reconciliationById } from './pullReconciliation.js'
 import { pullHistoryKey } from './pullHistory.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -589,6 +590,28 @@ export class V2EngineClient implements EngineClient {
   locallyPublishedDirectorySeqs(): ReadonlySet<number> {
     return this.publishedDirectorySeqs
   }
+  private async recreatedDepartureSource(
+    state: StateStore,
+    fs: FileSystem,
+    row: DepartureObligation
+  ) {
+    const { base, event } = row
+    if (!base || base.wirePath === event.path) return false
+    const record = await reconciliationById(state, base.fileId)
+    if (
+      record?.generation !== row.generation ||
+      record.baseline?.versionId !== base.versionId ||
+      record.baseline.path !== base.path ||
+      record.movedObject?.target !== event.path
+    )
+      return false
+    const identity = await fs.fileIdentity?.(base.path)
+    return (
+      identity != null &&
+      identity !== record.movedObject.identity &&
+      (await fs.fileIdentity?.(event.path)) === record.movedObject.identity
+    )
+  }
   async prepareDepartureCohort(rows: readonly DepartureObligation[], signal?: AbortSignal) {
     if (!this.ports || !rows.length || (this.onRemoval && !this.onRemovalCohort)) return
     if (this.departureCohort) throw new EngineError('conflict', 'departure cohort already active')
@@ -598,7 +621,13 @@ export class V2EngineClient implements EngineClient {
       const pause = work.step()
       if (pause) await pause
       signal?.throwIfAborted()
-      if (row.base && !this.authoredDepartures.has(row.event.path)) bases.push(row.base)
+      if (
+        row.base &&
+        !this.authoredDepartures.has(row.event.path) &&
+        (this.onRemovalCohort ||
+          !(await this.recreatedDepartureSource(this.ports.state, this.ports.fs, row)))
+      )
+        bases.push(row.base)
     }
     if (!bases.length && !this.onRemovalCohort) return
     const cohort = await prepareCaptureCohort(this.ports.fs, this.ports.state, bases, {
@@ -860,7 +889,8 @@ export class V2EngineClient implements EngineClient {
       if (!(await this.directories!.departed(event.file_id, retain, event.cursor)))
         return false as const
     }
-    if (base && !retain && !recreated) {
+    const recreatedSource = !retain && (await this.recreatedDepartureSource(state, fs, row))
+    if (base && !retain && !recreated && !recreatedSource) {
       // A missed move can leave edits at the departed name while the ledger
       // still points to an absent source. Preserve bytes distinct from both
       // known versions before excluding the departed name from scanning.
@@ -945,6 +975,7 @@ export class V2EngineClient implements EngineClient {
       // A prior capture can retire this ledger entry without touching the
       // new object, even if a peer has already published it under a new ID.
       if (recreated && !(await isRecreated(tx))) return false
+      if (recreatedSource && !(await this.recreatedDepartureSource(tx, fs, row))) return false
       await writeDepartureMark(tx, DEPARTURE_MARK, event.path, !recreated)
       if (base) {
         await tx.delete(base.path)
