@@ -845,10 +845,9 @@ export class SyncCycle {
         // They do not prove ownership of the file at the other name.
         let heldBytesElsewhere = false
         if (
-          peerPort &&
           row &&
           !confirmed.has(op.file_id) &&
-          ((pendingMove?.op === 'modify' && pendingMove.path === row.wirePath) ||
+          ((peerPort && pendingMove?.op === 'modify' && pendingMove.path === row.wirePath) ||
             pendingMove?.op === 'move')
         ) {
           for (const [path, sha] of found.hashes) {
@@ -876,10 +875,10 @@ export class SyncCycle {
             (pendingMove?.op === 'delete' && !(await olderPull(state, pendingMove, row))) ||
             (pendingMove?.op === 'modify' &&
               (pendingMove.path !== row.wirePath || heldBytesElsewhere)) ||
-            (peerPort &&
-              pendingMove?.op === 'move' &&
+            (pendingMove?.op === 'move' &&
               (heldBytesElsewhere ||
-                (pendingMove.prev_path !== null &&
+                (peerPort &&
+                  pendingMove.prev_path !== null &&
                   pendingMove.prev_path !== row.wirePath &&
                   (await fs.stat(pendingMove.prev_path)) !== null))))
         ) {
