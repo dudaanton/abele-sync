@@ -19,7 +19,7 @@ import {
   peerPullAllowed,
   publishPeerSettlement,
 } from './peerPublications.js'
-import { ScanWork, scanScheduling } from './scanWork.js'
+import { chain, ScanWork, scanScheduling } from './scanWork.js'
 import { prepareCaptureCohort, retainRemoval } from './removalRetention.js'
 import {
   placementLimit,
