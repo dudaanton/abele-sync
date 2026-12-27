@@ -1862,3 +1862,49 @@ it('re-proves equal content after an aborted point snapshot and suppresses its n
   expect(await f.state.byFileId(change.file_id)).toBeNull()
   expect(await f.fs.read(change.path)).toEqual(new Uint8Array([9]))
 })
+
+it.each(['peer claim changes', 'cancelled publication'] as const)(
+  'keeps a plain adoption unrecorded when %s',
+  async (event) => {
+    const f = await fixture()
+    const state = new MemoryStateStore(true)
+    const controller = new AbortController()
+    const change = { ...f.change, op: 'create' as const }
+    await f.fs.writeAtomic(change.path, f.bytes, 1)
+    let unavailable = false
+    const publication = 'test-point-publication'
+    const placer = new PullPlacer(
+      f.client,
+      f.fs,
+      state,
+      {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        signal: controller.signal,
+        peerPublications: {
+          withEffectTurn: peerEffectQueue(),
+          lookup: async () => ({ status: unavailable ? 'unavailable' : 'none' }),
+          pointSettlementKeys: async () => {
+            if (event === 'peer claim changes') {
+              unavailable = true
+              await state.setMeta(GENERATION_KEY, 'next')
+            }
+            return { absentMetadata: [publication], metadata: [] }
+          },
+          record: async (tx) => {
+            await tx.setMeta?.(publication, change.version_id)
+            if (event === 'cancelled publication') controller.abort()
+          },
+        },
+      },
+      sha256
+    )
+    const settlement = placer.adoptExisting(change, null, true)
+    if (event === 'cancelled publication') await expect(settlement).rejects.toThrow()
+    else expect(await settlement).toBe('held')
+    expect(await state.byFileId(change.file_id)).toBeNull()
+    expect(await state.getMeta(publication)).toBeNull()
+    expect(await state.getCursor()).toBe(0)
+  }
+)
