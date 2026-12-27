@@ -2586,6 +2586,11 @@ it('holds an alias removal while its predecessor owns the capture', () =>
   recoveryMutationStory(37481))
 it('preserves an unproven same-byte recreation beside an incomplete stage', () =>
   recoveryMutationStory(39415))
+it('settles a stopped peer departure after capture recovery at a later manifest head', () =>
+  recoveryMutationStory(58677, false, false, undefined, false, [
+    /^saved[.]disk[.]conditionalFile#2$/,
+    /^saved[.]disk[.]conditionalFile#3$/,
+  ]))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

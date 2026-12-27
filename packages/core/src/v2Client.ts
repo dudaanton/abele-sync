@@ -876,7 +876,8 @@ export class V2EngineClient implements EngineClient {
         return (
           applied?.absent === true &&
           applied.generation === row.generation &&
-          applied.seq === event.cursor &&
+          Number.isSafeInteger(applied.seq) &&
+          applied.seq >= event.cursor &&
           applied.version === base.versionId
         )
       }
@@ -884,7 +885,7 @@ export class V2EngineClient implements EngineClient {
         return async (tx: StateStore) => {
           signal?.throwIfAborted()
           if (!(await recovered(tx))) return false
-          // Capture recovery already retired the row. Finish the sequenced
+          // Capture recovery can record absence at a later manifest head. Finish the sequenced
           // departure so overlapping ledgers can retire the same baseline.
           await publishPeerSettlement(
             port,
