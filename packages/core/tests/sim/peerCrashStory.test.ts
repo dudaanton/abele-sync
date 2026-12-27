@@ -1328,7 +1328,7 @@ async function recoveryMutationStory(
       : new MemoryStreamingFS(clock)
   let ledgers = Array.from(
     { length: topology === 'standalone' ? 1 : 2 },
-    () => new DurableStateStore(clock)
+    () => new DurableStateStore(clock, undefined, undefined, seed % 2 === 0)
   )
   const { active, withEffectTurn } = guardedQueue()
   const sent: CommitOp[] = []

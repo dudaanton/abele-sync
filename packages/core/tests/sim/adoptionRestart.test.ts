@@ -1,7 +1,10 @@
+import { ExpectedWrites, MemoryFileSystem, pull, type EngineClient } from '../../src/index.js'
+import { change } from '../unit/holdFixture.js'
+import { DurableStateStore } from './durableState.js'
 import { expect, it } from 'vitest'
 import { V2SyncClient } from '@abele/sync-server/tests/helpers/v2SyncClient.js'
 import { simServer } from './server.js'
-import { SimScheduler } from './scheduler.js'
+import { EpochError, SimScheduler } from './scheduler.js'
 import { SimDevice } from './simDevice.js'
 
 it('restart during first upload never downloads or rewrites equal final remote content', async () => {
@@ -59,3 +62,78 @@ it('restart during first upload never downloads or rewrites equal final remote c
     await server.close()
   }
 }, 20000)
+
+it.each([1, 3])(
+  'replays a portable point manifest at settlement boundaries (width %i)',
+  async (width) => {
+    const members = await Promise.all(
+      [0, 1, 2].map(async (index) => ({
+        ...(await change(index)),
+        op: 'create' as const,
+      }))
+    )
+    async function run(cut?: string) {
+      const clock = new SimScheduler(81)
+      let state = new DurableStateStore(clock, undefined, undefined, true)
+      const fs = new MemoryFileSystem()
+      Object.defineProperty(fs, 'fileIdentity', { value: undefined })
+      for (const member of members) await fs.writeAtomic(member.path, new Uint8Array([1]), 1)
+      const client = {
+        changes: async () => ({ items: [], next_since: 3, head_seq: 3 }),
+        state: async () => ({ head_seq: 3 }),
+        manifest: async () => ({ items: members, next: null, head_seq: 3 }),
+        getBlob: async () => {
+          throw new Error('an equal file was downloaded')
+        },
+      } as unknown as EngineClient
+      const sync = () =>
+        pull(client, fs, state, {
+          expected: new ExpectedWrites(),
+          dirty: new Set(),
+          filter: { excluded: () => false },
+          placementConcurrency: width,
+          onApplied: async () => {
+            await clock.point('notice.before')
+            await clock.point('notice.after')
+          },
+        })
+      clock.cut = cut
+      try {
+        await sync()
+      } catch (error) {
+        if (!(error instanceof EpochError) || !cut) throw error
+      }
+      const points = clock.points.slice()
+      if (cut) {
+        expect(clock.epoch).toBe(1)
+        clock.cut = undefined
+        state = state.reopen()
+        const frontier = await state.getCursor()
+        for (const member of members.filter(({ seq }) => seq <= frontier))
+          expect(await state.byFileId(member.file_id)).toMatchObject({
+            versionId: member.version_id,
+          })
+        await sync()
+      }
+      for (const member of members) {
+        expect(await state.byFileId(member.file_id)).toMatchObject({ versionId: member.version_id })
+        expect(await fs.read(member.path)).toEqual(new Uint8Array([1]))
+      }
+      expect(await state.getCursor()).toBe(3)
+      return points
+    }
+    const points = await run()
+    let insideSnapshot = false
+    const cuts = points.filter((point) => {
+      if (point.startsWith('state.point.afterSnapshot')) insideSnapshot = true
+      if (point.startsWith('state.point.afterFlush')) insideSnapshot = false
+      return (
+        /^(state[.]point[.]|notice[.]|state[.]commit#)/.test(point) ||
+        (insideSnapshot && /^state[.](byFileId|put|setMeta|setCursor)#/.test(point))
+      )
+    })
+    expect(cuts.filter((point) => point.startsWith('state.point.beforeFlush'))).toHaveLength(3)
+    for (const cut of cuts) await run(cut)
+  },
+  90_000
+)

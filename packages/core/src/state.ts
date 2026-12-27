@@ -36,7 +36,24 @@ export interface Journal {
  * Durable engine state. Hosts implement this over IndexedDB or SQLite;
  * the engine and its tests use `MemoryStateStore`.
  */
+export const POINT_SETTLEMENT = Symbol.for('abele.sync.point-settlement-v1')
+
+export interface PointSettlementPlan {
+  entry: StateEntry
+  absentMetadata: readonly string[]
+  metadata: readonly string[]
+}
+
+export type PointSettlement = <T>(
+  plan: PointSettlementPlan,
+  publish: (tx: StateStore) => Promise<T>
+) => Promise<{ committed: true; value: T } | { committed: false }>
+
 export interface StateStore {
+  /** A bounded absent-row snapshot followed by one revision-checked flush.
+   * A decline discards all staged effects and acknowledgements. Hosts must not retry
+   * the callback or expose this capability on its scoped handle. */
+  [POINT_SETTLEMENT]?: PointSettlement
   /** True only when transaction passes an isolated, revocable capability. */
   readonly transactionScoped?: boolean
   /** Transaction capabilities may register in-memory acknowledgements with their
@@ -230,6 +247,67 @@ export class MemoryStateStore implements StateStore {
       for (const op of tx.mutations) this.apply(op)
       tx.acknowledgeCommit()
       return result
+    } finally {
+      tx.close()
+    }
+  }
+
+  constructor(pointSettlement = false) {
+    if (pointSettlement) this[POINT_SETTLEMENT] = this.settlePoint.bind(this)
+  }
+
+  readonly [POINT_SETTLEMENT]?: PointSettlement
+
+  private async settlePoint<T>(
+    { entry, absentMetadata, metadata }: PointSettlementPlan,
+    publish: (tx: StateStore) => Promise<T>
+  ): Promise<{ committed: true; value: T } | { committed: false }> {
+    const fence = this.publicationFence()
+    const revision = this.revision
+    const values = new Map(
+      [...absentMetadata, ...metadata].map((key) => [key, this.meta.get(key) ?? null])
+    )
+    if (
+      this.index.has(entry.fileId) ||
+      [...this.entries.values()].some(
+        (row) => row.wirePath === entry.wirePath || caseKey(row.path) === caseKey(entry.path)
+      ) ||
+      absentMetadata.some((key) => values.get(key) !== null)
+    )
+      return { committed: false }
+    const cursor = this.cursor
+    const unavailable = new Error('point settlement metadata was not planned')
+    const parent = new Proxy<StateStore>(this, {
+      get: (target, key) => {
+        if (key === POINT_SETTLEMENT) return undefined
+        if (key === 'byFileId')
+          return (id: string) => (id === entry.fileId ? Promise.resolve(null) : target.byFileId(id))
+        if (key === 'pathCandidates')
+          return async function* (path: string, key = caseKey) {
+            if (key !== caseKey || caseKey(path) !== caseKey(entry.path))
+              yield* target.pathCandidates!(path, key)
+          }
+        if (key === 'getCursor') return async () => cursor
+        if (key === 'getMeta')
+          return async (name: string) => {
+            if (!values.has(name)) throw unavailable
+            return values.get(name)
+          }
+        const value: unknown = Reflect.get(target, key)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    const tx = new StateTransaction(parent)
+    try {
+      const value = await publish(tx)
+      fence()
+      if (revision !== this.revision) return { committed: false }
+      for (const op of tx.mutations) this.apply(op)
+      tx.acknowledgeCommit()
+      return { committed: true, value }
+    } catch (error) {
+      if (error === unavailable) return { committed: false }
+      throw error
     } finally {
       tx.close()
     }

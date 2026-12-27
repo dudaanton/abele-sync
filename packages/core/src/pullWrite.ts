@@ -52,6 +52,7 @@ interface PendingPullWrite {
 }
 
 const keyFor = (fileId: string): string => `pull-write:${fileId}`
+export { keyFor as pullWriteKey }
 const ENTRY_FIELDS = ['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const
 const sameEntry = (a: StateEntry | null, b: StateEntry | null): boolean =>
   a === null || b === null ? a === b : ENTRY_FIELDS.every((key) => a[key] === b[key])

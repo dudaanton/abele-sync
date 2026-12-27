@@ -1,7 +1,7 @@
 import type { StateStore } from './state.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 
-const PREFIX = 'settlement-departure:index:'
+export const SETTLEMENT_INDEX_ROOT = 'settlement-departure:index:'
 export function sequenceKey(sequence: number): string {
   if (!Number.isSafeInteger(sequence) || sequence < 1)
     throw new Error('invalid settlement sequence')
@@ -9,7 +9,7 @@ export function sequenceKey(sequence: number): string {
 }
 
 async function bitmap(state: StateStore, prefix: string): Promise<number> {
-  const raw = await state.getMeta?.(PREFIX + prefix)
+  const raw = await state.getMeta?.(SETTLEMENT_INDEX_ROOT + prefix)
   if (raw == null) return 0
   const value = Number(raw)
   if (!Number.isInteger(value) || value < 1 || value > 65535)
@@ -27,7 +27,7 @@ export async function indexSettlement(state: StateStore, sequence: number, prese
     const before = await bitmap(state, prefix)
     const after = present ? before | bit : before & ~bit
     if (after === before) return
-    await state.setMeta!(PREFIX + prefix, after ? String(after) : null)
+    await state.setMeta!(SETTLEMENT_INDEX_ROOT + prefix, after ? String(after) : null)
     // An existing parent already represents this nonempty subtree.
     if (present ? before !== 0 : after !== 0) return
   }

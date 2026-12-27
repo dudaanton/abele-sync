@@ -28,6 +28,7 @@ import { ChangedDuringScan, ScanDigests } from './scanHints.js'
 import { holdRenamed, isMisnamed, misnamedFiles, type Misnamed } from './unsyncable.js'
 
 const KEY = 'v2-directories'
+export { KEY as DIRECTORY_STATE_KEY }
 const REVIEW_KEY = 'v2-directory-review'
 /** The folders found deleted here whose files' deletes are not all through yet. */
 const LEAVING_KEY = 'v2-directory-leaving'

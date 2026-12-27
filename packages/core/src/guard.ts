@@ -1,7 +1,7 @@
 import type { EngineClient } from './engineClient.js'
 import { EngineError } from './errors.js'
 import type { FileSystem } from './fs.js'
-import type { StateStore } from './state.js'
+import { POINT_SETTLEMENT, type PointSettlementPlan, type StateStore } from './state.js'
 import type { ChunkSource } from './streaming.js'
 import { checkCancellation } from './cancellation.js'
 import { pathAdmission } from './pathAdmission.js'
@@ -77,6 +77,11 @@ export function scheduledState(state: StateStore, scheduling: () => ScanScheduli
               },
             }
           }
+        if (key === POINT_SETTLEMENT)
+          return target === state
+            ? (plan: PointSettlementPlan, work: (tx: StateStore) => Promise<unknown>) =>
+                value.call(obj, plan, (tx: StateStore) => work(wrap(tx)))
+            : undefined
         if (key === 'transaction')
           return (work: (tx: StateStore) => Promise<unknown>) =>
             value.call(obj, (tx?: StateStore) => work(tx === undefined ? tx! : wrap(tx)))
@@ -291,6 +296,7 @@ export function guarded<T extends { client: EngineClient; fs: FileSystem; state:
       setJournal: 'record',
       setMeta: 'record',
       transaction: 'record',
+      [POINT_SETTLEMENT]: 'record',
     }),
   }
 }
@@ -430,19 +436,20 @@ export function unguarded<T extends object>(value: T): T {
 function checking<T extends object>(
   target: T,
   check: (what: string) => void,
-  methods: Partial<Record<keyof T & string, string>>
+  methods: Partial<Record<keyof T, string>>
 ): T {
   const proxy = new Proxy(target, {
     get(obj, key) {
       const value: unknown = Reflect.get(obj, key)
       if (typeof value !== 'function') return value
-      const what = typeof key === 'string' ? (methods as Record<string, string>)[key] : undefined
+      const what = methods[key as keyof T]
       if (what === undefined) return (value as (...args: unknown[]) => unknown).bind(obj)
       return (...args: unknown[]): unknown => {
         check(what)
-        if (key === 'transaction') {
-          const work = args[0] as (tx: StateStore) => Promise<unknown>
-          args[0] = async (tx: StateStore | undefined) => {
+        if (key === 'transaction' || key === POINT_SETTLEMENT) {
+          const index = key === POINT_SETTLEMENT ? 1 : 0
+          const work = args[index] as (tx: StateStore) => Promise<unknown>
+          args[index] = async (tx: StateStore | undefined) => {
             const result = await work(
               tx === undefined
                 ? tx!

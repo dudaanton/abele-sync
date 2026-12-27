@@ -1,6 +1,7 @@
+import { GENERATION_KEY } from './restoreGeneration.js'
 import { fileErrors, FileOperationError, isFileFailure } from './fileRetry.js'
 import { DEFERRED_KEY } from './deferredFile.js'
-import { hasStoredDirectoryRefusals } from './v2Directories.js'
+import { DIRECTORY_STATE_KEY, hasStoredDirectoryRefusals } from './v2Directories.js'
 import {
   peerOwnershipAllowed,
   peerPullAllowed,
@@ -21,7 +22,8 @@ import { generationOf, olderPull, pullHistoryKey, recordPull } from './pullHisto
 import { currentHeadOwners, lookupReconciliationPage } from './pullReconciliation.js'
 import { replayAuthority } from './replayAuthority.js'
 import { afterStateCommit, transact } from './stateTransaction.js'
-import { commitAppliedSettlement } from './settlement.js'
+import { SETTLEMENT_INDEX_ROOT } from './settlementIndex.js'
+import { commitAppliedSettlement, commitScopedSettlement } from './settlement.js'
 import { AbeleError, caseKey, normalisePath, type ChangeItem } from '@abele/sync-protocol'
 import { notifyApplied } from './applied.js'
 import { bytesFor, ctimeOfVerifiedIdentity, localContentSource, snapshotOf } from './apply.js'
@@ -39,8 +41,8 @@ import {
   type AtomicStage,
 } from './streaming.js'
 import type { PullOptions } from './puller.js'
-import { isUnreceiptedMove, PendingPullWrites } from './pullWrite.js'
-import type { StateEntry, StateStore } from './state.js'
+import { isUnreceiptedMove, PendingPullWrites, pullWriteKey } from './pullWrite.js'
+import { POINT_SETTLEMENT, type StateEntry, type StateStore } from './state.js'
 import { LocalPaths, rememberedCollisions, resolveLocalFile, type Candidate } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
 import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
@@ -91,6 +93,8 @@ export interface PageAdoption {
   ready?: (change: ChangeItem) => boolean
   localChanges?: () => Promise<Iterable<string>>
 }
+
+class PointSettlementDeclined extends Error {}
 
 export class PullPlacer {
   private readonly budget: TransferBudget
@@ -733,7 +737,8 @@ export class PullPlacer {
     change: ChangeItem,
     entry: StateEntry | null,
     newest = false,
-    reconciledMissingSource = false
+    reconciledMissingSource = false,
+    pointSettlement = true
   ): Promise<boolean | 'held'> {
     if (await this.refusal(change, entry)) return 'held'
     if (change.op === 'delete' || change.sha === null) return false
@@ -845,17 +850,36 @@ export class PullPlacer {
     const peers = this.opts.peerPublications
     if (peers && !(await peerPullAllowed(peers, this.state, change, entry, target))) return 'held'
     if ((await this.opts.validatePreparedHead?.()) === false) return 'held'
-    return this.remember(
-      change,
-      change.sha,
-      target,
-      before,
-      from,
-      entry,
-      newest && pending === null ? occupant : null,
-      undefined,
-      sameIndexedStat(before, after) ? before : null
-    )
+    try {
+      return await this.remember(
+        change,
+        change.sha,
+        target,
+        before,
+        from,
+        entry,
+        newest && pending === null ? occupant : null,
+        undefined,
+        sameIndexedStat(before, after) ? before : null,
+        false,
+        pointSettlement &&
+          newest &&
+          pending === null &&
+          entry === null &&
+          occupant === null &&
+          change.op === 'create' &&
+          change.prev_path === null &&
+          this.sequenceKnown &&
+          Number.isSafeInteger(change.seq) &&
+          change.seq > 0
+      )
+    } catch (error) {
+      if (!(error instanceof PointSettlementDeclined)) throw error
+      checkCancellation(this.opts.signal)
+      const current = await this.state.byFileId(change.file_id)
+      if (current !== null) return 'held'
+      return this.adoptExisting(change, current, newest, reconciledMissingSource, false)
+    }
   }
 
   /** Resolve the physical spelling before considering a content request. */
@@ -2356,7 +2380,9 @@ export class PullPlacer {
     freshReplacement: StateEntry | null = null,
     liveStage?: AtomicStage,
     verifiedObservation: FileInfo | null = null,
-    underTurn = false
+    underTurn = false,
+    allowPoint = false,
+    turnGeneration?: string | null
   ): Promise<boolean> {
     if (!underTurn) {
       const peers = this.opts.peerPublications
@@ -2365,7 +2391,15 @@ export class PullPlacer {
       if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
       if (peers?.withEffectTurn) {
         const recorded = await peers.withEffectTurn(async () => {
-          if (!(await peerPullAllowed(peers, this.state, change, base, target))) return false
+          let generation: string | null | undefined
+          const observeGeneration =
+            allowPoint && this.state[POINT_SETTLEMENT] && peers.pointSettlementKeys
+              ? (observed: string | null) => {
+                  generation = observed
+                }
+              : undefined
+          if (!(await peerPullAllowed(peers, this.state, change, base, target, observeGeneration)))
+            return false
           const current = await this.fs.stat(target)
           if (
             current === null ||
@@ -2385,7 +2419,9 @@ export class PullPlacer {
             freshReplacement,
             liveStage,
             verifiedObservation,
-            true
+            true,
+            allowPoint,
+            generation
           )
         }, this.opts.signal)
         if (recorded) await this.notifyInstalled(change, from)
@@ -2398,79 +2434,136 @@ export class PullPlacer {
         ? verifiedObservation
         : wrote
     const ctime = await ctimeOfVerifiedIdentity(this.fs, target, verifiedObservation, have)
-    const stageId = await this.pending.stageId(change)
-    const receiptId = await this.pending.receiptId(change)
+    const entry: StateEntry = {
+      path: target,
+      wirePath: change.path,
+      fileId: change.file_id,
+      versionId: change.version_id,
+      sha,
+      size: have.size,
+      mtime: have.mtime,
+      ctime,
+    }
+    const peers = this.opts.peerPublications
+    const point = this.state[POINT_SETTLEMENT]
+    const eligible =
+      allowPoint &&
+      point &&
+      this.sequenceKnown &&
+      Number.isSafeInteger(change.seq) &&
+      change.seq > 0 &&
+      change.op === 'create' &&
+      change.prev_path === null &&
+      base === null &&
+      from === null &&
+      freshReplacement === null &&
+      liveStage === undefined &&
+      (!peers || (underTurn && turnGeneration !== undefined && peers.pointSettlementKeys))
+    const extra =
+      eligible && peers?.pointSettlementKeys
+        ? await peers.pointSettlementKeys(entry, turnGeneration!)
+        : undefined
+    const fast = eligible && extra !== null
+    const stageId = fast ? undefined : await this.pending.stageId(change)
+    const receiptId = fast ? undefined : await this.pending.receiptId(change)
     let recorded = false
-    await commitAppliedSettlement(
-      this.state,
-      async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
-      async (tx) => {
+    const publish = async (tx: StateStore) => {
+      if (
+        (!underTurn &&
+          this.opts.peerPublications &&
+          !(await peerPullAllowed(this.opts.peerPublications, tx, change, base, target))) ||
+        !(await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).authorizes(
+          change,
+          base,
+          target
+        ))
+      )
+        return
+      const current = await tx.byFileId(change.file_id)
+      if (this.sequenceKnown && (await olderPull(tx, change, current))) return
+      let occupant = await pathOccupant(this.fs, tx, target, change.file_id)
+      // Only a fresh authoritative snapshot may replace a verified equal
+      // occupant. Saved intents cannot take this branch, even with equal bytes.
+      if (occupant !== null && occupant.fileId !== change.file_id && freshReplacement !== null) {
         if (
-          (!underTurn &&
-            this.opts.peerPublications &&
-            !(await peerPullAllowed(this.opts.peerPublications, tx, change, base, target))) ||
-          !(await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).authorizes(
-            change,
-            base,
-            target
-          ))
+          occupant.path !== target ||
+          !replayAuthority(change.file_id, base, current, null) ||
+          !(['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
+            (field) => occupant![field] === freshReplacement[field]
+          )
         )
           return
-        const current = await tx.byFileId(change.file_id)
-        if (this.sequenceKnown && (await olderPull(tx, change, current))) return
-        let occupant = await pathOccupant(this.fs, tx, target, change.file_id)
-        // Only a fresh authoritative snapshot may replace a verified equal
-        // occupant. Saved intents cannot take this branch, even with equal bytes.
-        if (occupant !== null && occupant.fileId !== change.file_id && freshReplacement !== null) {
-          if (
-            occupant.path !== target ||
-            !replayAuthority(change.file_id, base, current, null) ||
-            !(['path', 'wirePath', 'fileId', 'versionId', 'sha', 'size', 'mtime'] as const).every(
-              (field) => occupant![field] === freshReplacement[field]
-            )
-          )
-            return
-          await tx.delete(occupant.path)
-          occupant = await pathOccupant(this.fs, tx, target, change.file_id)
-        }
-        if (!replayAuthority(change.file_id, base, current, occupant)) return
-        if (from !== null) {
-          await tx.delete(from)
-          if (base) await commitRemoval(tx, base, this.fs)
-        }
-        const entry = {
-          path: target,
-          wirePath: change.path,
-          fileId: change.file_id,
-          versionId: change.version_id,
-          sha,
-          size: have.size,
-          mtime: have.mtime,
-          ctime,
-        }
-        await tx.put(entry)
-        if (this.sequenceKnown) {
-          await recordPull(tx, change)
-          await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
-            status: 'published',
-            from: from ?? undefined,
-            stageId,
-            receiptId,
-          })
-        } else await tx.setMeta?.(pullHistoryKey(change.file_id), null)
-        await tx.setMeta?.(scanHintKey(target), null)
-        await tx.setMeta?.(`pull-base:${target}`, null)
-        if (from !== null) await tx.setMeta?.(scanHintKey(from), null)
-        if (stageId === undefined && receiptId === undefined)
-          await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
-            change.file_id,
-            !!this.opts.peerPublications?.reconciliationOwner
-          )
-        else await this.pending.publishCleanup(tx, change, underTurn)
-        if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
-        recorded = true
+        await tx.delete(occupant.path)
+        occupant = await pathOccupant(this.fs, tx, target, change.file_id)
       }
-    )
+      if (!replayAuthority(change.file_id, base, current, occupant)) return
+      if (from !== null) {
+        await tx.delete(from)
+        if (base) await commitRemoval(tx, base, this.fs)
+      }
+      await tx.put(entry)
+      if (this.sequenceKnown) {
+        await recordPull(tx, change)
+        await publishPeerSettlement(this.opts.peerPublications, tx, entry, change, {
+          status: 'published',
+          from: from ?? undefined,
+          stageId,
+          receiptId,
+        })
+      } else await tx.setMeta?.(pullHistoryKey(change.file_id), null)
+      await tx.setMeta?.(scanHintKey(target), null)
+      await tx.setMeta?.(`pull-base:${target}`, null)
+      if (from !== null) await tx.setMeta?.(scanHintKey(from), null)
+      if (stageId === undefined && receiptId === undefined)
+        await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
+          change.file_id,
+          !!this.opts.peerPublications?.reconciliationOwner
+        )
+      else await this.pending.publishCleanup(tx, change, underTurn)
+      if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
+      recorded = true
+    }
+    if (fast) {
+      checkCancellation(this.opts.signal)
+      if (hostPathRefusal(this.fs, target) || this.client.pathRefusal?.(change.path))
+        throw new PointSettlementDeclined()
+      const result = await point.call(
+        this.state,
+        {
+          entry,
+          absentMetadata: [
+            pullWriteKey(change.file_id),
+            pullHistoryKey(change.file_id),
+            DEFERRED_KEY,
+            DIRECTORY_STATE_KEY,
+            SETTLEMENT_INDEX_ROOT,
+            'held-restore-paths',
+            ...(extra?.absentMetadata ?? []),
+          ],
+          metadata: [GENERATION_KEY, ...(extra?.metadata ?? [])],
+        },
+        async (tx) => {
+          if (turnGeneration !== undefined && (await generationOf(tx)) !== turnGeneration)
+            throw new PointSettlementDeclined()
+          await commitScopedSettlement(
+            tx,
+            async (scope) => ({ reached: await scope.getCursor(), firstUnresolved: null }),
+            async (scope) => {
+              await publish(scope)
+              if (!recorded) throw new PointSettlementDeclined()
+            }
+          )
+          checkCancellation(this.opts.signal)
+        }
+      )
+      if (!result.committed) throw new PointSettlementDeclined()
+    } else {
+      await commitAppliedSettlement(
+        this.state,
+        async () => ({ reached: await this.state.getCursor(), firstUnresolved: null }),
+        publish
+      )
+    }
     if (!recorded) return false
     const pageOwner = this.shared ?? this
     if (from !== null) pageOwner.invalidatePageFolder(from)

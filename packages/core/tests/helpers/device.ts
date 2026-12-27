@@ -76,7 +76,8 @@ export class Device {
     const extra = opts.fetch === undefined ? {} : { fetch: opts.fetch }
     this.client = counted(harness.clientFor(deviceToken, vaultId, extra), this.stats)
     this.fs = opts.fs ?? new MemoryFileSystem()
-    this.state = opts.state ?? new MemoryStateStore()
+    this.state =
+      opts.state ?? new MemoryStateStore(Number(process.env.POINT_SETTLEMENT_SEED ?? 1) % 2 === 0)
     this.selective = opts.selective ?? selectiveDefaults()
     this.engine = new SyncEngine({
       client: this.client,

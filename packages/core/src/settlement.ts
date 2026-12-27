@@ -19,13 +19,19 @@ export async function commitAppliedSettlement(
   frontier: () => AppliedFrontier | Promise<AppliedFrontier>,
   publish: (tx: StateStore) => Promise<void>
 ): Promise<number> {
-  return transact(state, async (tx) => {
-    tx = settlementReads(tx)
-    await publish(tx)
-    const { reached, firstUnresolved } = await frontier()
-    const departure = await firstSettlementSequence(tx)
-    const cursor = Math.min(reached, (firstUnresolved ?? Infinity) - 1, (departure ?? Infinity) - 1)
-    await tx.setCursor(cursor)
-    return cursor
-  })
+  return transact(state, (tx) => commitScopedSettlement(tx, frontier, publish))
+}
+
+export async function commitScopedSettlement(
+  tx: StateStore,
+  frontier: (tx: StateStore) => AppliedFrontier | Promise<AppliedFrontier>,
+  publish: (tx: StateStore) => Promise<void>
+): Promise<number> {
+  tx = settlementReads(tx)
+  await publish(tx)
+  const { reached, firstUnresolved } = await frontier(tx)
+  const departure = await firstSettlementSequence(tx)
+  const cursor = Math.min(reached, (firstUnresolved ?? Infinity) - 1, (departure ?? Infinity) - 1)
+  await tx.setCursor(cursor)
+  return cursor
 }

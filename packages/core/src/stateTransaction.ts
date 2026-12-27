@@ -1,6 +1,6 @@
 import { EngineError } from './errors.js'
 import { caseKey } from '@abele/sync-protocol'
-import type { Journal, StateEntry, StateStore } from './state.js'
+import { POINT_SETTLEMENT, type Journal, type StateEntry, type StateStore } from './state.js'
 import { ScanWork, bindScanScheduling, scanScheduling } from './scanWork.js'
 
 export type StateMutation =
@@ -300,6 +300,7 @@ async function legacyWork<T>(state: StateStore, work: (tx: StateStore) => Promis
   }
   const view = new Proxy(state, {
     get(target, key) {
+      if (key === POINT_SETTLEMENT) return undefined
       if (key === 'transactionScoped') return true
       // Nested work remains inside the legacy host's one exclusive transaction.
       if (key === 'transaction')

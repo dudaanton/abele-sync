@@ -1,5 +1,7 @@
+import { DurableStateStore } from '../sim/durableState.js'
 import { EngineError } from '../../src/errors.js'
 import { fileErrors, FileRetries } from '../../src/fileRetry.js'
+import { pullHistoryKey } from '../../src/pullHistory.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import { retentionSnapshot } from '../../src/removalRetention.js'
 import { expect, it } from 'vitest'
@@ -16,7 +18,7 @@ import {
 import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
-import { MemoryStateStore } from '../../src/state.js'
+import { MemoryStateStore, POINT_SETTLEMENT, type StateStore } from '../../src/state.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { applyStaged, pull } from '../../src/puller.js'
 import { sha256 } from '../../src/hash.js'
@@ -1704,4 +1706,159 @@ it('does not inventory an existing vault for a page with no eligible local file'
     ])
   ).toBe(false)
   expect(listings).toBe(0)
+})
+
+it('uses one point snapshot and flush for an authoritative equal create', async () => {
+  const f = await fixture()
+  const change = { ...f.change, op: 'create' as const }
+  await f.fs.writeAtomic(change.path, f.bytes, 1)
+  let snapshots = 0
+  let flushes = 0
+  Object.defineProperty(f.state, Symbol.for('abele.sync.point-settlement-v1'), {
+    value: async (_plan: unknown, publish: (tx: typeof f.state) => Promise<unknown>) => {
+      snapshots++
+      const value = await f.state.transaction((tx) => publish(tx as typeof f.state))
+      flushes++
+      return { committed: true, value }
+    },
+  })
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    { expected: new ExpectedWrites(), dirty: new Set(), filter: { excluded: () => false } },
+    sha256
+  )
+  expect(await placer.adoptExisting(change, null, true)).toBe(true)
+  expect({ snapshots, flushes }).toEqual({ snapshots: 1, flushes: 1 })
+  expect(await f.state.byFileId(change.file_id)).toMatchObject({ versionId: change.version_id })
+})
+
+it.each([
+  ['beforeFlush', 0],
+  ['afterFlush', 0],
+  ['beforeFlush', 1],
+  ['afterFlush', 1],
+] as const)('replays point settlement cut at %s on connection %i', async (cut, owner) => {
+  const f = await fixture()
+  const clock = new SimScheduler(1)
+  const open = () => new DurableStateStore(clock, undefined, undefined, true)
+  let ledgers = [open(), open()]
+  const turns = peerEffectQueue()
+  const change = { ...f.change, op: 'create' as const }
+  await f.fs.writeAtomic(change.path, f.bytes, 1)
+  const publication = 'test-point-publication'
+  const settle = (ledger: StateStore) =>
+    new PullPlacer(
+      f.client,
+      f.fs,
+      ledger,
+      {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        peerPublications: {
+          withEffectTurn: turns,
+          lookup: async () => ({ status: 'none' }),
+          pointSettlementKeys: async () => ({ absentMetadata: [publication], metadata: [] }),
+          record: async (tx) => {
+            expect(await tx.getMeta?.(publication)).toBeNull()
+            await tx.setMeta?.(publication, change.version_id)
+          },
+        },
+      },
+      sha256
+    ).adoptExisting(change, null, true)
+  if (owner === 1) expect(await settle(ledgers[0]!)).toBe(true)
+  clock.cut = `state.point.${cut}#${owner + 1}`
+  await expect(settle(ledgers[owner]!)).rejects.toThrow('abandoned epoch')
+  ledgers = ledgers.map((ledger) => ledger.reopen())
+  const committed = cut === 'afterFlush'
+  expect(await ledgers[owner]!.getMeta(publication)).toBe(committed ? change.version_id : null)
+  expect((await ledgers[owner]!.byFileId(change.file_id)) !== null).toBe(committed)
+  const applied = await ledgers[owner]!.getMeta(pullHistoryKey(change.file_id))
+  if (committed)
+    expect(JSON.parse(applied!)).toMatchObject({ seq: change.seq, version: change.version_id })
+  else expect(applied).toBeNull()
+  expect(await ledgers[owner]!.getCursor()).toBe(0)
+  if (!committed) expect(await settle(ledgers[owner]!)).toBe(true)
+  if (owner === 0) expect(await settle(ledgers[1]!)).toBe(true)
+  for (const ledger of ledgers) {
+    expect(await ledger.byFileId(change.file_id)).toMatchObject({ versionId: change.version_id })
+    expect(await ledger.getMeta(publication)).toBe(change.version_id)
+  }
+  expect(await f.fs.read(change.path)).toEqual(f.bytes)
+})
+
+it.each(['row appears', 'unplanned metadata', 'positive evidence'] as const)(
+  'declines the point snapshot without acknowledging it when %s',
+  async (event) => {
+    const f = await fixture()
+    const state = new MemoryStateStore(true)
+    const entry = {
+      path: f.change.path,
+      wirePath: f.change.path,
+      fileId: f.change.file_id,
+      versionId: f.change.version_id,
+      sha: f.sha,
+      size: 1,
+      mtime: 1,
+    }
+    const rival = { ...entry, versionId: 'other-version' }
+    let acknowledged = false
+    let published = false
+    if (event === 'positive evidence') await state.setMeta('required-miss', 'present')
+    const result = await state[POINT_SETTLEMENT]!(
+      {
+        entry,
+        absentMetadata: ['required-miss'],
+        metadata: [],
+      },
+      async (tx) => {
+        published = true
+        expect(await tx.byFileId(entry.fileId)).toBeNull()
+        await tx.put(entry)
+        tx.afterCommit?.(() => {
+          acknowledged = true
+        })
+        if (event === 'row appears') await state.put(rival)
+        if (event === 'unplanned metadata') await tx.getMeta?.('unknown')
+      }
+    )
+    expect(result).toEqual({ committed: false })
+    expect(published).toBe(event !== 'positive evidence')
+    expect(acknowledged).toBe(false)
+    expect(await state.byFileId(entry.fileId)).toEqual(event === 'row appears' ? rival : null)
+  }
+)
+
+it('re-proves equal content after an aborted point snapshot and suppresses its notification', async () => {
+  const f = await fixture()
+  const change = { ...f.change, op: 'create' as const }
+  await f.fs.writeAtomic(change.path, f.bytes, 1)
+  let notices = 0
+  Object.defineProperty(f.state, POINT_SETTLEMENT, {
+    value: async () => {
+      await f.fs.writeAtomic(change.path, new Uint8Array([9]), 1)
+      return { committed: false }
+    },
+  })
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+      onApplied: () => {
+        notices++
+      },
+    },
+    sha256
+  )
+  expect(await placer.adoptExisting(change, null, true)).toBe(false)
+  expect(notices).toBe(0)
+  expect(await f.state.byFileId(change.file_id)).toBeNull()
+  expect(await f.fs.read(change.path)).toEqual(new Uint8Array([9]))
 })

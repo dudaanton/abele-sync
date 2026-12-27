@@ -1,6 +1,6 @@
 import { caseKey, type ChangeItem } from '@abele/sync-protocol'
 import { checkCancellation } from './cancellation.js'
-import type { StateStore } from './state.js'
+import { POINT_SETTLEMENT, type StateStore } from './state.js'
 import { transact } from './stateTransaction.js'
 
 export function placementLimit(value = 1): number {
@@ -13,12 +13,20 @@ export function placementLimit(value = 1): number {
  * Transaction callbacks receive the real isolated capability, never this queue. */
 export function placementState(state: StateStore): StateStore {
   let tail = Promise.resolve()
-  const writes = new Set(['transaction', 'put', 'delete', 'setMeta', 'setCursor', 'setJournal'])
+  const writes = new Set<PropertyKey>([
+    POINT_SETTLEMENT,
+    'transaction',
+    'put',
+    'delete',
+    'setMeta',
+    'setCursor',
+    'setJournal',
+  ])
   return new Proxy(state, {
     get(target, key) {
       const value = Reflect.get(target, key, target)
       if (typeof value !== 'function') return value
-      if (!writes.has(String(key))) return value.bind(target)
+      if (!writes.has(key)) return value.bind(target)
       return (...args: unknown[]) => {
         const result = tail.then(() =>
           key === 'transaction'

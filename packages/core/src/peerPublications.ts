@@ -123,6 +123,13 @@ export interface PeerPublicationAccess {
   /** Optional scan hint. False requires a successful check of every overlapping
    * ledger, including stopped peers. Effect authorization still checks each key. */
   hasUnresolvedReconciliation?(): Promise<boolean>
+  /** Called under the effect turn. Include the exact prior publication key in
+   * absentMetadata. Return null if record cannot stage its work from the
+   * supplied scope and existing under-turn evidence alone. */
+  pointSettlementKeys?(
+    entry: StateEntry,
+    generation: string | null
+  ): Promise<{ absentMetadata: readonly string[]; metadata: readonly string[] } | null>
   /** Called after the filesystem effect, inside the transaction that updates the ledger
    * and acknowledges the intent. Use only tx for state writes and expose the record only
    * after commit. The callback may replay after rollback. Receipt references are available
@@ -538,10 +545,12 @@ export async function peerOwnershipAllowed(
   port: PeerPublicationAccess | undefined,
   state: StateStore,
   keys: readonly PeerPublicationKey[],
-  base?: { row: StateEntry | null; version?: string }
+  base?: { row: StateEntry | null; version?: string },
+  observeGeneration?: (generation: string | null) => void
 ): Promise<boolean> {
   if (!port) return true
   const generation = await generationOf(state)
+  observeGeneration?.(generation)
   const restrictions = keys.length > 1 ? await port.lookupReconciliationPage?.(keys) : undefined
   if (
     restrictions &&
@@ -618,10 +627,11 @@ export async function peerPullAllowed(
   state: StateStore,
   change: Pick<ChangeItem, 'file_id' | 'path' | 'prev_path'>,
   entry: StateEntry | null,
-  target = change.path
+  target = change.path,
+  observeGeneration?: (generation: string | null) => void
 ): Promise<boolean> {
   const keys: PeerPublicationKey[] = [{ fileId: change.file_id }, { path: target }]
   if (entry && entry.path !== target) keys.push({ path: entry.path })
   if (change.prev_path && change.prev_path !== entry?.path) keys.push({ path: change.prev_path })
-  return peerOwnershipAllowed(port, state, keys)
+  return peerOwnershipAllowed(port, state, keys, undefined, observeGeneration)
 }

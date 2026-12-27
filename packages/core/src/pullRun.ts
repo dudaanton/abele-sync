@@ -2821,7 +2821,8 @@ export class Puller {
         entry,
         this.latestSnapshot ||
           (entry === null && this.currentHeadPlacement && this.wantsCurrentHead(change.file_id)),
-        placeAgain && this.recoveryOwners.has(change.file_id)
+        placeAgain && this.recoveryOwners.has(change.file_id),
+        this.latestSnapshot && !this.currentHeadPlacement && !this.stagedReplay
       ))
     if (adoption === 'held') {
       // An untracked equal file may be an offline edit. Only the actual head can

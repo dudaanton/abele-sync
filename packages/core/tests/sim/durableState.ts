@@ -1,5 +1,8 @@
 import {
   MemoryStateStore,
+  POINT_SETTLEMENT,
+  type PointSettlement,
+  type PointSettlementPlan,
   type StateStore,
   type StateEntry,
   type Journal,
@@ -7,8 +10,11 @@ import {
 import { SimScheduler } from './scheduler.js'
 
 class EpochMemoryStateStore extends MemoryStateStore {
-  constructor(private readonly scheduler: SimScheduler) {
-    super()
+  constructor(
+    private readonly scheduler: SimScheduler,
+    pointSettlement: boolean
+  ) {
+    super(pointSettlement)
   }
   protected publicationFence(): () => void {
     const epoch = this.scheduler.epoch
@@ -22,12 +28,40 @@ export class DurableStateStore implements StateStore {
   readonly transactionScoped = true
   private active = true
   private readonly epoch: number
+  private readonly disk: { state: EpochMemoryStateStore }
+  private readonly view: StateStore
+  readonly [POINT_SETTLEMENT]?: PointSettlement
   constructor(
     private readonly scheduler: SimScheduler,
-    private readonly disk = { state: new EpochMemoryStateStore(scheduler) },
-    private readonly view: StateStore = disk.state
+    disk?: { state: EpochMemoryStateStore },
+    view?: StateStore,
+    pointSettlement = false
   ) {
     this.epoch = scheduler.epoch
+    this.disk = disk ?? { state: new EpochMemoryStateStore(scheduler, pointSettlement) }
+    this.view = view ?? this.disk.state
+    const point = this.view[POINT_SETTLEMENT]
+    if (point) {
+      this[POINT_SETTLEMENT] = async <T>(
+        plan: PointSettlementPlan,
+        publish: (tx: StateStore) => Promise<T>
+      ) => {
+        await this.scheduler.point('state.point.beforeSnapshot', this.epoch)
+        const result = await point.bind(this.view)<T>(plan, async (scope) => {
+          const tx = new DurableStateStore(this.scheduler, this.disk, scope)
+          try {
+            await this.scheduler.point('state.point.afterSnapshot', this.epoch)
+            const value = await publish(tx)
+            await this.scheduler.point('state.point.beforeFlush', this.epoch)
+            return value
+          } finally {
+            tx.active = false
+          }
+        })
+        await this.scheduler.point('state.point.afterFlush', this.epoch)
+        return result
+      }
+    }
   }
   reopen(): DurableStateStore {
     return new DurableStateStore(this.scheduler, this.disk)
