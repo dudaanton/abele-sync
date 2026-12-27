@@ -937,6 +937,13 @@ export async function captureRemoval(
   await recoverRemovals(fs, state, { signal, peerPublications: peers }, base.path)
   checkCancellation(signal)
   if (!(await authorize())) return false
+  // The pointer is keyed by identity, not spelling or version. An absent
+  // alias must not acknowledge an outstanding capture for its predecessor.
+  const priorCapture = await state.getMeta?.(pointerKey(base))
+  if (priorCapture) {
+    const raw = await state.getMeta?.(decisionKey(priorCapture))
+    if (!raw || !same((JSON.parse(raw) as Decision).base, base)) return false
+  }
   const id = crypto.randomUUID(),
     key = decisionKey(id)
   const identity =

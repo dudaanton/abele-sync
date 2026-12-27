@@ -1466,17 +1466,9 @@ async function recoverStandalonePullWrites(
             (await proveMoveTarget(fs, intent.from, null, intent.base, opts.signal)).sha ===
               intent.base.sha
           ) {
-            const sameBody = intent.sha === intent.base.sha && intent.size === intent.base.size
-            const stage =
-              !sameBody && intent.stageId
-                ? await fs.reopenStage?.(intent.stageId).catch((error: unknown) => {
-                    if (!stageMissing(error)) throw error
-                    return undefined
-                  })
-                : undefined
-            if (sameBody || (stage && intent.size !== null && stage.offset < intent.size)) {
-              // No installation of an incomplete stage reached the public path.
-              // Ordinary pull can still conditionally move the exact tracked body.
+            if (intent.sha === intent.base.sha && intent.size === intent.base.size) {
+              // A different incoming body cannot consume a source that may
+              // have been recreated while its private stage was downloading.
               await placer.pending.retireDecision(change)
               continue
             }
