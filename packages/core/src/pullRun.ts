@@ -2213,7 +2213,6 @@ export class Puller {
     const adoption: PageAdoption = {
       adopted: new Set(),
       unreadable: new Map(),
-      missing: new Set(),
       assertClaim: this.assertClaim,
       ready: readyForPage,
       localChanges: async () =>
@@ -2464,9 +2463,7 @@ export class Puller {
         : downloads(change)
     for (const run of runsWithin(taking, retainedBytes, budget)) {
       checkCancellation(this.opts.signal)
-      const fetched = moveOnly
-        ? new Map<string, Uint8Array>()
-        : await this.prefetch(run, local, adoption?.missing)
+      const fetched = moveOnly ? new Map<string, Uint8Array>() : await this.prefetch(run, local)
       const footprints =
         (this.opts.placementConcurrency ?? 1) === 1
           ? new Map(run.map((change) => [change, { paths: [], identities: [], exclusive: true }]))
@@ -3206,8 +3203,7 @@ export class Puller {
    */
   private async prefetch(
     changes: ChangeItem[],
-    local: Map<string, StateEntry>,
-    missing?: ReadonlySet<string>
+    local: Map<string, StateEntry>
   ): Promise<Map<string, Uint8Array>> {
     const wanted = new Map<string, ChangeItem>()
     const seen = new Set<string>()
@@ -3249,7 +3245,7 @@ export class Puller {
             continue
           throw error
         }
-        if (!missing?.has(target) && (await this.fs.stat(target)) !== null) {
+        if ((await this.fs.stat(target)) !== null) {
           if ((await pathOccupant(this.fs, this.state, target, change.file_id)) === null) continue
           if (await this.placer.matchesTarget(change, entry)) continue
         }

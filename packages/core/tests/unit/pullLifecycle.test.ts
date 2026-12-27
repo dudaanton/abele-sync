@@ -1416,8 +1416,8 @@ it.each([
     expect({ stats, rows, identities, listings }).toEqual({
       stats: 1,
       rows: 0,
-      identities: scenario === 'no identity' ? 1 : 0,
-      listings: scenario === 'empty' ? 1 : 0,
+      identities: scenario === 'empty' ? 5 : scenario === 'no identity' ? 1 : 0,
+      listings: 0,
     })
   }
 })
@@ -1581,4 +1581,127 @@ it('batches a mostly filled 2048-file manifest without rereading its existing bo
   expect(batches.reduce((total, count) => total + count, 0)).toBe(existing.size)
   for (const path of existing) expect(reads.get(path), path).toBe(1)
   expect(await f.state.getCursor()).toBe(2048)
+})
+
+it('skips identity probes for a settled version on a replayed manifest page', async () => {
+  const f = await fixture()
+  const settled = { ...f.change, op: 'create' as const }
+  await f.fs.writeAtomic(settled.path, f.bytes, 1)
+  await f.state.put({
+    path: settled.path,
+    wirePath: settled.path,
+    fileId: settled.file_id,
+    versionId: settled.version_id,
+    sha: f.sha,
+    size: 1,
+    mtime: 1,
+  })
+  const stat = f.fs.stat.bind(f.fs)
+  f.fs.stat = async (path) => {
+    const info = await stat(path)
+    return info && { ...info, ctime: 1 }
+  }
+  const identity = f.fs.fileIdentity!.bind(f.fs)
+  let settledProbes = 0
+  f.fs.fileIdentity = (path) => {
+    if (path === settled.path) {
+      settledProbes++
+      throw Object.assign(new Error('identity inaccessible'), { code: 'EACCES' })
+    }
+    return identity(path)
+  }
+  const newFile = { ...settled, path: 'new.bin', file_id: 'new-file', seq: 3 }
+  await f.fs.writeAtomic(newFile.path, f.bytes, 1)
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  const page = { adopted: new Set<string>(), unreadable: new Map(), assertClaim: () => {} }
+  expect(await placer.adoptPage([settled, newFile], page)).toBe(true)
+  expect(settledProbes).toBe(0)
+  expect(page.unreadable.size).toBe(0)
+  expect(page.adopted).toEqual(new Set([newFile.file_id]))
+})
+
+it('does not prefetch a file that arrived while another page member was hashed', async () => {
+  const f = await fixture()
+  const arriving = { ...f.change, op: 'create' as const }
+  const otherBytes = new Uint8Array([3])
+  const neighbor = {
+    ...arriving,
+    path: 'neighbor.bin',
+    file_id: 'neighbor',
+    seq: 3,
+    sha: await sha256(otherBytes),
+  }
+  await f.fs.writeAtomic(neighbor.path, otherBytes, 1)
+  const stat = f.fs.stat.bind(f.fs)
+  f.fs.stat = async (path) => {
+    const info = await stat(path)
+    return info && { ...info, ctime: 1 }
+  }
+  const read = f.fs.read.bind(f.fs)
+  let arrived = false
+  f.fs.read = async (path) => {
+    if (path === neighbor.path && !arrived) {
+      arrived = true
+      await f.fs.writeAtomic(arriving.path, f.bytes, 1)
+    }
+    return read(path)
+  }
+  const downloaded: string[] = []
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 3, head_seq: 3 }),
+    state: async () => ({ head_seq: 3 }),
+    manifest: async () => ({ items: [arriving, neighbor], next: null, head_seq: 3 }),
+    getBlob: async (sha: string) => {
+      downloaded.push(sha)
+      return f.bytes
+    },
+  })
+  await pull(f.client, f.fs, f.state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+  })
+  expect(arrived).toBe(true)
+  expect(downloaded).toEqual([])
+  expect(await f.state.byFileId(arriving.file_id)).toMatchObject({ versionId: arriving.version_id })
+  expect(await f.state.getCursor()).toBe(3)
+})
+
+it('does not inventory an existing vault for a page with no eligible local file', async () => {
+  const f = await fixture()
+  await f.fs.writeAtomic('unrelated.bin', f.bytes, 1)
+  const list = f.fs.list.bind(f.fs)
+  let listings = 0
+  f.fs.list = () => {
+    listings++
+    return list()
+  }
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  expect(
+    await placer.adoptPage([
+      { ...f.change, op: 'create' },
+      { ...f.change, op: 'create', path: 'also-missing.bin', file_id: 'other', seq: 3 },
+    ])
+  ).toBe(false)
+  expect(listings).toBe(0)
 })

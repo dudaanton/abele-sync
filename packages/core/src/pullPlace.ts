@@ -87,7 +87,6 @@ interface RecoveryPlacement {
 export interface PageAdoption {
   adopted: Set<string>
   unreadable: Map<string, FileOperationError>
-  missing?: Set<string>
   assertClaim: () => void
   ready?: (change: ChangeItem) => boolean
   localChanges?: () => Promise<Iterable<string>>
@@ -372,6 +371,8 @@ export class PullPlacer {
 
   private pageAdoptionUnavailable = false
   private pageEvidenceSupported = false
+  private pageKnownIds?: Set<string>
+  private probedPageStat = false
   private portablePageInventory?: {
     inventory: LocalPaths
     uniqueSpelling: (path: string) => boolean
@@ -492,6 +493,11 @@ export class PullPlacer {
     const prepared: { change: ChangeItem; entry: StateEntry; stat: FileInfo; identity: string }[] =
       []
     const generation = await generationOf(this.state)
+    // Index the ledger once for this walk. The effect turn rechecks row absence.
+    if (!this.pageKnownIds) {
+      this.pageKnownIds = new Set()
+      for await (const entry of this.state.all()) this.pageKnownIds.add(entry.fileId)
+    }
     for (const change of changes) {
       checkCancellation(this.opts.signal)
       if (
@@ -510,8 +516,7 @@ export class PullPlacer {
       names.add(caseKey(change.path))
       ids.add(change.file_id)
       if (this.opts.dirty.has(change.path) || this.pageFolderTouched(change.path)) continue
-      const known = () => this.state.byFileId(change.file_id)
-      if (this.pageEvidenceSupported && (await known()) !== null) continue
+      if (this.pageKnownIds.has(change.file_id)) continue
       const folder = this.pageFolders.get(this.pageParent(change.path))
       if (folder === null) continue
       if (folder) {
@@ -529,20 +534,29 @@ export class PullPlacer {
           !this.portablePageInventory.inventory.hasPhysicalFile(change.path, change.path)
         )
           continue
-        const observed = await disk.stat(change.path)
-        if (!observed) {
-          page?.missing?.add(change.path)
-          if (
-            !disk.listChildren &&
-            !this.portablePageInventory &&
-            !(await portableInventory(this.state))
-          ) {
+        // On the first candidate distinguish an absent file from an adapter
+        // without evidence. Later misses need only the identity probe.
+        const firstProbe = !this.probedPageStat
+        this.probedPageStat = true
+        const firstStat = firstProbe ? await disk.stat(change.path) : undefined
+        if (firstProbe) {
+          if (!firstStat || firstStat.path !== change.path || firstStat.size !== change.size)
+            continue
+          if (firstStat.ctime === undefined) {
+            this.pageAdoptionUnavailable = true
+            return false
+          }
+        }
+        const object = await disk.fileIdentity?.(change.path)
+        if (object == null) {
+          if (firstStat) {
             this.pageAdoptionUnavailable = true
             return false
           }
           continue
         }
-        if (observed.path !== change.path || observed.size !== change.size) continue
+        const observed = firstStat ?? (await disk.stat(change.path))
+        if (!observed || observed.path !== change.path || observed.size !== change.size) continue
         if (observed.ctime === undefined) {
           if (!this.pageEvidenceSupported) {
             this.pageAdoptionUnavailable = true
@@ -550,17 +564,7 @@ export class PullPlacer {
           }
           continue
         }
-        const object = await disk.fileIdentity?.(change.path)
-        if (object == null) {
-          if (!this.pageEvidenceSupported) {
-            this.pageAdoptionUnavailable = true
-            return false
-          }
-          continue
-        }
-        const needsLookup = !this.pageEvidenceSupported
         this.pageEvidenceSupported = true
-        if (needsLookup && (await known()) !== null) continue
         const proof = await pullFingerprintFile(
           disk,
           change.path,
@@ -717,6 +721,7 @@ export class PullPlacer {
       this.pageAdoptionUnavailable = true
     if (adopted)
       for (const { change } of adopted) {
+        this.pageKnownIds.add(change.file_id)
         page?.adopted.add(change.file_id)
         await this.notifyInstalled(change, null)
       }
