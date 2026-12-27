@@ -1,3 +1,5 @@
+import { EngineError } from '../../src/errors.js'
+import { fileErrors, FileRetries } from '../../src/fileRetry.js'
 import { PullPlacer } from '../../src/pullPlace.js'
 import { retentionSnapshot } from '../../src/removalRetention.js'
 import { expect, it } from 'vitest'
@@ -1165,5 +1167,143 @@ it.each([32, 256, 2048])(
     expect(await f.state.byFileId(changes.at(-1)!.file_id)).toMatchObject({ sha: f.sha })
     expect(await f.state.getMeta('test-publication:0')).toBe(f.change.version_id)
     expect(await f.state.getCursor()).toBe(0)
+  }
+)
+
+it.each([
+  'permission',
+  'Unicode',
+  'case',
+  'rewind',
+  'approval',
+  'busy',
+  'size',
+  'lost',
+  'pause',
+] as const)('preflights equal-file pages safely across %s', async (scenario) => {
+  const f = await fixture()
+  const stat = f.fs.stat.bind(f.fs)
+  const changes = ['café.bin', 'second.bin', 'third.bin'].map((path, index): ChangeItem => ({
+    ...f.change,
+    op: 'create',
+    file_id: String(index),
+    path,
+    seq: index + 2,
+  }))
+  for (const change of changes) await f.fs.writeAtomic(change.path, f.bytes, 1)
+  if (scenario === 'Unicode' || scenario === 'case')
+    await f.fs.writeAtomic(
+      scenario === 'Unicode' ? 'cafe\u0301.bin' : 'CAFÉ.bin',
+      Uint8Array.of(9),
+      1
+    )
+  const cancellation = new AbortController()
+  let held = true
+  if (scenario === 'approval')
+    await f.state.setMeta('deferred-changes', JSON.stringify({ staged: [changes[0]] }))
+  let listings = 0
+  let reads = 0
+  const list = f.fs.list.bind(f.fs)
+  const read = f.fs.read.bind(f.fs)
+  f.fs.list = () => {
+    listings++
+    if (scenario === 'lost') held = false
+    if (scenario === 'pause') cancellation.abort()
+    return list()
+  }
+  f.fs.read = (path) => {
+    reads++
+    return read(path)
+  }
+  f.fs.stat = async (path) => {
+    if (scenario === 'permission' && path === changes[0]!.path)
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    const info = await stat(path)
+    return info && { ...info, ctime: Number(await f.fs.fileIdentity?.(path)) }
+  }
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(scenario === 'busy' ? [changes[0]!.path] : []),
+      filter: {
+        excluded: (path, size) => scenario === 'size' && path === changes[0]!.path && size > 0,
+      },
+      signal: cancellation.signal,
+    },
+    sha256
+  )
+  if (scenario === 'lost' || scenario === 'pause') {
+    await expect(
+      placer.adoptPage(changes, {
+        adopted: new Set(),
+        unreadable: new Map(),
+        assertClaim: () => {
+          if (!held) throw new EngineError('lost', 'vault claim lost')
+        },
+      })
+    ).rejects.toThrow()
+    for (const change of changes) expect(await f.state.byFileId(change.file_id)).toBeNull()
+    return
+  }
+  if (scenario === 'rewind') {
+    expect(await placer.adoptPage(changes)).toBe(true)
+    reads = 0
+    listings = 0
+    expect(await placer.adoptPage(changes)).toBe(false)
+    expect({ reads, listings }).toEqual({ reads: 0, listings: 0 })
+  } else {
+    await placer.adoptPage(changes)
+    expect(await f.state.byFileId(changes[0]!.file_id)).toBeNull()
+    if (scenario === 'permission')
+      expect(await f.state.byFileId(changes[1]!.file_id)).not.toBeNull()
+  }
+})
+
+it.each(['errno', 'io'] as const)(
+  'settles readable page members and retries its inaccessible member (%s)',
+  async (failure) => {
+    const f = await fixture()
+    const changes = ['blocked.bin', 'second.bin', 'third.bin'].map((path, index): ChangeItem => ({
+      ...f.change,
+      op: 'create',
+      file_id: String(index),
+      path,
+      seq: index + 2,
+    }))
+    for (const change of changes) await f.fs.writeAtomic(change.path, f.bytes, 1)
+    const stat = f.fs.stat.bind(f.fs)
+    f.fs.stat = async (path) => {
+      if (path === 'blocked.bin' && failure === 'io') throw new EngineError('io', 'unreadable')
+      if (path === 'blocked.bin')
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      const info = await stat(path)
+      return info && { ...info, ctime: Number(await f.fs.fileIdentity?.(path)) }
+    }
+    Object.assign(f.client, {
+      changes: async () => ({ items: [], next_since: 4, head_seq: 4 }),
+      getBlob: async () => f.bytes,
+      state: async () => ({ head_seq: 4 }),
+      manifest: async () => ({ items: changes, next: null, head_seq: 4 }),
+    })
+    const retries = new FileRetries(
+      f.state,
+      () => 1,
+      () => {}
+    )
+    const report = await pull(f.client, fileErrors(f.fs), f.state, {
+      filter: { excluded: () => false },
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      retries,
+    })
+    expect(report.held.map(({ file_id }) => file_id)).toEqual(['0'])
+    expect(report.cursor).toBeLessThan(changes[0]!.seq)
+    expect(retries.ready('blocked.bin', 'pull')).toBe(false)
+    expect(await f.state.byFileId('0')).toBeNull()
+    expect(await f.state.byFileId('1')).toMatchObject({ versionId: f.change.version_id })
+    expect(await f.state.byFileId('2')).toMatchObject({ versionId: f.change.version_id })
   }
 )

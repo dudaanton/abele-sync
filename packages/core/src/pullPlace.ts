@@ -1,3 +1,5 @@
+import { fileErrors, FileOperationError, isFileFailure } from './fileRetry.js'
+import { DEFERRED_KEY } from './deferredFile.js'
 import { hasStoredDirectoryRefusals } from './v2Directories.js'
 import {
   peerOwnershipAllowed,
@@ -39,7 +41,7 @@ import {
 import type { PullOptions } from './puller.js'
 import { isUnreceiptedMove, PendingPullWrites } from './pullWrite.js'
 import type { StateEntry, StateStore } from './state.js'
-import { LocalPaths, resolveLocalFile } from './localPaths.js'
+import { LocalPaths, rememberedCollisions, resolveLocalFile } from './localPaths.js'
 import { checkCancellation } from './cancellation.js'
 import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
 import { evictionKey } from './pullEvictions.js'
@@ -80,6 +82,13 @@ interface RecoveryPlacement {
   recreatedSource: boolean
   preservedTarget?: FileInfo & { sha: string }
   ensureCopy?: () => Promise<void>
+}
+
+export interface PageAdoption {
+  adopted: Set<string>
+  unreadable: Map<string, FileOperationError>
+  assertClaim: () => void
+  ready?: (change: ChangeItem) => boolean
 }
 
 export class PullPlacer {
@@ -360,7 +369,7 @@ export class PullPlacer {
   }
 
   /** Settle a plain manifest page without granting authority to write the disk. */
-  async adoptPage(changes: readonly ChangeItem[]): Promise<boolean> {
+  async adoptPage(changes: readonly ChangeItem[], page?: PageAdoption): Promise<boolean> {
     const peers = this.opts.peerPublications
     if (
       changes.length < 2 ||
@@ -376,7 +385,14 @@ export class PullPlacer {
           !peers.record))
     )
       return false
-    const keys = changes.flatMap((change) => [{ fileId: change.file_id }, { path: change.path }])
+    const unreadable = (change: ChangeItem, error: unknown) => {
+      checkCancellation(this.opts.signal)
+      if (!isFileFailure(error) && !(error instanceof EngineError && error.code === 'io'))
+        return false
+      page?.unreadable.set(change.file_id, new FileOperationError(change.path, error))
+      return true
+    }
+    const disk = fileErrors(this.fs)
     const names = new Set<string>()
     const ids = new Set<string>()
     const prepared: { change: ChangeItem; entry: StateEntry; stat: FileInfo; identity: string }[] =
@@ -399,18 +415,37 @@ export class PullPlacer {
         return false
       names.add(caseKey(change.path))
       ids.add(change.file_id)
-      const stat = await this.fs.stat(change.path)
-      const identity = await this.fs.fileIdentity?.(change.path)
-      if (
-        !stat ||
-        stat.path !== change.path ||
-        stat.size !== change.size ||
-        stat.ctime === undefined ||
-        identity == null
-      )
-        return false
-      const proof = await this.proof(change.path, { sha: change.sha, size: change.size })
-      if (proof?.sha !== change.sha || proof.size !== change.size) return false
+      if ((await this.state.byFileId(change.file_id)) !== null || this.opts.dirty.has(change.path))
+        continue
+      let stat: FileInfo
+      let identity: string
+      try {
+        const observed = await disk.stat(change.path)
+        if (
+          !observed ||
+          observed.path !== change.path ||
+          observed.size !== change.size ||
+          observed.ctime === undefined
+        )
+          continue
+        const object = await disk.fileIdentity?.(change.path)
+        if (object == null) continue
+        const proof = await pullFingerprintFile(
+          disk,
+          change.path,
+          {
+            sha: change.sha,
+            size: change.size,
+          },
+          this.hash
+        )
+        if (proof.sha !== change.sha || proof.size !== change.size) continue
+        stat = observed
+        identity = object
+      } catch (error) {
+        if (unreadable(change, error) || changedUnderRead(error)) continue
+        throw error
+      }
       prepared.push({
         change,
         stat,
@@ -427,11 +462,18 @@ export class PullPlacer {
         },
       })
     }
+    if (!prepared.length) return false
+    const keys = prepared.flatMap(({ change }) => [
+      { fileId: change.file_id },
+      { path: change.path },
+    ])
     const settle = async () =>
       transact(this.state, async (tx) => {
+        page?.assertClaim()
         if (
           (await generationOf(tx)) !== generation ||
           (await tx.getJournal()) ||
+          (await tx.getMeta?.(DEFERRED_KEY)) != null ||
           !tx.metadataKeys ||
           (await tx.metadataKeys('pull-write:')).length ||
           (await currentHeadOwners(tx)).size ||
@@ -454,45 +496,72 @@ export class PullPlacer {
           )
             return false
         }
-        // Some hosts echo the requested alias in stat(). A listing proves
-        // all of the actual spellings before this page claims ownership.
-        const listed = new Set(changes.map(({ path }) => path))
-        for await (const file of this.fs.list()) {
+        const settled: typeof prepared = []
+        const inventory = await LocalPaths.read(disk, tx, { signal: this.opts.signal })
+        const uniqueSpelling = inventory.uniqueSpelling()
+        const collisions = await rememberedCollisions(tx)
+        for (const member of prepared) {
+          const { change, entry, stat, identity } = member
           checkCancellation(this.opts.signal)
-          listed.delete(file.path)
-          if (listed.size === 0) break
-        }
-        if (listed.size !== 0) return false
-        for (const { entry, stat, identity } of prepared) {
-          checkCancellation(this.opts.signal)
-          const current = await this.fs.stat(entry.path)
           if (
-            current?.path !== entry.path ||
-            !sameIndexedStat(stat, current) ||
-            (await this.fs.fileIdentity?.(entry.path)) !== identity ||
+            page?.ready?.(change) === false ||
+            !uniqueSpelling(entry.path) ||
+            collisions.get(entry.path)?.losers.includes(entry.path) ||
+            this.opts.filter.excluded(entry.path, entry.size) ||
+            this.opts.defer?.(entry.path) ||
+            this.opts.dirty.has(entry.path) ||
+            hostPathRefusal(this.fs, entry.path) ||
+            this.client.pathRefusal?.(entry.path)
+          )
+            continue
+          try {
+            if (inventory.resolve(entry.path, 'file') !== entry.path) continue
+            const current = await disk.stat(entry.path)
+            if (
+              current?.path !== entry.path ||
+              !sameIndexedStat(stat, current) ||
+              (await disk.fileIdentity?.(entry.path)) !== identity
+            )
+              continue
+          } catch (error) {
+            if (
+              (error instanceof AbeleError && error.code === 'path_taken') ||
+              unreadable(change, error)
+            )
+              continue
+            throw error
+          }
+          if (
             (await tx.byFileId(entry.fileId)) !== null ||
             (await pathOccupant(this.fs, tx, entry.path, entry.fileId)) !== null ||
             (await tx.getMeta?.(`pull-base:${entry.path}`)) != null ||
             (await tx.getMeta?.(pullHistoryKey(entry.fileId))) != null ||
             (await tx.getMeta?.(`pull-evict:${entry.fileId}`)) != null
           )
-            return false
+            continue
+          settled.push(member)
         }
-        for (const { change, entry } of prepared) {
+        for (const { change, entry } of settled) {
+          page?.assertClaim()
           checkCancellation(this.opts.signal)
           await tx.put(entry)
           await recordPull(tx, change, false, generation)
           await publishPeerSettlement(peers, tx, entry, change, { status: 'published' })
           await tx.setMeta?.(scanHintKey(entry.path), null)
         }
+        page?.assertClaim()
         checkCancellation(this.opts.signal)
-        return true
+        return settled
       })
     const adopted = peers?.withEffectTurn
       ? await peers.withEffectTurn(settle, this.opts.signal)
       : await settle()
-    if (adopted) for (const { change } of prepared) await this.notifyInstalled(change, null)
-    return adopted
+    if (adopted)
+      for (const { change } of adopted) {
+        page?.adopted.add(change.file_id)
+        await this.notifyInstalled(change, null)
+      }
+    return adopted !== false && adopted.length > 0
   }
 
   /** A deferred path may adopt bytes already present, but never mutate the filesystem. */

@@ -68,7 +68,7 @@ import { deferredSource, readStaged, stageFrom, touchesDeferred, type Staged } f
 import type { FileSystem } from './fs.js'
 import { changedUnderRead, freshFingerprintFile, proveAgain } from './fs.js'
 import { sha256 } from './hash.js'
-import { PullPlacer, bindRemovalCohort } from './pullPlace.js'
+import { PullPlacer, type PageAdoption, bindRemovalCohort } from './pullPlace.js'
 import type { PullOptions, PullReport } from './puller.js'
 import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -2204,22 +2204,32 @@ export class Puller {
       changes = changes.filter((change) => !this.wantsCurrentHead(change.file_id))
       history = history.filter((change) => !this.wantsCurrentHead(change.file_id))
     }
+    const readyForPage = (change: ChangeItem) =>
+      !this.isNoted(change, null) &&
+      (!this.opts.retries ||
+        (this.opts.retries.ready(change.path, 'pull') &&
+          !this.opts.retries.copying(change.file_id)))
+    const adoption: PageAdoption = {
+      adopted: new Set(),
+      unreadable: new Map(),
+      assertClaim: this.assertClaim,
+      ready: readyForPage,
+    }
     if (
       this.walking &&
       this.latestSnapshot &&
       !this.stagedReplay &&
       this.recoveryOwners.size === 0 &&
+      this.heldFiles.size === 0 &&
+      this.refused.files.size === 0 &&
       changes.length > 1 &&
       changes.every(
         (change) =>
-          changeProblem(change) === null &&
-          !this.passedOver(change) &&
-          (!this.opts.retries ||
-            (this.opts.retries.ready(change.path, 'pull') &&
-              !this.opts.retries.copying(change.file_id)))
+          changeProblem(change) === null && !this.passedOver(change) && readyForPage(change)
       ) &&
       !(await hasStoredDirectoryRefusals(this.state)) &&
-      (await this.placer.adoptPage(changes))
+      (await this.placer.adoptPage(changes, adoption)) &&
+      adoption.adopted.size === changes.length
     ) {
       for (const change of changes) {
         this.seen.add(change.file_id)
@@ -2230,6 +2240,7 @@ export class Puller {
       this.localReuseIndex = undefined
       return
     }
+    if (adoption.adopted.size > 0) this.localReuseIndex = undefined
     const peers = this.opts.peerPublications
       ? new PeerBaselines(
           this.opts.peerPublications,
@@ -2270,7 +2281,7 @@ export class Puller {
         : undefined
     bindRemovalCohort(this.placer, cohort)
     try {
-      await this.pageItems(changes, peers, completed)
+      await this.pageItems(changes, peers, completed, false, adoption)
     } catch (error) {
       // Cancellation acknowledges the just-finished file, not the remaining page.
       // A crashed/revoked process has no signal permission to publish here.
@@ -2287,7 +2298,8 @@ export class Puller {
     changes: ChangeItem[],
     peers: PeerBaselines | undefined,
     completed?: (change: ChangeItem) => Promise<void>,
-    moveOnly = false
+    moveOnly = false,
+    adoption?: PageAdoption
   ): Promise<void> {
     checkCancellation(this.opts.signal)
     if (changes.length === 0) return
@@ -2324,6 +2336,17 @@ export class Puller {
     const destinations = new Map(wanted.filter((c) => c.op !== 'delete').map((c) => [c.path, c]))
     for (const change of wanted) {
       checkCancellation(this.opts.signal)
+      if (adoption?.adopted.has(change.file_id)) {
+        this.report.applied++
+        this.resolve(change)
+        await finish(change)
+        continue
+      }
+      const unreadable = adoption?.unreadable.get(change.file_id)
+      if (unreadable && (await this.retryFailure(change, unreadable))) {
+        await finish(change)
+        continue
+      }
       if (
         this.opts.retries &&
         (!this.opts.retries.ready(change.path, 'pull') || this.opts.retries.copying(change.file_id))

@@ -377,6 +377,25 @@ export class LocalPaths {
       if (this.blockedPrefixes.has(path.slice(0, end))) return true
     return false
   }
+  /** A batch can reuse one raw inventory for all spelling checks. */
+  uniqueSpelling(): (path: string) => boolean {
+    const spellings = new Map<string, string | null>()
+    for (const candidates of this.entries.values()) {
+      for (const { path } of candidates) {
+        const key = caseKey(path)
+        const previous = spellings.get(key)
+        spellings.set(key, previous === undefined || previous === path ? path : null)
+      }
+    }
+    return (path) => {
+      for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1)) {
+        const prefix = path.slice(0, end)
+        if (spellings.get(caseKey(prefix)) !== prefix) return false
+      }
+      return spellings.get(caseKey(path)) === path
+    }
+  }
+
   resolve(path: string, kind: Candidate['kind'], preferred?: string): string {
     const key = wirePath(path)
     if (
