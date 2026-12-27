@@ -2266,7 +2266,14 @@ export class Puller {
         keys.push({ fileId: change.file_id }, { path: change.path })
         if (change.prev_path) keys.push({ path: change.prev_path })
       }
-      await peers.reconcilePage(keys)
+      await peers.reconcilePage(
+        keys,
+        this.walking &&
+          this.latestSnapshot &&
+          !this.stagedReplay &&
+          !this.currentHeadPlacement &&
+          !this.recoveryOwners.size
+      )
       if (peers.changed) this.localReuseIndex = undefined
       await this.releaseMoveCycles(changes, history, peers)
     }
@@ -2504,6 +2511,16 @@ export class Puller {
               {
                 ...this.opts,
                 signal,
+                plannedPeerScreen:
+                  this.walking &&
+                  this.latestSnapshot &&
+                  !this.stagedReplay &&
+                  !this.currentHeadPlacement &&
+                  !this.recoveryOwners.size &&
+                  !this.heldFiles.size &&
+                  !this.refused.files.size &&
+                  !peers?.changed &&
+                  peers?.screenedPlainCreate(change) === true,
                 validatePreparedHead: this.validatePreparedHead,
                 validatePreparedAuthority: this.validatePreparedAuthority,
               },

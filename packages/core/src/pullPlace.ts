@@ -159,6 +159,7 @@ export class PullPlacer {
       | 'heldStageLimits'
     > & {
       peerPublications?: PeerPublicationAccess
+      plannedPeerScreen?: boolean
       validatePreparedHead?: () => Promise<boolean>
       validatePreparedAuthority?: (fileId: string) => Promise<boolean>
     },
@@ -889,10 +890,32 @@ export class PullPlacer {
     // than resolving and reading the target a second time in the caller.
     if (!newest && entry === null) return 'held'
     const peers = this.opts.peerPublications
-    if (peers && !(await peerPullAllowed(peers, this.state, change, entry, target))) return 'held'
+    const plainCreate =
+      pointSettlement &&
+      newest &&
+      pending === null &&
+      entry === null &&
+      occupant === null &&
+      change.op === 'create' &&
+      change.prev_path === null &&
+      this.sequenceKnown &&
+      Number.isSafeInteger(change.seq) &&
+      change.seq > 0
+    const screened =
+      plainCreate &&
+      this.opts.plannedPeerScreen &&
+      target === change.path &&
+      !this.opts.dirty.has(target) &&
+      !this.opts.defer?.(target) &&
+      !this.opts.filter.excluded(target, before.size) &&
+      this.state[POINT_SETTLEMENT] &&
+      peers?.withEffectTurn &&
+      peers.pointSettlementKeys
+    if (peers && !screened && !(await peerPullAllowed(peers, this.state, change, entry, target)))
+      return 'held'
     if ((await this.opts.validatePreparedHead?.()) === false) return 'held'
     try {
-      return await this.remember(
+      const recorded = await this.remember(
         change,
         change.sha,
         target,
@@ -903,19 +926,11 @@ export class PullPlacer {
         undefined,
         sameIndexedStat(before, after) ? before : null,
         false,
-        pointSettlement &&
-          newest &&
-          pending === null &&
-          entry === null &&
-          occupant === null &&
-          change.op === 'create' &&
-          change.prev_path === null &&
-          this.sequenceKnown &&
-          Number.isSafeInteger(change.seq) &&
-          change.seq > 0,
+        plainCreate,
         undefined,
         directoryImage
       )
+      return !recorded && screened ? 'retry-adoption' : recorded
     } catch (error) {
       if (!(error instanceof PointSettlementDeclined)) throw error
       return 'retry-adoption'

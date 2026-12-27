@@ -213,7 +213,19 @@ export class PeerBaselines {
     )
   }
 
-  async reconcilePage(keys: readonly PeerPublicationKey[]): Promise<void> {
+  private readonly clearPageRoots = new Set<string>()
+
+  screenedPlainCreate(change: Pick<ChangeItem, 'file_id' | 'path'>): boolean {
+    return (
+      this.clearPageRoots.has('id:' + change.file_id) &&
+      this.clearPageRoots.has('path:' + change.path)
+    )
+  }
+
+  async reconcilePage(
+    keys: readonly PeerPublicationKey[],
+    planPlainCreates = false
+  ): Promise<void> {
     if (!this.port.lookupPage || keys.length < 2) {
       for (const key of keys) await this.reconcile(key)
       return
@@ -223,14 +235,19 @@ export class PeerBaselines {
       this.restrictionScan?.peers !== false
         ? await this.port.lookupReconciliationPage?.(keys)
         : undefined
+    const complete =
+      planPlainCreates &&
+      publications.length === keys.length &&
+      restrictions?.length === keys.length
     for (const [index, key] of keys.entries())
-      await this.reconcile(key, publications[index], restrictions?.[index])
+      await this.reconcile(key, publications[index], restrictions?.[index], complete)
   }
 
   async reconcile(
     root: PeerPublicationKey,
     publication?: PeerPublication,
-    restriction?: ReconciliationLookup
+    restriction?: ReconciliationLookup,
+    pageScreen = false
   ): Promise<void> {
     const keys = [root]
     const rows = new Map<string, StateEntry>()
@@ -285,6 +302,15 @@ export class PeerBaselines {
           }
       }
       const result = (key === root ? publication : undefined) ?? (await this.port.lookup(key))
+      if (
+        pageScreen &&
+        key === root &&
+        !row &&
+        publication?.status === 'none' &&
+        restriction?.status === 'none' &&
+        restrictions.every((answer) => answer.status === 'none')
+      )
+        this.clearPageRoots.add(label)
       checked.push({
         key,
         status: result.status,

@@ -1984,3 +1984,73 @@ it.each(['directory document', 'concurrent writer'] as const)(
     })
   }
 )
+
+it.each([false, true])(
+  'reuses the manifest peer screen only for the preliminary equal-file check (claim=%s)',
+  async (claim) => {
+    const f = await fixture()
+    const state = new MemoryStateStore(true)
+    const change = { ...f.change, op: 'create' as const }
+    await f.fs.writeAtomic(change.path, f.bytes, 1)
+    let hashed = false
+    let insideTurn = false
+    let preliminary = 0
+    let final = 0
+    let claimed = false
+    const read = f.fs.read.bind(f.fs)
+    f.fs.read = async (path) => {
+      hashed = true
+      return read(path)
+    }
+    Object.assign(f.client, {
+      changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+      state: async () => ({ head_seq: 2 }),
+      manifest: async () => ({ items: [change], next: null, head_seq: 2 }),
+      getBlob: async () => {
+        throw new Error('equal file was fetched')
+      },
+    })
+    let notices = 0
+    const report = await pull(f.client, f.fs, state, {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+      onApplied: () => {
+        notices++
+      },
+      peerPublications: {
+        lookup: async () => ({ status: 'none' }),
+        lookupPage: async (keys) => {
+          if (hashed) {
+            if (insideTurn) {
+              final++
+              claimed ||= claim
+            } else preliminary++
+          }
+          return keys.map(() => ({ status: claimed ? 'unavailable' : 'none' }))
+        },
+        lookupReconciliationPage: async (keys) => keys.map(() => ({ status: 'none' })),
+        pointSettlementKeys: async () => ({ absentMetadata: [], metadata: [] }),
+        withEffectTurn: async (work) => {
+          insideTurn = true
+          try {
+            return await work()
+          } finally {
+            insideTurn = false
+          }
+        },
+      },
+    })
+    if (claim) {
+      expect(final).toBe(1)
+      // Ordinary adoption checks again, and the held manifest member is reconciled.
+      expect(preliminary).toBe(2)
+      expect(notices).toBe(0)
+      expect(report.held.map((item) => item.file_id)).toEqual([change.file_id])
+      expect(await state.byFileId(change.file_id)).toBeNull()
+    } else {
+      expect({ preliminary, final, notices }).toEqual({ preliminary: 0, final: 1, notices: 1 })
+      expect(report.cursor).toBe(2)
+    }
+  }
+)
