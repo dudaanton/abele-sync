@@ -1254,6 +1254,19 @@ it.each([
     listings = 0
     expect(await placer.adoptPage(changes)).toBe(false)
     expect({ reads, listings }).toEqual({ reads: 0, listings: 0 })
+    // A cut after the page commit leaves the old cursor. Walk the manifest again.
+    expect(await f.state.getCursor()).toBe(0)
+    Object.assign(f.client, {
+      changes: async () => ({ items: [], next_since: 4, head_seq: 4 }),
+      state: async () => ({ head_seq: 4 }),
+      manifest: async () => ({ items: changes, next: null, head_seq: 4 }),
+    })
+    await pull(f.client, f.fs, f.state, {
+      filter: { excluded: () => false },
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+    })
+    expect({ reads, listings }).toEqual({ reads: 0, listings: 0 })
   } else {
     await placer.adoptPage(changes)
     expect(await f.state.byFileId(changes[0]!.file_id)).toBeNull()

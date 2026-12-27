@@ -1,3 +1,6 @@
+import { DeleteGate } from '../../src/deleteGate.js'
+import { DeleteHolds } from '../../src/deletes.js'
+import { RECONCILIATION_KEY } from '../../src/reconciliation.js'
 import { normalisePath } from '@abele/sync-protocol'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -854,4 +857,26 @@ it('keeps an unrelated templated note separate during restore review', async () 
       expect.objectContaining({ op: 'create', path: 'B.md' }),
     ])
   )
+  await state.setMeta(
+    RECONCILIATION_KEY,
+    JSON.stringify({ phase: 'review', reason: 'restored snapshot' })
+  )
+  const holds = new DeleteHolds(state)
+  const gate = new DeleteGate({
+    state,
+    fs,
+    filter: ALL,
+    holds,
+    deleteGuard: false,
+    now: () => 3,
+    log: () => {},
+    onHeld: () => {},
+    rewind: () => {},
+  })
+  expect(await gate.judge(found.ops, new Set())).toEqual([
+    expect.objectContaining({ op: 'create', path: 'B.md' }),
+  ])
+  expect(await holds.list()).toEqual([
+    expect.objectContaining({ fileId: 'original', path: 'A.md' }),
+  ])
 })
