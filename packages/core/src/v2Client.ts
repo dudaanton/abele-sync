@@ -80,7 +80,7 @@ import type {
 } from './departureSettlement.js'
 import { predatesDeparture, previousDepartureContent } from './departureSettlement.js'
 import { planRecovery, reconciliationById, releaseReconciliation } from './pullReconciliation.js'
-import { olderPull, pullHistoryKey } from './pullHistory.js'
+import { generationOf, olderPull, pullHistoryKey } from './pullHistory.js'
 import { decodePullIntent } from './pullRecovery.js'
 import { PendingPullWrites } from './pullWrite.js'
 import { pathOccupant } from './pathOccupant.js'
@@ -862,6 +862,41 @@ export class V2EngineClient implements EngineClient {
         aliasBase = current
     }
     const base = aliasBase ?? queuedBase
+    if (
+      base?.wirePath === event.path &&
+      port?.record &&
+      !this.onRemoval &&
+      !this.onRemovalCohort &&
+      !this.authoredDepartures.has(event.path)
+    ) {
+      const recovered = async (tx: StateStore) => {
+        if ((await tx.byFileId(base.fileId)) || (await generationOf(tx)) !== row.generation)
+          return false
+        const applied = JSON.parse((await tx.getMeta?.(pullHistoryKey(base.fileId))) ?? 'null')
+        return (
+          applied?.absent === true &&
+          applied.generation === row.generation &&
+          applied.seq === event.cursor &&
+          applied.version === base.versionId
+        )
+      }
+      if (await recovered(state)) {
+        return async (tx: StateStore) => {
+          signal?.throwIfAborted()
+          if (!(await recovered(tx))) return false
+          // Capture recovery already retired the row. Finish the sequenced
+          // departure so overlapping ledgers can retire the same baseline.
+          await publishPeerSettlement(
+            port,
+            tx,
+            base,
+            { version_id: `departure:${base.versionId}`, seq: event.cursor },
+            { status: 'removed' }
+          )
+          return true
+        }
+      }
+    }
     let sourceIdentity = aliasBase ? undefined : row.sourceIdentity
     let peers = port
     if (port?.lookupReconciliation && evidence) {

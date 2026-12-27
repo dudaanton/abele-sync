@@ -1303,7 +1303,8 @@ async function recoveryMutationStory(
   pushCacheCut = false,
   expectRestore = false,
   expectedPublications?: number,
-  expectOriginalAtMoveTarget = false
+  expectOriginalAtMoveTarget = false,
+  forcedCuts?: readonly [RegExp, RegExp]
 ) {
   const random = new SimScheduler(Math.imul(seed, 0x9e3779b1) ^ 0x7f4a91)
   const pick = <T>(values: readonly T[]) => values[Math.floor(random.random() * values.length)]!
@@ -1500,6 +1501,7 @@ async function recoveryMutationStory(
       }
     }
     const crashDuringSync = async (preferred?: RegExp, overlap = false) => {
+      preferred = forcedCuts?.[clock.epoch] ?? preferred
       let remaining = 1 + Math.floor(random.random() * 48)
       const epoch = clock.epoch
       if (process.env.PEER_STORY_TRACE) console.info({ seed, epoch, preferred, overlap })
@@ -1805,6 +1807,7 @@ async function recoveryMutationStory(
     const pushCacheAppend = /^saved\.disk\.push-cache\.append#/
     await crashDuringSync(pushCacheCut ? pushCacheAppend : undefined, topology === 'running peer')
     if (pushCacheCut) expect(cuts[1]).toMatch(pushCacheAppend)
+    forcedCuts?.forEach((pattern, index) => expect(cuts[index]).toMatch(pattern))
     for (let round = 0; round < 6; round++) {
       clock.time += 300_001
       for (const index of ledgers.keys()) {
@@ -2568,6 +2571,15 @@ it('distinguishes a recreated arrival from replay using the installation receipt
 it('keeps a shared rename intact across delete review', () => recoveryMutationStory(30940))
 it('retries an uninstalled staged update at the original case spelling', () =>
   recoveryMutationStory(30458))
+it('retries a sealed private move without duplicating the tracked source', () =>
+  recoveryMutationStory(32207))
+it('does not delete a held remote move when the person moved its bytes', () =>
+  recoveryMutationStory(33066))
+it('publishes a departure recovered after the peer captured its bytes', () =>
+  recoveryMutationStory(36607, false, false, undefined, false, [
+    /^saved[.]disk[.]conditionalFile#1$/,
+    /^state[.]commit#20$/,
+  ]))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
