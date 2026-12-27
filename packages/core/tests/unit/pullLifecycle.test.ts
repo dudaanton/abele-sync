@@ -1421,3 +1421,78 @@ it.each([
     })
   }
 })
+
+it('adopts 2048 files in 16 folders across manifest pages with one listing per folder', async () => {
+  const f = await fixture()
+  const stat = f.fs.stat.bind(f.fs)
+  f.fs.stat = async (path) => {
+    const info = await stat(path)
+    return info && { ...info, ctime: 1 }
+  }
+  const changes = Array.from({ length: 2048 }, (_, index): ChangeItem => ({
+    ...f.change,
+    op: 'create',
+    path: `folder-${index % 16}/${index}.bin`,
+    file_id: String(index),
+  }))
+  for (const change of changes) await f.fs.writeAtomic(change.path, f.bytes, 1)
+  const later = [0, 1, 2, 3].map((folder): ChangeItem => ({
+    ...changes[0]!,
+    path: `folder-${folder}/later.bin`,
+    file_id: `later-${folder}`,
+  }))
+  for (const change of later) await f.fs.writeAtomic(change.path, f.bytes, 1)
+  const listings = new Map<string, number>()
+  f.fs.listChildren = async (parent) => {
+    listings.set(parent, (listings.get(parent) ?? 0) + 1)
+    return parent
+      ? [...changes, ...later]
+          .filter(({ path }) => path.startsWith(parent + '/'))
+          .map(({ path }) => ({ path, kind: 'file' }))
+      : Array.from({ length: 16 }, (_, index) => ({ path: `folder-${index}`, kind: 'directory' }))
+  }
+  const transaction = f.state.transaction.bind(f.state)
+  let transactions = 0
+  f.state.transaction = (work) => {
+    transactions++
+    return transaction(work)
+  }
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  for (let offset = 0; offset < changes.length; offset += 256)
+    expect(await placer.adoptPage(changes.slice(offset, offset + 256))).toBe(true)
+  expect(transactions).toBe(8)
+  expect(listings.size).toBe(17)
+  expect([...listings.values()]).toEqual(Array(17).fill(1))
+  expect(await f.state.byFileId('2047')).not.toBeNull()
+  expect(
+    await placer.adoptPage(later.slice(0, 2), {
+      adopted: new Set(),
+      unreadable: new Map(),
+      assertClaim: () => {},
+      localChanges: async () => ['folder-0/new-alias.bin'],
+    })
+  ).toBe(true)
+  expect(await f.state.byFileId('later-0')).toBeNull()
+  expect(await f.state.byFileId('later-1')).not.toBeNull()
+
+  const identify = f.fs.fileIdentity!.bind(f.fs)
+  let observations = 0
+  f.fs.fileIdentity = async (path) => {
+    if (path === later[2]!.path && ++observations === 2) return 'replacement'
+    return identify(path)
+  }
+  expect(await placer.adoptPage(later.slice(2))).toBe(true)
+  expect(await f.state.byFileId('later-2')).toBeNull()
+  expect(await f.state.byFileId('later-3')).not.toBeNull()
+  expect([...listings.values()]).toEqual(Array(17).fill(1))
+})

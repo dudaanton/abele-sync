@@ -26,6 +26,7 @@ import type { StateStore } from './state.js'
  */
 
 export interface PullOptions {
+  localChanges?: () => Promise<Iterable<string>>
   peerPublications?: import('./peerPublications.js').PeerPublications
   /** Refresh and verify the host's claim while manifest work is making progress. */
   stillHeld?: () => boolean

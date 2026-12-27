@@ -120,7 +120,7 @@ export async function refreshLocalPaths(
   }
 }
 
-interface Candidate {
+export interface Candidate {
   path: string
   kind: 'file' | 'directory'
   identity?: string
@@ -256,16 +256,24 @@ export class LocalPaths {
     paths: readonly string[],
     state: StateStore,
     children: (parent: string) => Promise<Candidate[]>,
+    cache: Map<string, Map<string, Candidate[]> | null>,
     unavailable: (error: unknown) => boolean,
     signal?: AbortSignal
   ): Promise<LocalPaths> {
     const result = new LocalPaths()
     const work = new ScanWork({ ...scanScheduling(state), signal })
-    const parents = new Set([''])
-    for (const path of paths)
-      for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1))
-        parents.add(path.slice(0, end))
-    for (const parent of parents) {
+    const parents = new Map<string, Set<string>>()
+    for (const path of paths) {
+      let parent = ''
+      for (const part of path.split('/')) {
+        const name = parent ? parent + '/' + part : part
+        const names = parents.get(parent) ?? new Set()
+        names.add(caseKey(name))
+        parents.set(parent, names)
+        parent = name
+      }
+    }
+    for (const [parent, names] of parents) {
       checkCancellation(signal)
       if (
         parent &&
@@ -274,18 +282,25 @@ export class LocalPaths {
           ?.some((entry) => entry.kind === 'directory' && entry.path === parent)
       )
         continue
-      let entries: Candidate[]
-      try {
-        entries = await children(parent)
-      } catch (error) {
-        if (!unavailable(error)) throw error
-        continue
+      let indexed = cache.get(parent)
+      if (indexed === undefined) {
+        try {
+          indexed = new Map()
+          for (const entry of await children(parent)) {
+            const checkpoint = work.step()
+            if (checkpoint) await checkpoint
+            const key = caseKey(entry.path)
+            const bucket = indexed.get(key) ?? []
+            bucket.push(entry)
+            indexed.set(key, bucket)
+          }
+        } catch (error) {
+          if (!unavailable(error)) throw error
+          indexed = null
+        }
+        cache.set(parent, indexed)
       }
-      for (const entry of entries) {
-        const checkpoint = work.step()
-        if (checkpoint) await checkpoint
-        result.add(entry)
-      }
+      for (const name of names) for (const entry of indexed?.get(name) ?? []) result.add(entry)
     }
     await result.loadDirectoryHolds(state, { signal })
     return result

@@ -2214,6 +2214,7 @@ export class Puller {
       unreadable: new Map(),
       assertClaim: this.assertClaim,
       ready: readyForPage,
+      localChanges: this.opts.localChanges,
     }
     if (
       this.walking &&
@@ -2526,6 +2527,10 @@ export class Puller {
           await settle(serial && report.applied > 0)
           if (succeeded) await this.opts.retries?.succeeded(change.path, 'pull')
           if (!(serial && report.applied > 0)) checkCancellation(signal)
+          if (this.walking && report.applied > 0) {
+            this.placer.invalidatePageFolder(change.path)
+            if (change.prev_path) this.placer.invalidatePageFolder(change.prev_path)
+          }
           this.report.applied += report.applied
           this.report.skipped += report.skipped
           if (attempt.held) {

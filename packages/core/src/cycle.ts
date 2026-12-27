@@ -1320,6 +1320,10 @@ export class SyncCycle {
   ): Promise<PullReport> {
     const { client, fs, state } = this.ctx.opts
     const report = await pull(client, fs, state, {
+      localChanges: async () => {
+        await this.ctx.watch.examine()
+        return this.ctx.watch.reported
+      },
       prefetchBytes: this.ctx.opts.prefetchBytes,
       peerPublications: this.ctx.opts.peerPublications,
       stillHeld: this.ctx.opts.stillHeld,
