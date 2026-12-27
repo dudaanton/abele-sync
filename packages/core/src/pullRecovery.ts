@@ -1116,6 +1116,31 @@ async function recoverStandalonePullWrites(
               listedSource ||= file.path === intent.from
               listedTarget ||= file.path === intent.target
             }
+            if (
+              listedSource &&
+              !listedTarget &&
+              intent.stageId !== undefined &&
+              intent.seq !== undefined &&
+              intent.heldOrder === undefined &&
+              !intent.moveCompleted &&
+              intent.receiptId === undefined &&
+              intent.sourceIdentity === undefined &&
+              fs.pathKey &&
+              fs.pathKey(intent.from) === fs.pathKey(intent.target) &&
+              content.sha === intent.base.sha &&
+              content.size === intent.base.size &&
+              target.mtime === intent.base.mtime &&
+              fs.reopenStage &&
+              !(await fs.reopenStage(intent.stageId).catch((error: unknown) => {
+                if (!stageMissing(error)) throw error
+                return null
+              }))
+            ) {
+              // The stage id can reach the ledger before allocation. The base
+              // still occupies its original spelling, so retry normal placement.
+              await placer.pending.retireDecision(change)
+              continue
+            }
             renamedAlias = listedTarget && !listedSource
             if (
               listedSource &&
