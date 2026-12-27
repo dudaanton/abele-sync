@@ -782,6 +782,7 @@ export class SyncCycle {
           !reconciliation ||
           reconciliation.phase === 'complete' ||
           (peerPort !== undefined && scanningFs.fileIdentity === undefined),
+        exactMovesOnly: reconciliation != null && reconciliation.phase !== 'complete',
         reviewMoveSource:
           peerPort && reconciliation?.phase === 'review' && scanningFs.fileIdentity
             ? async (row) => {

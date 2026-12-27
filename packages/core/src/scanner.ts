@@ -123,6 +123,8 @@ export interface ScanOptions extends ScanScheduling {
   verifyPaths?: ReadonlySet<string>
   /** Restored historical absence must not be inferred to authorize a move. */
   pairMoves?: boolean
+  /** Restore review can pair exact bodies without inferring edited renames. */
+  exactMovesOnly?: boolean
   /** During review, pair exact bytes only with a corroborated source. */
   reviewMoveSource?: (row: StateEntry) => Promise<boolean>
   /** The digest, `sha256` by default. Tests count its calls; hosts may cache by inode. */
@@ -385,7 +387,8 @@ async function pairRenames(
   hold: (lost: StateEntry[]) => Promise<ReadonlySet<StateEntry>>,
   sameFile: (lost: StateEntry, found: string) => Promise<boolean>,
   work: ScanWork,
-  reviewMoveSource?: ScanOptions['reviewMoveSource']
+  reviewMoveSource?: ScanOptions['reviewMoveSource'],
+  exactMovesOnly?: boolean
 ): Promise<Map<string, string>> {
   const moves = new Map<string, string>()
   const moved = new Set<string>()
@@ -440,6 +443,7 @@ async function pairRenames(
   const freshOne = leftFresh[0]
   if (
     !reviewMoveSource &&
+    !exactMovesOnly &&
     leftMissing.length === 1 &&
     leftFresh.length === 1 &&
     lostOne &&
@@ -868,7 +872,16 @@ export async function scan(
       fresh,
       (path) => !classified.has(path) && !classifiedTargets.has(path)
     )
-    return pairRenames(unclassified, targets, hashes, hold, sameFile, work, opts.reviewMoveSource)
+    return pairRenames(
+      unclassified,
+      targets,
+      hashes,
+      hold,
+      sameFile,
+      work,
+      opts.reviewMoveSource,
+      opts.exactMovesOnly
+    )
   }
   /** The op of a missing file that is not held. */
   const opOf = ({ fileId, versionId }: StateEntry, to: string | undefined): CommitOp =>

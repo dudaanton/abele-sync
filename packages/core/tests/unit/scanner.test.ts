@@ -827,3 +827,31 @@ describe('scan', () => {
     expect(result.collisions).toEqual([])
   })
 })
+
+it('keeps an unrelated templated note separate during restore review', async () => {
+  const fs = new MemoryFileSystem()
+  const state = new MemoryStateStore()
+  const before = encodeText('Title\nTemplate section\nShared instructions\nAlpha\nBeta\nGamma\n')
+  await state.put({
+    path: 'A.md',
+    wirePath: 'A.md',
+    fileId: 'original',
+    versionId: 'old',
+    sha: await sha256(before),
+    size: before.length,
+    mtime: 1,
+  })
+  await fs.writeAtomic(
+    'B.md',
+    encodeText('Title\nTemplate section\nShared instructions\nDelta\nEcho\nFoxtrot\n'),
+    2
+  )
+  const review = { exactMovesOnly: true, previous: async () => before }
+  const found = await scan(fs, state, ALL, review)
+  expect(found.ops).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ op: 'delete', file_id: 'original' }),
+      expect.objectContaining({ op: 'create', path: 'B.md' }),
+    ])
+  )
+})
