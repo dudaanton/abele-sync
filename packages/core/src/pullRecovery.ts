@@ -1477,7 +1477,7 @@ async function recoverStandalonePullWrites(
             if (
               sameBody ||
               (stage && intent.size !== null && stage.offset < intent.size) ||
-              (await provenUninstalled(fs, intent))
+              (intent.seq !== undefined && (await provenUninstalled(fs, intent)))
             ) {
               // A private download can be complete before the source move starts.
               // Ordinary pull can still conditionally move the exact tracked body.
