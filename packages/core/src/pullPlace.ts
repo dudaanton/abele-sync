@@ -542,6 +542,7 @@ export class PullPlacer {
           }
           continue
         }
+        if (observed.path !== change.path || observed.size !== change.size) continue
         if (observed.ctime === undefined) {
           if (!this.pageEvidenceSupported) {
             this.pageAdoptionUnavailable = true
@@ -560,7 +561,6 @@ export class PullPlacer {
         const needsLookup = !this.pageEvidenceSupported
         this.pageEvidenceSupported = true
         if (needsLookup && (await known()) !== null) continue
-        if (observed.path !== change.path || observed.size !== change.size) continue
         const proof = await pullFingerprintFile(
           disk,
           change.path,
