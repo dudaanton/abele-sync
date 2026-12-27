@@ -782,6 +782,19 @@ export class SyncCycle {
           !reconciliation ||
           reconciliation.phase === 'complete' ||
           (peerPort !== undefined && scanningFs.fileIdentity === undefined),
+        reviewMoveSource:
+          peerPort && reconciliation?.phase === 'review' && scanningFs.fileIdentity
+            ? async (row) => {
+                const proof = await peerPort.lookup({ fileId: row.fileId })
+                return (
+                  proof.status === 'published' &&
+                  proof.observed === null &&
+                  proof.generation === ((await state.getMeta?.(GENERATION_KEY)) ?? null) &&
+                  proof.entry.path === row.path &&
+                  proof.entry.versionId === row.versionId
+                )
+              }
+            : undefined,
       })
     )
     for (const path of seen) {

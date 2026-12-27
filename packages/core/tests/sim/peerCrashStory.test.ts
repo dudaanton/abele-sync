@@ -2565,6 +2565,7 @@ it('retries an incomplete move stage against its exact tracked source', () =>
   recoveryMutationStory(23605, false, false, 0))
 it('distinguishes a recreated arrival from replay using the installation receipt', () =>
   recoveryMutationStory(22133, false, false, 1))
+it('keeps a shared rename intact across delete review', () => recoveryMutationStory(30940))
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',

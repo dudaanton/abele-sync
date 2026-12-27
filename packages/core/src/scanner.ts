@@ -123,6 +123,8 @@ export interface ScanOptions extends ScanScheduling {
   verifyPaths?: ReadonlySet<string>
   /** Restored historical absence must not be inferred to authorize a move. */
   pairMoves?: boolean
+  /** During review, pair exact bytes only with a corroborated source. */
+  reviewMoveSource?: (row: StateEntry) => Promise<boolean>
   /** The digest, `sha256` by default. Tests count its calls; hosts may cache by inode. */
   hash?: (bytes: Uint8Array) => Promise<string>
   log?: (message: string) => void
@@ -382,7 +384,8 @@ async function pairRenames(
   hashes: Map<string, string>,
   hold: (lost: StateEntry[]) => Promise<ReadonlySet<StateEntry>>,
   sameFile: (lost: StateEntry, found: string) => Promise<boolean>,
-  work: ScanWork
+  work: ScanWork,
+  reviewMoveSource?: ScanOptions['reviewMoveSource']
 ): Promise<Map<string, string>> {
   const moves = new Map<string, string>()
   const moved = new Set<string>()
@@ -413,6 +416,7 @@ async function pairRenames(
       const source = entries[0]
       const target = paths?.[0]
       if (entries.length !== 1 || paths?.length !== 1 || !source || target === undefined) continue
+      if (reviewMoveSource && !(await reviewMoveSource(source))) continue
       moves.set(source.wirePath, target)
       moved.add(target)
     }
@@ -435,6 +439,7 @@ async function pairRenames(
   const lostOne = leftMissing[0]
   const freshOne = leftFresh[0]
   if (
+    !reviewMoveSource &&
     leftMissing.length === 1 &&
     leftFresh.length === 1 &&
     lostOne &&
@@ -855,7 +860,7 @@ export async function scan(
   }
   /** Which missing files are here under another name: held, or the source of a move. */
   const pair = async (): Promise<Map<string, string>> => {
-    if (opts.pairMoves === false) {
+    if (opts.pairMoves === false && !opts.reviewMoveSource) {
       await hold(unclassified)
       return new Map()
     }
@@ -863,7 +868,7 @@ export async function scan(
       fresh,
       (path) => !classified.has(path) && !classifiedTargets.has(path)
     )
-    return pairRenames(unclassified, targets, hashes, hold, sameFile, work)
+    return pairRenames(unclassified, targets, hashes, hold, sameFile, work, opts.reviewMoveSource)
   }
   /** The op of a missing file that is not held. */
   const opOf = ({ fileId, versionId }: StateEntry, to: string | undefined): CommitOp =>
