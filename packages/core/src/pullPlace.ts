@@ -96,6 +96,39 @@ export interface PageAdoption {
 
 class PointSettlementDeclined extends Error {}
 
+// Keep retries outside the public method: hosts can hold a non-reentrant
+// path lease until that method returns.
+export async function adoptExistingWithFallback(
+  placer: PullPlacer,
+  state: StateStore,
+  change: ChangeItem,
+  entry: StateEntry | null,
+  newest: boolean,
+  reconciledMissingSource = false,
+  pointSettlement = true,
+  signal?: AbortSignal
+): Promise<boolean | 'held'> {
+  const result = await placer.adoptExisting(
+    change,
+    entry,
+    newest,
+    reconciledMissingSource,
+    pointSettlement
+  )
+  if (result !== 'retry-adoption') return result
+  checkCancellation(signal)
+  const current = await state.byFileId(change.file_id)
+  if (current !== null) return 'held'
+  const ordinary = await placer.adoptExisting(
+    change,
+    current,
+    newest,
+    reconciledMissingSource,
+    false
+  )
+  return ordinary === 'retry-adoption' ? 'held' : ordinary
+}
+
 export class PullPlacer {
   private readonly budget: TransferBudget
   /** Shas the server answered with bytes that do not hash to them; nothing of theirs is written. */
@@ -739,7 +772,15 @@ export class PullPlacer {
     newest = false,
     reconciledMissingSource = false,
     pointSettlement = true
-  ): Promise<boolean | 'held'> {
+  ): Promise<boolean | 'held' | 'retry-adoption'> {
+    const directoryImage =
+      pointSettlement &&
+      newest &&
+      entry === null &&
+      change.op === 'create' &&
+      this.state[POINT_SETTLEMENT]
+        ? ((await this.state.getMeta?.(DIRECTORY_STATE_KEY)) ?? null)
+        : undefined
     if (await this.refusal(change, entry)) return 'held'
     if (change.op === 'delete' || change.sha === null) return false
     // Current-head recovery may already have preserved the recreated source.
@@ -871,14 +912,13 @@ export class PullPlacer {
           change.prev_path === null &&
           this.sequenceKnown &&
           Number.isSafeInteger(change.seq) &&
-          change.seq > 0
+          change.seq > 0,
+        undefined,
+        directoryImage
       )
     } catch (error) {
       if (!(error instanceof PointSettlementDeclined)) throw error
-      checkCancellation(this.opts.signal)
-      const current = await this.state.byFileId(change.file_id)
-      if (current !== null) return 'held'
-      return this.adoptExisting(change, current, newest, reconciledMissingSource, false)
+      return 'retry-adoption'
     }
   }
 
@@ -2382,7 +2422,8 @@ export class PullPlacer {
     verifiedObservation: FileInfo | null = null,
     underTurn = false,
     allowPoint = false,
-    turnGeneration?: string | null
+    turnGeneration?: string | null,
+    directoryImage?: string | null
   ): Promise<boolean> {
     if (!underTurn) {
       const peers = this.opts.peerPublications
@@ -2421,7 +2462,8 @@ export class PullPlacer {
             verifiedObservation,
             true,
             allowPoint,
-            generation
+            generation,
+            directoryImage
           )
         }, this.opts.signal)
         if (recorded) await this.notifyInstalled(change, from)
@@ -2535,14 +2577,18 @@ export class PullPlacer {
             pullWriteKey(change.file_id),
             pullHistoryKey(change.file_id),
             DEFERRED_KEY,
-            DIRECTORY_STATE_KEY,
             SETTLEMENT_INDEX_ROOT,
             'held-restore-paths',
             ...(extra?.absentMetadata ?? []),
           ],
-          metadata: [GENERATION_KEY, ...(extra?.metadata ?? [])],
+          metadata: [GENERATION_KEY, DIRECTORY_STATE_KEY, ...(extra?.metadata ?? [])],
         },
         async (tx) => {
+          if (
+            ((await tx.getMeta?.(DIRECTORY_STATE_KEY)) ?? null) !== directoryImage ||
+            (await hasStoredDirectoryRefusals(tx))
+          )
+            throw new PointSettlementDeclined()
           if (turnGeneration !== undefined && (await generationOf(tx)) !== turnGeneration)
             throw new PointSettlementDeclined()
           await commitScopedSettlement(

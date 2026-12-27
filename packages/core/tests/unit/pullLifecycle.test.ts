@@ -2,7 +2,7 @@ import { DurableStateStore } from '../sim/durableState.js'
 import { EngineError } from '../../src/errors.js'
 import { fileErrors, FileRetries } from '../../src/fileRetry.js'
 import { pullHistoryKey } from '../../src/pullHistory.js'
-import { PullPlacer } from '../../src/pullPlace.js'
+import { PullPlacer, adoptExistingWithFallback } from '../../src/pullPlace.js'
 import { retentionSnapshot } from '../../src/removalRetention.js'
 import { expect, it } from 'vitest'
 import { GENERATION_KEY, reconcileGeneration } from '../../src/restoreGeneration.js'
@@ -18,7 +18,12 @@ import {
 import { peerEffectQueue } from '../../src/peerEffectQueue.js'
 import type { ChangeItem } from '@abele/sync-protocol'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
-import { MemoryStateStore, POINT_SETTLEMENT, type StateStore } from '../../src/state.js'
+import {
+  MemoryStateStore,
+  POINT_SETTLEMENT,
+  type PointSettlementPlan,
+  type StateStore,
+} from '../../src/state.js'
 import { ExpectedWrites } from '../../src/echo.js'
 import { applyStaged, pull } from '../../src/puller.js'
 import { sha256 } from '../../src/hash.js'
@@ -1857,7 +1862,7 @@ it('re-proves equal content after an aborted point snapshot and suppresses its n
     },
     sha256
   )
-  expect(await placer.adoptExisting(change, null, true)).toBe(false)
+  expect(await adoptExistingWithFallback(placer, f.state, change, null, true)).toBe(false)
   expect(notices).toBe(0)
   expect(await f.state.byFileId(change.file_id)).toBeNull()
   expect(await f.fs.read(change.path)).toEqual(new Uint8Array([9]))
@@ -1900,11 +1905,82 @@ it.each(['peer claim changes', 'cancelled publication'] as const)(
       },
       sha256
     )
-    const settlement = placer.adoptExisting(change, null, true)
+    const settlement = adoptExistingWithFallback(placer, state, change, null, true)
     if (event === 'cancelled publication') await expect(settlement).rejects.toThrow()
     else expect(await settlement).toBe('held')
     expect(await state.byFileId(change.file_id)).toBeNull()
     expect(await state.getMeta(publication)).toBeNull()
     expect(await state.getCursor()).toBe(0)
+  }
+)
+
+it.each(['directory document', 'concurrent writer'] as const)(
+  'settles a plain equal file through a non-reentrant placement lease with %s',
+  async (event) => {
+    const f = await fixture()
+    const state = new MemoryStateStore(true)
+    const change = { ...f.change, op: 'create' as const }
+    await f.fs.writeAtomic(change.path, f.bytes, 1)
+    if (event === 'directory document')
+      await state.setMeta('v2-directories', '{"directories":[],"removals":[]}')
+    const point = state[POINT_SETTLEMENT]!
+    const flushes: boolean[] = []
+    const leased = new Set<string>()
+    const waiting = new Set<string>()
+    const adopt = PullPlacer.prototype.adoptExisting
+    PullPlacer.prototype.adoptExisting = async function (...args) {
+      const path = args[0].path
+      if (leased.has(path)) {
+        waiting.add(path)
+        throw new Error('placement waited on its own lease')
+      }
+      leased.add(path)
+      try {
+        return await adopt.apply(this, args)
+      } finally {
+        leased.delete(path)
+      }
+    }
+    Object.defineProperty(state, POINT_SETTLEMENT, {
+      value: async (plan: PointSettlementPlan, publish: (tx: StateStore) => Promise<unknown>) => {
+        const result = await point(plan, async (tx) => {
+          const value = await publish(tx)
+          if (event === 'concurrent writer') await state.setMeta('unrelated', 'new')
+          return value
+        })
+        flushes.push(result.committed)
+        return result
+      },
+    })
+    let notices = 0
+    let transfers = 0
+    Object.assign(f.client, {
+      changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+      state: async () => ({ head_seq: 2 }),
+      manifest: async () => ({ items: [change], next: null, head_seq: 2 }),
+      getBlob: async () => {
+        transfers++
+        return f.bytes
+      },
+    })
+    try {
+      await pull(f.client, f.fs, state, {
+        expected: new ExpectedWrites(),
+        dirty: new Set(),
+        filter: { excluded: () => false },
+        onApplied: async () => {
+          if ((await state.byFileId(change.file_id))?.versionId === change.version_id) notices++
+        },
+      })
+    } finally {
+      PullPlacer.prototype.adoptExisting = adopt
+    }
+    expect(flushes).toEqual([event === 'directory document'])
+    expect({ notices, transfers, active: leased.size, waiting: waiting.size }).toEqual({
+      notices: 1,
+      transfers: 0,
+      active: 0,
+      waiting: 0,
+    })
   }
 )

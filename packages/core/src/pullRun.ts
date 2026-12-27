@@ -68,7 +68,12 @@ import { deferredSource, readStaged, stageFrom, touchesDeferred, type Staged } f
 import type { FileSystem } from './fs.js'
 import { changedUnderRead, freshFingerprintFile, proveAgain } from './fs.js'
 import { sha256 } from './hash.js'
-import { PullPlacer, type PageAdoption, bindRemovalCohort } from './pullPlace.js'
+import {
+  PullPlacer,
+  adoptExistingWithFallback,
+  type PageAdoption,
+  bindRemovalCohort,
+} from './pullPlace.js'
 import type { PullOptions, PullReport } from './puller.js'
 import { isEngineOwn } from './selective.js'
 import type { StateEntry, StateStore } from './state.js'
@@ -2816,13 +2821,16 @@ export class Puller {
     }
     const adoption =
       !attempt.moveOnly &&
-      (await attempt.placer.adoptExisting(
+      (await adoptExistingWithFallback(
+        attempt.placer,
+        this.state,
         change,
         entry,
         this.latestSnapshot ||
           (entry === null && this.currentHeadPlacement && this.wantsCurrentHead(change.file_id)),
         placeAgain && this.recoveryOwners.has(change.file_id),
-        this.latestSnapshot && !this.currentHeadPlacement && !this.stagedReplay
+        this.latestSnapshot && !this.currentHeadPlacement && !this.stagedReplay,
+        this.opts.signal
       ))
     if (adoption === 'held') {
       // An untracked equal file may be an offline edit. Only the actual head can
