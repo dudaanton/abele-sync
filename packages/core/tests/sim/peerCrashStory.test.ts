@@ -2591,6 +2591,15 @@ it('settles a stopped peer departure after capture recovery at a later manifest 
     /^saved[.]disk[.]conditionalFile#2$/,
     /^saved[.]disk[.]conditionalFile#3$/,
   ]))
+// A refused rename must not silently republish the bytes at the rollback name.
+it.fails(
+  'BUG: replay after a refused local rename publishes the rollback source as a new file',
+  () =>
+    recoveryMutationStory(55235, false, false, undefined, false, [
+      /^saved[.]state[.]setMeta#20$/,
+      /^saved[.]state[.]setMeta#33$/,
+    ])
+)
 if (recoveryMutationSeeds.length)
   it.each(recoveryMutationSeeds)(
     'recovers mixed offline mutations after two crashes (seed %i)',
