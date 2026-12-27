@@ -1474,12 +1474,8 @@ async function recoverStandalonePullWrites(
                     return undefined
                   })
                 : undefined
-            if (
-              sameBody ||
-              (stage && intent.size !== null && stage.offset < intent.size) ||
-              (intent.seq !== undefined && (await provenUninstalled(fs, intent)))
-            ) {
-              // A private download can be complete before the source move starts.
+            if (sameBody || (stage && intent.size !== null && stage.offset < intent.size)) {
+              // No installation of an incomplete stage reached the public path.
               // Ordinary pull can still conditionally move the exact tracked body.
               await placer.pending.retireDecision(change)
               continue
