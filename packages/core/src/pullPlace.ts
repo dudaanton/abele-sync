@@ -371,6 +371,12 @@ export class PullPlacer {
 
   private pageAdoptionUnavailable = false
   private pageEvidenceSupported = false
+  private portablePageInventory?: {
+    inventory: LocalPaths
+    uniqueSpelling: (path: string) => boolean
+    directoryHolds: string | null
+  }
+  private readonly changedPagePaths = new Set<string>()
   private readonly pageFolders = new Map<string, Map<string, Candidate[]> | null>()
   private readonly touchedFolders = new Set<string>()
   private readonly reportedPageChanges = new Set<string>()
@@ -379,12 +385,23 @@ export class PullPlacer {
     const folder = caseKey(this.pageParent(path))
     const changed = caseKey(path)
     this.touchedFolders.add(folder)
+    this.changedPagePaths.add(changed)
     for (const cached of this.pageFolders.keys()) {
       const key = caseKey(cached)
       if (key !== folder && key !== changed && !key.startsWith(changed + '/')) continue
       this.pageFolders.delete(cached)
       this.touchedFolders.add(key)
     }
+  }
+
+  private pageFolderTouched(path: string): boolean {
+    let folder = this.pageParent(path)
+    if (this.touchedFolders.has(caseKey(folder))) return true
+    while (folder) {
+      if (this.changedPagePaths.has(caseKey(folder))) return true
+      folder = this.pageParent(folder)
+    }
+    return false
   }
 
   private pageParent(path: string): string {
@@ -550,7 +567,7 @@ export class PullPlacer {
         if (disk.listChildren) {
           inventory = await LocalPaths.forPage(
             prepared
-              .filter(({ entry }) => !this.touchedFolders.has(caseKey(this.pageParent(entry.path))))
+              .filter(({ entry }) => !this.pageFolderTouched(entry.path))
               .map(({ entry }) => entry.path),
             tx,
             disk.listChildren.bind(disk),
@@ -559,21 +576,31 @@ export class PullPlacer {
             this.opts.signal
           )
         } else {
-          try {
-            inventory = await LocalPaths.read(disk, tx, { signal: this.opts.signal })
-          } catch (error) {
-            if (!unavailable(error)) throw error
-            return false
+          const directoryHolds = (await tx.getMeta?.('normalization-directory-collisions')) ?? null
+          if (!this.portablePageInventory) {
+            try {
+              inventory = await LocalPaths.read(disk, tx, { signal: this.opts.signal })
+            } catch (error) {
+              if (!unavailable(error)) throw error
+              return false
+            }
+            this.portablePageInventory = {
+              inventory,
+              uniqueSpelling: inventory.uniqueSpelling(),
+              directoryHolds,
+            }
           }
+          if (this.portablePageInventory.directoryHolds !== directoryHolds) return false
+          inventory = this.portablePageInventory.inventory
         }
-        const uniqueSpelling = inventory.uniqueSpelling()
+        const uniqueSpelling =
+          this.portablePageInventory?.uniqueSpelling ?? inventory.uniqueSpelling()
         const collisions = await rememberedCollisions(tx)
         for (const member of prepared) {
           const { change, entry, stat, identity } = member
           checkCancellation(this.opts.signal)
-          const folder = this.pageParent(entry.path)
           if (
-            (disk.listChildren && this.touchedFolders.has(caseKey(folder))) ||
+            this.pageFolderTouched(entry.path) ||
             page?.ready?.(change) === false ||
             !uniqueSpelling(entry.path) ||
             collisions.get(entry.path)?.losers.includes(entry.path) ||
@@ -615,11 +642,7 @@ export class PullPlacer {
           settled.push(member)
         }
         await refreshFolders()
-        const proven = disk.listChildren
-          ? settled.filter(
-              ({ entry }) => !this.touchedFolders.has(caseKey(this.pageParent(entry.path)))
-            )
-          : settled
+        const proven = settled.filter(({ entry }) => !this.pageFolderTouched(entry.path))
         for (const { change, entry } of proven) {
           page?.assertClaim()
           checkCancellation(this.opts.signal)
@@ -635,7 +658,8 @@ export class PullPlacer {
     const adopted = peers?.withEffectTurn
       ? await peers.withEffectTurn(settle, this.opts.signal)
       : await settle()
-    if (listed && !disk.listChildren) this.pageAdoptionUnavailable = true
+    if (listed && !disk.listChildren && !this.portablePageInventory)
+      this.pageAdoptionUnavailable = true
     if (adopted)
       for (const { change } of adopted) {
         page?.adopted.add(change.file_id)

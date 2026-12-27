@@ -1408,7 +1408,7 @@ it.each([
     expect(listings).toBe(1)
   } else if (scenario === 'portable budget') {
     expect(await placer.adoptPage(changes.slice(0, 2))).toBe(true)
-    expect(await placer.adoptPage(changes.slice(2))).toBe(false)
+    expect(await placer.adoptPage(changes.slice(2))).toBe(true)
     expect(listings).toBe(1)
   } else {
     expect(await placer.adoptPage(changes)).toBe(false)
