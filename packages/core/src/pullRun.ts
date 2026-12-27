@@ -278,6 +278,7 @@ export class Puller {
   private walking = false
   private followedCheckpoint = false
   private latestSnapshot = false
+  private readonly manifestWrites = new Set<string>()
   private currentHeadPlacement = false
   private validatePreparedHead?: () => Promise<boolean>
   private validatePreparedAuthority?: (fileId: string) => Promise<boolean>
@@ -2214,7 +2215,8 @@ export class Puller {
       unreadable: new Map(),
       assertClaim: this.assertClaim,
       ready: readyForPage,
-      localChanges: this.opts.localChanges,
+      localChanges: async () =>
+        chain(this.manifestWrites, (await this.opts.localChanges?.()) ?? []),
     }
     if (
       this.walking &&
@@ -2528,8 +2530,8 @@ export class Puller {
           if (succeeded) await this.opts.retries?.succeeded(change.path, 'pull')
           if (!(serial && report.applied > 0)) checkCancellation(signal)
           if (this.walking && report.applied > 0) {
-            this.placer.invalidatePageFolder(change.path)
-            if (change.prev_path) this.placer.invalidatePageFolder(change.prev_path)
+            this.manifestWrites.add(change.path)
+            if (change.prev_path) this.manifestWrites.add(change.prev_path)
           }
           this.report.applied += report.applied
           this.report.skipped += report.skipped

@@ -381,7 +381,7 @@ export class PullPlacer {
   private readonly touchedFolders = new Set<string>()
   private readonly reportedPageChanges = new Set<string>()
 
-  invalidatePageFolder(path: string): void {
+  private invalidatePageFolder(path: string): void {
     const folder = caseKey(this.pageParent(path))
     const changed = caseKey(path)
     this.touchedFolders.add(folder)
