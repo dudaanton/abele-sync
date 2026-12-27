@@ -461,7 +461,32 @@ export class PullPlacer {
       }
     }
     await refreshFolders()
+    const unavailable = (error: unknown) => {
+      checkCancellation(this.opts.signal)
+      // A failed enumeration cannot prove absence of a spelling. Leave
+      // those members to ordinary placement, preserving explicit fences.
+      return !(error instanceof EngineError) || error.code === 'io'
+    }
     const disk = fileErrors(this.fs)
+    const portableInventory = async (state: StateStore) => {
+      const directoryHolds = (await state.getMeta?.('normalization-directory-collisions')) ?? null
+      if (!this.portablePageInventory) {
+        try {
+          const inventory = await LocalPaths.read(disk, state, { signal: this.opts.signal })
+          this.portablePageInventory = {
+            inventory,
+            uniqueSpelling: inventory.uniqueSpelling(),
+            directoryHolds,
+          }
+        } catch (error) {
+          if (!unavailable(error)) throw error
+          return null
+        }
+      }
+      return this.portablePageInventory.directoryHolds === directoryHolds
+        ? this.portablePageInventory.inventory
+        : null
+    }
     const names = new Set<string>()
     const ids = new Set<string>()
     const prepared: { change: ChangeItem; entry: StateEntry; stat: FileInfo; identity: string }[] =
@@ -507,15 +532,13 @@ export class PullPlacer {
         const observed = await disk.stat(change.path)
         if (!observed) {
           page?.missing?.add(change.path)
-          if (!disk.listChildren && !this.portablePageInventory) {
-            const directoryHolds =
-              (await this.state.getMeta?.('normalization-directory-collisions')) ?? null
-            const inventory = await LocalPaths.read(disk, this.state, { signal: this.opts.signal })
-            this.portablePageInventory = {
-              inventory,
-              uniqueSpelling: inventory.uniqueSpelling(),
-              directoryHolds,
-            }
+          if (
+            !disk.listChildren &&
+            !this.portablePageInventory &&
+            !(await portableInventory(this.state))
+          ) {
+            this.pageAdoptionUnavailable = true
+            return false
           }
           continue
         }
@@ -606,12 +629,6 @@ export class PullPlacer {
             return false
         }
         const settled: typeof prepared = []
-        const unavailable = (error: unknown) => {
-          checkCancellation(this.opts.signal)
-          // A failed enumeration cannot prove absence of a spelling. Leave
-          // those members to ordinary placement, preserving explicit fences.
-          return !(error instanceof EngineError) || error.code === 'io'
-        }
         listed = true
         await refreshFolders()
         let inventory: LocalPaths
@@ -627,22 +644,9 @@ export class PullPlacer {
             this.opts.signal
           )
         } else {
-          const directoryHolds = (await tx.getMeta?.('normalization-directory-collisions')) ?? null
-          if (!this.portablePageInventory) {
-            try {
-              inventory = await LocalPaths.read(disk, tx, { signal: this.opts.signal })
-            } catch (error) {
-              if (!unavailable(error)) throw error
-              return false
-            }
-            this.portablePageInventory = {
-              inventory,
-              uniqueSpelling: inventory.uniqueSpelling(),
-              directoryHolds,
-            }
-          }
-          if (this.portablePageInventory.directoryHolds !== directoryHolds) return false
-          inventory = this.portablePageInventory.inventory
+          const found = await portableInventory(tx)
+          if (!found) return false
+          inventory = found
         }
         const uniqueSpelling =
           this.portablePageInventory?.uniqueSpelling ?? inventory.uniqueSpelling()
