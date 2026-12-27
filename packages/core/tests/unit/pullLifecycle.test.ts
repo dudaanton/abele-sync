@@ -1320,3 +1320,103 @@ it.each(['errno', 'io'] as const)(
     expect(await f.state.byFileId('2')).toMatchObject({ versionId: f.change.version_id })
   }
 )
+
+it.each([
+  'no ctime',
+  'no identity',
+  'empty',
+  'unrelated directory',
+  'incomplete portable',
+  'portable budget',
+] as const)('bounds manifest adoption evidence for %s', async (scenario) => {
+  const f = await fixture()
+  const changes = ['a.bin', 'b.bin', 'sealed/c.bin', 'd.bin'].map((path, index): ChangeItem => ({
+    ...f.change,
+    op: 'create',
+    path,
+    file_id: String(index),
+  }))
+  if (scenario !== 'empty')
+    for (const change of changes) await f.fs.writeAtomic(change.path, f.bytes, 1)
+  const stat = f.fs.stat.bind(f.fs)
+  const identity = f.fs.fileIdentity!.bind(f.fs)
+  let stats = 0,
+    identities = 0,
+    rows = 0,
+    listings = 0,
+    directories = 0
+  const byId = f.state.byFileId.bind(f.state)
+  f.state.byFileId = (id) => {
+    rows++
+    return byId(id)
+  }
+  f.fs.stat = async (path) => {
+    stats++
+    const info = await stat(path)
+    return info && { ...info, ctime: scenario === 'no ctime' ? undefined : 1 }
+  }
+  f.fs.fileIdentity = async (path) => {
+    identities++
+    return scenario === 'no identity' ? null : identity(path)
+  }
+  const list = f.fs.list.bind(f.fs)
+  f.fs.list = () => {
+    listings++
+    if (scenario === 'unrelated directory')
+      throw Object.assign(new Error('unreadable directory'), { code: 'EACCES' })
+    if (scenario === 'incomplete portable')
+      return (async function* () {
+        for await (const file of list()) {
+          yield file
+          break
+        }
+        throw Object.assign(new Error('incomplete inventory'), { code: 'EACCES' })
+      })()
+    return list()
+  }
+  if (scenario === 'unrelated directory')
+    f.fs.listChildren = async (parent) => {
+      directories++
+      if (parent) throw Object.assign(new Error('unreadable directory'), { code: 'EACCES' })
+      return [
+        { path: 'sealed', kind: 'directory' },
+        ...changes
+          .filter(({ path }) => !path.includes('/'))
+          .map(({ path }) => ({ path, kind: 'file' as const })),
+      ]
+    }
+  const placer = new PullPlacer(
+    f.client,
+    f.fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  if (scenario === 'unrelated directory') {
+    expect(await placer.adoptPage(changes)).toBe(true)
+    expect(await byId('0')).not.toBeNull()
+    expect(await byId('2')).toBeNull()
+    expect({ listings, directories }).toEqual({ listings: 0, directories: 2 })
+  } else if (scenario === 'incomplete portable') {
+    expect(await placer.adoptPage(changes)).toBe(false)
+    expect(await byId('0')).toBeNull()
+    expect(await placer.adoptPage(changes)).toBe(false)
+    expect(listings).toBe(1)
+  } else if (scenario === 'portable budget') {
+    expect(await placer.adoptPage(changes.slice(0, 2))).toBe(true)
+    expect(await placer.adoptPage(changes.slice(2))).toBe(false)
+    expect(listings).toBe(1)
+  } else {
+    expect(await placer.adoptPage(changes)).toBe(false)
+    expect({ stats, rows, identities, listings }).toEqual({
+      stats: 1,
+      rows: 1,
+      identities: scenario === 'no identity' ? 1 : 0,
+      listings: 0,
+    })
+  }
+})

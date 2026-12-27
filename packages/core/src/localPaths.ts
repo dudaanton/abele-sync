@@ -250,6 +250,47 @@ export class LocalPaths {
     const matches = this.directoryIdentities.get(JSON.stringify([caseKey(path), identity]))
     return matches?.size === 1 ? matches.values().next().value : undefined
   }
+  /** Inspect only the parents needed by this page. A failed parent cannot
+   * prove any of its children for settlement. */
+  static async forPage(
+    paths: readonly string[],
+    state: StateStore,
+    children: (parent: string) => Promise<Candidate[]>,
+    unavailable: (error: unknown) => boolean,
+    signal?: AbortSignal
+  ): Promise<LocalPaths> {
+    const result = new LocalPaths()
+    const work = new ScanWork({ ...scanScheduling(state), signal })
+    const parents = new Set([''])
+    for (const path of paths)
+      for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1))
+        parents.add(path.slice(0, end))
+    for (const parent of parents) {
+      checkCancellation(signal)
+      if (
+        parent &&
+        !result.entries
+          .get(parent.normalize('NFC'))
+          ?.some((entry) => entry.kind === 'directory' && entry.path === parent)
+      )
+        continue
+      let entries: Candidate[]
+      try {
+        entries = await children(parent)
+      } catch (error) {
+        if (!unavailable(error)) throw error
+        continue
+      }
+      for (const entry of entries) {
+        const checkpoint = work.step()
+        if (checkpoint) await checkpoint
+        result.add(entry)
+      }
+    }
+    await result.loadDirectoryHolds(state, { signal })
+    return result
+  }
+
   static async read(
     fs: FileSystem,
     state?: StateStore,

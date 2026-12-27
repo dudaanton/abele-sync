@@ -368,11 +368,17 @@ export class PullPlacer {
     )
   }
 
+  // The host exposes no directory revision that could keep an old spelling
+  // proof fresh. Spend one inventory per pull and use ordinary placement later.
+  private inspectedPageInventory = false
+
   /** Settle a plain manifest page without granting authority to write the disk. */
   async adoptPage(changes: readonly ChangeItem[], page?: PageAdoption): Promise<boolean> {
     const peers = this.opts.peerPublications
     if (
       changes.length < 2 ||
+      !this.fs.fileIdentity ||
+      this.inspectedPageInventory ||
       !this.sequenceKnown ||
       !this.state.transactionScoped ||
       !this.state.getMeta ||
@@ -398,6 +404,7 @@ export class PullPlacer {
     const prepared: { change: ChangeItem; entry: StateEntry; stat: FileInfo; identity: string }[] =
       []
     const generation = await generationOf(this.state)
+    let supported = false
     for (const change of changes) {
       checkCancellation(this.opts.signal)
       if (
@@ -421,15 +428,17 @@ export class PullPlacer {
       let identity: string
       try {
         const observed = await disk.stat(change.path)
-        if (
-          !observed ||
-          observed.path !== change.path ||
-          observed.size !== change.size ||
-          observed.ctime === undefined
-        )
+        if (!observed || observed.ctime === undefined) {
+          if (!supported) return false
           continue
+        }
         const object = await disk.fileIdentity?.(change.path)
-        if (object == null) continue
+        if (object == null) {
+          if (!supported) return false
+          continue
+        }
+        supported = true
+        if (observed.path !== change.path || observed.size !== change.size) continue
         const proof = await pullFingerprintFile(
           disk,
           change.path,
@@ -467,6 +476,7 @@ export class PullPlacer {
       { fileId: change.file_id },
       { path: change.path },
     ])
+    let listed = false
     const settle = async () =>
       transact(this.state, async (tx) => {
         page?.assertClaim()
@@ -497,7 +507,34 @@ export class PullPlacer {
             return false
         }
         const settled: typeof prepared = []
-        const inventory = await LocalPaths.read(disk, tx, { signal: this.opts.signal })
+        const unavailable = (error: unknown) => {
+          checkCancellation(this.opts.signal)
+          return (
+            isFileFailure(error) ||
+            (error instanceof EngineError && error.code === 'io') ||
+            ['EACCES', 'EPERM', 'EIO', 'ENOENT', 'ENOTDIR'].includes(
+              (error as { code?: string } | null)?.code ?? ''
+            )
+          )
+        }
+        listed = true
+        let inventory: LocalPaths
+        if (disk.listChildren) {
+          inventory = await LocalPaths.forPage(
+            prepared.map(({ entry }) => entry.path),
+            tx,
+            disk.listChildren.bind(disk),
+            unavailable,
+            this.opts.signal
+          )
+        } else {
+          try {
+            inventory = await LocalPaths.read(disk, tx, { signal: this.opts.signal })
+          } catch (error) {
+            if (!unavailable(error)) throw error
+            return false
+          }
+        }
         const uniqueSpelling = inventory.uniqueSpelling()
         const collisions = await rememberedCollisions(tx)
         for (const member of prepared) {
@@ -556,6 +593,7 @@ export class PullPlacer {
     const adopted = peers?.withEffectTurn
       ? await peers.withEffectTurn(settle, this.opts.signal)
       : await settle()
+    if (listed) this.inspectedPageInventory = true
     if (adopted)
       for (const { change } of adopted) {
         page?.adopted.add(change.file_id)
