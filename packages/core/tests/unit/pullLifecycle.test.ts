@@ -1415,9 +1415,9 @@ it.each([
     expect(await placer.adoptPage(changes.slice(2))).toBe(false)
     expect({ stats, rows, identities, listings }).toEqual({
       stats: 1,
-      rows: 1,
+      rows: 0,
       identities: scenario === 'no identity' ? 1 : 0,
-      listings: 0,
+      listings: scenario === 'empty' ? 1 : 0,
     })
   }
 })
@@ -1474,6 +1474,12 @@ it('adopts 2048 files in 16 folders across manifest pages with one listing per f
   expect(listings.size).toBe(17)
   expect([...listings.values()]).toEqual(Array(17).fill(1))
   expect(await f.state.byFileId('2047')).not.toBeNull()
+  const read = f.fs.read.bind(f.fs)
+  let touchedReads = 0
+  f.fs.read = (path) => {
+    if (path === later[0]!.path) touchedReads++
+    return read(path)
+  }
   expect(
     await placer.adoptPage(later.slice(0, 2), {
       adopted: new Set(),
@@ -1483,6 +1489,7 @@ it('adopts 2048 files in 16 folders across manifest pages with one listing per f
     })
   ).toBe(true)
   expect(await f.state.byFileId('later-0')).toBeNull()
+  expect(touchedReads).toBe(0)
   expect(await f.state.byFileId('later-1')).not.toBeNull()
 
   const identify = f.fs.fileIdentity!.bind(f.fs)
@@ -1495,4 +1502,83 @@ it('adopts 2048 files in 16 folders across manifest pages with one listing per f
   expect(await f.state.byFileId('later-2')).toBeNull()
   expect(await f.state.byFileId('later-3')).not.toBeNull()
   expect([...listings.values()]).toEqual(Array(17).fill(1))
+})
+
+it('batches a mostly filled 2048-file manifest without rereading its existing bodies', async () => {
+  const f = await fixture()
+  const downloaded: string[] = []
+  const data = new Map<string, Uint8Array>()
+  const existing = new Set<string>()
+  const reads = new Map<string, number>()
+  const changes: ChangeItem[] = []
+  for (let index = 0; index < 2048; index++) {
+    const bytes = new TextEncoder().encode(String(index))
+    const sha = await sha256(bytes)
+    const path = `filled/${index}.bin`
+    data.set(sha, bytes)
+    changes.push({
+      ...f.change,
+      path,
+      sha,
+      seq: index + 1,
+      size: bytes.length,
+      file_id: String(index),
+      op: 'create',
+    })
+    if (index % 10 !== 0) {
+      await f.fs.writeAtomic(path, bytes, 1)
+      existing.add(path)
+    }
+  }
+  const stat = f.fs.stat.bind(f.fs)
+  f.fs.stat = async (path) => {
+    const info = await stat(path)
+    return info && { ...info, ctime: 1 }
+  }
+  const read = f.fs.read.bind(f.fs)
+  f.fs.read = async (path) => {
+    reads.set(path, (reads.get(path) ?? 0) + 1)
+    return read(path)
+  }
+  const transaction = f.state.transaction.bind(f.state)
+  const batches: number[] = []
+  f.state.transaction = (work) =>
+    transaction(async (tx) => {
+      let count = 0
+      const put = tx.put.bind(tx)
+      tx.put = async (entry) => {
+        count++
+        await put(entry)
+      }
+      const result = await work(tx)
+      if (count > 1) batches.push(count)
+      return result
+    })
+  Object.assign(f.client, {
+    changes: async () => ({ items: [], next_since: 2048, head_seq: 2048 }),
+    state: async () => ({ head_seq: 2048 }),
+    manifest: async (cursor: string | null) => {
+      const start = Number(cursor ?? 0)
+      return {
+        items: changes.slice(start, start + 256),
+        next: start + 256 < 2048 ? String(start + 256) : null,
+        head_seq: 2048,
+      }
+    },
+    getBlob: async (sha: string) => {
+      downloaded.push(sha)
+      return data.get(sha)!
+    },
+  })
+  await pull(f.client, f.fs, f.state, {
+    expected: new ExpectedWrites(),
+    dirty: new Set(),
+    filter: { excluded: () => false },
+  })
+  expect(downloaded).toHaveLength(changes.length - existing.size)
+  expect(new Set(downloaded).size).toBe(downloaded.length)
+  expect(batches).toHaveLength(8)
+  expect(batches.reduce((total, count) => total + count, 0)).toBe(existing.size)
+  for (const path of existing) expect(reads.get(path), path).toBe(1)
+  expect(await f.state.getCursor()).toBe(2048)
 })

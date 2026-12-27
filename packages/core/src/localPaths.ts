@@ -145,6 +145,14 @@ export class LocalPaths {
       return (inventory ??= LocalPaths.read(fs, state))
     }
   }
+  private spellings?: Map<string, string | null>
+
+  recordInstalledFile(path: string): void {
+    for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1))
+      this.add({ path: path.slice(0, end), kind: 'directory' })
+    this.add({ path, kind: 'file' })
+  }
+
   private add(entry: Candidate) {
     const key = entry.path.normalize('NFC')
     const candidates = this.entries.get(key) ?? []
@@ -158,6 +166,14 @@ export class LocalPaths {
       existing.identity ??= entry.identity
     } else candidates.push(entry)
     this.entries.set(key, candidates)
+    if (this.spellings) {
+      const folded = caseKey(entry.path)
+      const previous = this.spellings.get(folded)
+      this.spellings.set(
+        folded,
+        previous === undefined || previous === entry.path ? entry.path : null
+      )
+    }
     if (candidates.length > 1 && candidates.some((candidate) => candidate.kind === 'directory'))
       this.blockedPrefixes.add(key)
     if (entry.kind === 'directory' && entry.identity) {
@@ -443,6 +459,7 @@ export class LocalPaths {
         spellings.set(key, previous === undefined || previous === path ? path : null)
       }
     }
+    this.spellings = spellings
     return (path) => {
       for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1)) {
         const prefix = path.slice(0, end)

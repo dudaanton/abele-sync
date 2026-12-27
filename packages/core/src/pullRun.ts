@@ -2213,6 +2213,7 @@ export class Puller {
     const adoption: PageAdoption = {
       adopted: new Set(),
       unreadable: new Map(),
+      missing: new Set(),
       assertClaim: this.assertClaim,
       ready: readyForPage,
       localChanges: async () =>
@@ -2463,7 +2464,9 @@ export class Puller {
         : downloads(change)
     for (const run of runsWithin(taking, retainedBytes, budget)) {
       checkCancellation(this.opts.signal)
-      const fetched = moveOnly ? new Map<string, Uint8Array>() : await this.prefetch(run, local)
+      const fetched = moveOnly
+        ? new Map<string, Uint8Array>()
+        : await this.prefetch(run, local, adoption?.missing)
       const footprints =
         (this.opts.placementConcurrency ?? 1) === 1
           ? new Map(run.map((change) => [change, { paths: [], identities: [], exclusive: true }]))
@@ -2529,7 +2532,7 @@ export class Puller {
           await settle(serial && report.applied > 0)
           if (succeeded) await this.opts.retries?.succeeded(change.path, 'pull')
           if (!(serial && report.applied > 0)) checkCancellation(signal)
-          if (this.walking && report.applied > 0) {
+          if (this.walking && report.applied > 0 && change.op !== 'create') {
             this.manifestWrites.add(change.path)
             if (change.prev_path) this.manifestWrites.add(change.prev_path)
           }
@@ -3203,7 +3206,8 @@ export class Puller {
    */
   private async prefetch(
     changes: ChangeItem[],
-    local: Map<string, StateEntry>
+    local: Map<string, StateEntry>,
+    missing?: ReadonlySet<string>
   ): Promise<Map<string, Uint8Array>> {
     const wanted = new Map<string, ChangeItem>()
     const seen = new Set<string>()
@@ -3245,7 +3249,7 @@ export class Puller {
             continue
           throw error
         }
-        if ((await this.fs.stat(target)) !== null) {
+        if (!missing?.has(target) && (await this.fs.stat(target)) !== null) {
           if ((await pathOccupant(this.fs, this.state, target, change.file_id)) === null) continue
           if (await this.placer.matchesTarget(change, entry)) continue
         }

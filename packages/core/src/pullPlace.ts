@@ -87,6 +87,7 @@ interface RecoveryPlacement {
 export interface PageAdoption {
   adopted: Set<string>
   unreadable: Map<string, FileOperationError>
+  missing?: Set<string>
   assertClaim: () => void
   ready?: (change: ChangeItem) => boolean
   localChanges?: () => Promise<Iterable<string>>
@@ -128,7 +129,7 @@ export class PullPlacer {
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly sequenceKnown = true,
     private readonly settlement: () => Promise<void> = async () => {},
-    shared?: PullPlacer,
+    private readonly shared?: PullPlacer,
     private readonly drainCompletedSerial = true
   ) {
     if (shared) removalCohorts.set(this, () => removalCohorts.get(shared)?.())
@@ -381,6 +382,24 @@ export class PullPlacer {
   private readonly touchedFolders = new Set<string>()
   private readonly reportedPageChanges = new Set<string>()
 
+  private rememberPageInstallation(path: string): void {
+    if (!this.portablePageInventory && this.pageFolders.size === 0) return
+    let parent = ''
+    for (const part of path.split('/')) {
+      const name = parent ? parent + '/' + part : part
+      const folder = this.pageFolders.get(parent)
+      if (folder) {
+        const key = caseKey(name)
+        const entries = folder.get(key) ?? []
+        const kind = name === path ? 'file' : 'directory'
+        if (!entries.some((entry) => entry.path === name && entry.kind === kind))
+          folder.set(key, [...entries, { path: name, kind }])
+      }
+      parent = name
+    }
+    this.portablePageInventory?.inventory.recordInstalledFile(path)
+  }
+
   private invalidatePageFolder(path: string): void {
     const folder = caseKey(this.pageParent(path))
     const changed = caseKey(path)
@@ -434,6 +453,14 @@ export class PullPlacer {
       page?.unreadable.set(change.file_id, new FileOperationError(change.path, error))
       return true
     }
+    const refreshFolders = async () => {
+      for (const path of (await page?.localChanges?.()) ?? []) {
+        if (this.reportedPageChanges.has(path)) continue
+        this.reportedPageChanges.add(path)
+        this.invalidatePageFolder(path)
+      }
+    }
+    await refreshFolders()
     const disk = fileErrors(this.fs)
     const names = new Set<string>()
     const ids = new Set<string>()
@@ -457,13 +484,42 @@ export class PullPlacer {
         return false
       names.add(caseKey(change.path))
       ids.add(change.file_id)
-      if ((await this.state.byFileId(change.file_id)) !== null || this.opts.dirty.has(change.path))
+      if (this.opts.dirty.has(change.path) || this.pageFolderTouched(change.path)) continue
+      const known = () => this.state.byFileId(change.file_id)
+      if (this.pageEvidenceSupported && (await known()) !== null) continue
+      const folder = this.pageFolders.get(this.pageParent(change.path))
+      if (folder === null) continue
+      if (folder) {
+        const bucket = folder.get(caseKey(change.path))
+        if (bucket?.length !== 1 || bucket[0]!.kind !== 'file' || bucket[0]!.path !== change.path)
+          continue
+      }
+      if (this.portablePageInventory && !this.portablePageInventory.uniqueSpelling(change.path))
         continue
       let stat: FileInfo
       let identity: string
       try {
+        if (
+          this.portablePageInventory &&
+          !this.portablePageInventory.inventory.hasPhysicalFile(change.path, change.path)
+        )
+          continue
         const observed = await disk.stat(change.path)
-        if (!observed || observed.ctime === undefined) {
+        if (!observed) {
+          page?.missing?.add(change.path)
+          if (!disk.listChildren && !this.portablePageInventory) {
+            const directoryHolds =
+              (await this.state.getMeta?.('normalization-directory-collisions')) ?? null
+            const inventory = await LocalPaths.read(disk, this.state, { signal: this.opts.signal })
+            this.portablePageInventory = {
+              inventory,
+              uniqueSpelling: inventory.uniqueSpelling(),
+              directoryHolds,
+            }
+          }
+          continue
+        }
+        if (observed.ctime === undefined) {
           if (!this.pageEvidenceSupported) {
             this.pageAdoptionUnavailable = true
             return false
@@ -478,7 +534,9 @@ export class PullPlacer {
           }
           continue
         }
+        const needsLookup = !this.pageEvidenceSupported
         this.pageEvidenceSupported = true
+        if (needsLookup && (await known()) !== null) continue
         if (observed.path !== change.path || observed.size !== change.size) continue
         const proof = await pullFingerprintFile(
           disk,
@@ -555,13 +613,6 @@ export class PullPlacer {
           return !(error instanceof EngineError) || error.code === 'io'
         }
         listed = true
-        const refreshFolders = async () => {
-          for (const path of (await page?.localChanges?.()) ?? []) {
-            if (this.reportedPageChanges.has(path)) continue
-            this.reportedPageChanges.add(path)
-            this.invalidatePageFolder(path)
-          }
-        }
         await refreshFolders()
         let inventory: LocalPaths
         if (disk.listChildren) {
@@ -2412,6 +2463,9 @@ export class PullPlacer {
       }
     )
     if (!recorded) return false
+    const pageOwner = this.shared ?? this
+    if (from !== null) pageOwner.invalidatePageFolder(from)
+    if (change.op === 'create') pageOwner.rememberPageInstallation(target)
     if (stageId !== undefined || receiptId !== undefined)
       await this.pending.settled(change, async (id) => {
         if (liveStage?.id === id) await liveStage.discard()
