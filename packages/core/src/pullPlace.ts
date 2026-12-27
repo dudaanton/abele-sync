@@ -370,7 +370,8 @@ export class PullPlacer {
 
   // The host exposes no directory revision that could keep an old spelling
   // proof fresh. Spend one inventory per pull and use ordinary placement later.
-  private inspectedPageInventory = false
+  // An unsupported first probe also ends batch preflight for this pull.
+  private pageAdoptionUnavailable = false
 
   /** Settle a plain manifest page without granting authority to write the disk. */
   async adoptPage(changes: readonly ChangeItem[], page?: PageAdoption): Promise<boolean> {
@@ -378,7 +379,7 @@ export class PullPlacer {
     if (
       changes.length < 2 ||
       !this.fs.fileIdentity ||
-      this.inspectedPageInventory ||
+      this.pageAdoptionUnavailable ||
       !this.sequenceKnown ||
       !this.state.transactionScoped ||
       !this.state.getMeta ||
@@ -429,12 +430,18 @@ export class PullPlacer {
       try {
         const observed = await disk.stat(change.path)
         if (!observed || observed.ctime === undefined) {
-          if (!supported) return false
+          if (!supported) {
+            this.pageAdoptionUnavailable = true
+            return false
+          }
           continue
         }
         const object = await disk.fileIdentity?.(change.path)
         if (object == null) {
-          if (!supported) return false
+          if (!supported) {
+            this.pageAdoptionUnavailable = true
+            return false
+          }
           continue
         }
         supported = true
@@ -509,13 +516,9 @@ export class PullPlacer {
         const settled: typeof prepared = []
         const unavailable = (error: unknown) => {
           checkCancellation(this.opts.signal)
-          return (
-            isFileFailure(error) ||
-            (error instanceof EngineError && error.code === 'io') ||
-            ['EACCES', 'EPERM', 'EIO', 'ENOENT', 'ENOTDIR'].includes(
-              (error as { code?: string } | null)?.code ?? ''
-            )
-          )
+          // A failed enumeration cannot prove absence of a spelling. Leave
+          // those members to ordinary placement, preserving explicit fences.
+          return !(error instanceof EngineError) || error.code === 'io'
         }
         listed = true
         let inventory: LocalPaths
@@ -593,7 +596,7 @@ export class PullPlacer {
     const adopted = peers?.withEffectTurn
       ? await peers.withEffectTurn(settle, this.opts.signal)
       : await settle()
-    if (listed) this.inspectedPageInventory = true
+    if (listed) this.pageAdoptionUnavailable = true
     if (adopted)
       for (const { change } of adopted) {
         page?.adopted.add(change.file_id)

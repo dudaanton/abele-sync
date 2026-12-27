@@ -1377,7 +1377,7 @@ it.each([
   if (scenario === 'unrelated directory')
     f.fs.listChildren = async (parent) => {
       directories++
-      if (parent) throw Object.assign(new Error('unreadable directory'), { code: 'EACCES' })
+      if (parent) throw new Error('unreadable directory')
       return [
         { path: 'sealed', kind: 'directory' },
         ...changes
@@ -1412,6 +1412,7 @@ it.each([
     expect(listings).toBe(1)
   } else {
     expect(await placer.adoptPage(changes)).toBe(false)
+    expect(await placer.adoptPage(changes.slice(2))).toBe(false)
     expect({ stats, rows, identities, listings }).toEqual({
       stats: 1,
       rows: 1,
