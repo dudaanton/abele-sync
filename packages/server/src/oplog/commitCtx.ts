@@ -45,7 +45,7 @@ export interface Ctx {
   conflictVisible?: (fileId: string, versionId: string) => Promise<boolean>
   restoreDestination?: (wanted: string) => Promise<string>
   /** Consume only the committing token's entitlement, never another token's upload. */
-  consumeUpload?: (sha: string) => Promise<void>
+  consumeUpload?: (sha: string, versionId: string) => Promise<void>
 }
 
 /** `HeadState` plus the head version's seq, which the results that write nothing report. */

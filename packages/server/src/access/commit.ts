@@ -190,6 +190,7 @@ export async function commitWithToken(
   let commitBase = 0
   let stableRoot: StableRootScope | undefined
   let operationRoot: StableRootScope | undefined
+  const consumedUploads = new Set<string>()
   const directoryDeletes = new Map<string, string>()
   let keyed: KeyedRun | undefined
   if (idempotencyKey !== undefined) {
@@ -254,13 +255,14 @@ export async function commitWithToken(
             )
               stableRoot = { scope, path: resolved.path }
           }
-          ctx.consumeUpload = async (sha) => {
+          ctx.consumeUpload = async (sha, versionId) => {
             await ctx.trx
               .deleteFrom('blob_uploads')
               .where('vault_id', '=', ctx.vaultId)
               .where('device_id', '=', principal.token.id)
               .where('sha', '=', sha)
               .execute()
+            consumedUploads.add(versionId)
           }
           ctx.conflictVisible = async (fileId, versionId) =>
             Boolean(await member(ctx.trx, principal.scope.id, fileId)) &&
@@ -289,6 +291,7 @@ export async function commitWithToken(
         },
         authorize: async (ctx, op) => {
           directoryDeletes.clear()
+          consumedUploads.clear()
           operationRoot = op.op === 'create' || op.op === 'modify' ? stableRoot : undefined
           await authorizeOp(ctx, deps, principal, op, publication, operationRoot)
           if (op.op !== 'delete_directory') return
@@ -321,10 +324,12 @@ export async function commitWithToken(
         afterOp: async (ctx) => {
           const versions = await ctx.trx
             .selectFrom('versions')
-            .selectAll()
-            .where('vault_id', '=', ctx.vaultId)
-            .where('seq', '>', processed)
-            .orderBy('seq')
+            .leftJoin('files', 'files.id', 'versions.file_id')
+            .selectAll('versions')
+            .select(['files.kind as output_kind', 'files.head_version_id as output_head'])
+            .where('versions.vault_id', '=', ctx.vaultId)
+            .where('versions.seq', '>', processed)
+            .orderBy('versions.seq')
             .execute()
           const affected = new Set<string>()
           if (publication)
@@ -337,14 +342,8 @@ export async function commitWithToken(
             for (const v of versions)
               if (await member(ctx.trx, principal.scope.id, v.file_id))
                 previouslyVisible.add(v.file_id)
-          for (const v of versions) {
-            const kind = (
-              await ctx.trx
-                .selectFrom('files')
-                .select('kind')
-                .where('id', '=', v.file_id)
-                .executeTakeFirstOrThrow()
-            ).kind
+          for (const { output_kind: kind, output_head, ...v } of versions) {
+            if (kind === null) throw new Error('version output is missing its file')
             const access = {
               ...deps,
               db: ctx.trx,
@@ -389,12 +388,7 @@ export async function commitWithToken(
                   affected.add(id)
               }
             }
-            const head = await ctx.trx
-              .selectFrom('files')
-              .select('head_version_id')
-              .where('id', '=', v.file_id)
-              .executeTakeFirstOrThrow()
-            if (head.head_version_id === v.id)
+            if (output_head === v.id)
               for (const id of await indexVersion({ ...access, store: ctx.store }, v, kind))
                 affected.add(id)
             await recordFileVersion(
@@ -403,7 +397,7 @@ export async function commitWithToken(
               kind,
               operationRoot
             )
-            if (v.blob_sha !== null)
+            if (v.blob_sha !== null && !consumedUploads.has(v.id))
               await ctx.trx
                 .deleteFrom('blob_uploads')
                 .where('vault_id', '=', ctx.vaultId)

@@ -83,7 +83,7 @@ it.each(dialects.flatMap((dialect) => shapes.map((shape) => [dialect, shape] as 
       expect(answer.results.map((result) => result.status)).toEqual(Array(100).fill('applied'))
       expect(executions).toBeGreaterThan(0)
       expect(executions).toBeLessThanOrEqual(
-        shape === 'modify' ? 3450 : shape === 'nested' ? 3950 : 3755
+        shape === 'modify' ? 3150 : shape === 'nested' ? 3650 : 3450
       )
       if (dialect === 'sqlite') expect(prepares).toBeLessThanOrEqual(64)
     } finally {

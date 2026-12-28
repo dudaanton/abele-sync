@@ -58,6 +58,26 @@ it('matches full root authorization and projection across two vaults', async () 
         await sql`drop trigger reject_create`.execute(t.db)
       }
 
+      await sql
+        .raw(
+          "create trigger reject_receipt before insert on idempotency begin select raise(abort, 'synthetic receipt fault'); end"
+        )
+        .execute(t.db)
+      try {
+        await expect(commit()).rejects.toThrow('synthetic receipt fault')
+        expect(await root.manifest()).toEqual(before)
+        expect((await root.changes(before.cursor)).items).toEqual([])
+        expect(
+          await t.db
+            .selectFrom('blob_uploads')
+            .select('sha')
+            .where('vault_id', '=', vault)
+            .execute()
+        ).toEqual([{ sha: blob.sha }])
+      } finally {
+        await sql`drop trigger reject_receipt`.execute(t.db)
+      }
+
       const receipt = await commit()
       const counters = async () => ({
         blob: await t.db
@@ -158,6 +178,34 @@ it('rolls back earlier writes and the receipt when a conflict output escapes a s
     const receipt = await commit()
     expect(receipt.results.map((result) => result.status)).toEqual(['applied', 'conflict'])
     expect(await commit()).toEqual(receipt)
+  } finally {
+    await f.close()
+  }
+})
+
+it('consumes only the committing token upload when two devices upload the same SHA', async () => {
+  const f = await tokenFixture()
+  try {
+    const bytes = Buffer.from('same bytes on two devices')
+    const blob = await f.root.upload(bytes)
+    expect(await f.guest.upload(bytes)).toEqual(blob)
+    const pending = () =>
+      f.t.db.selectFrom('blob_uploads').select('device_id').where('sha', '=', blob.sha).execute()
+    expect(await pending()).toHaveLength(2)
+    const ops = ['Agents/One.md', 'Agents/Two.md'].map((path) => ({
+      op: 'create' as const,
+      path,
+      ...blob,
+      mtime: 1,
+    }))
+    const result = await f.guest.commit(ops, 'same-sha')
+    expect(result.results.map((entry) => entry.status)).toEqual(['applied', 'applied'])
+    expect(await f.guest.commit(ops, 'same-sha')).toEqual(result)
+    expect(await pending()).toEqual([
+      {
+        device_id: (await f.root.json('/connection')).token_id,
+      },
+    ])
   } finally {
     await f.close()
   }

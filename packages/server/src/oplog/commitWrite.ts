@@ -399,7 +399,7 @@ async function writeVersion(
   await ctx.authorizeOutput?.(v, versionId)
   if (v.sha !== null) {
     await addRef(ctx.trx, ctx.store, v.sha, v.size, at)
-    if (ctx.consumeUpload) await ctx.consumeUpload(v.sha)
+    if (ctx.consumeUpload) await ctx.consumeUpload(v.sha, versionId)
     else await forgetUpload(ctx.trx, ctx.vaultId, v.sha)
   }
 
