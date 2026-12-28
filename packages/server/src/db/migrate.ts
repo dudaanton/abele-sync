@@ -1,3 +1,4 @@
+import { withoutSqliteStatementCache } from './sqliteStatements.js'
 import { PostgresAdapter, sql, type Kysely } from 'kysely'
 import { Migrator, type MigrationProvider } from 'kysely/migration'
 import type { Database } from './schema.js'
@@ -53,7 +54,7 @@ export async function runMigrations(
     return db.connection().execute(async (connection) => {
       await sql`pragma foreign_keys = off`.execute(connection)
       try {
-        await migrate(connection, schema, target)
+        await withoutSqliteStatementCache(() => migrate(connection, schema, target))
       } finally {
         await sql`pragma foreign_keys = on`.execute(connection)
       }

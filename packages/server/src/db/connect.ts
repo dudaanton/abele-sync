@@ -4,6 +4,7 @@ import SqliteDatabase from 'better-sqlite3'
 import { Kysely, PostgresDialect, SqliteAdapter, SqliteDialect } from 'kysely'
 import pg from 'pg'
 import type { Database } from './schema.js'
+import { cachedSqlite } from './sqliteStatements.js'
 
 export type Dialect = 'sqlite' | 'pg'
 
@@ -35,7 +36,7 @@ export function openInspectionDb(url: string): Db {
       throw new Error('inspection requires an existing SQLite file')
     const sqlite = new SqliteDatabase(file, { readonly: true, fileMustExist: true })
     const db = new Kysely<Database>({
-      dialect: new TransactionalSqliteDialect({ database: sqlite }),
+      dialect: new TransactionalSqliteDialect({ database: cachedSqlite(sqlite) }),
     })
     return { db, dialect: 'sqlite', close: () => db.destroy() }
   }
@@ -85,7 +86,9 @@ function createSqliteDb(url: string): Db {
   sqlite.pragma('foreign_keys = ON')
   sqlite.pragma('busy_timeout = 5000')
 
-  const db = new Kysely<Database>({ dialect: new TransactionalSqliteDialect({ database: sqlite }) })
+  const db = new Kysely<Database>({
+    dialect: new TransactionalSqliteDialect({ database: cachedSqlite(sqlite) }),
+  })
   return { db, dialect: 'sqlite', close: () => db.destroy() }
 }
 
