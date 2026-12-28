@@ -90,7 +90,9 @@ export async function authorizeOp(
     const tombstone =
       file?.deleted_at &&
       file.head_version_id &&
-      (await covers(access, principal.scope, file.path, op.file_id)) &&
+      (stableRoot
+        ? folderCovers(stableRoot.path, file.path, access.configurationDirectories)
+        : await covers(access, principal.scope, file.path, op.file_id)) &&
       (await versionVisible(ctx.trx, principal.scope.id, op.file_id, file.head_version_id))
     const reentry =
       !current &&
@@ -109,7 +111,10 @@ export async function authorizeOp(
       (await qualifies({ ...access, store: ctx.store }, principal.scope, file.path, op.sha))
     if (
       (!current && !tombstone && !reentry) ||
-      (current && !(await covers(access, principal.scope, current.path, op.file_id)))
+      (current &&
+        !(stableRoot
+          ? folderCovers(stableRoot.path, current.path, access.configurationDirectories)
+          : await covers(access, principal.scope, current.path, op.file_id)))
     )
       throw new AbeleError('not_found', 'no file in this scope')
     const base = op.op === 'restore' ? op.version_id : op.base_version_id
@@ -184,6 +189,7 @@ export async function commitWithToken(
   let processed = 0
   let commitBase = 0
   let stableRoot: StableRootScope | undefined
+  let operationRoot: StableRootScope | undefined
   const directoryDeletes = new Map<string, string>()
   let keyed: KeyedRun | undefined
   if (idempotencyKey !== undefined) {
@@ -228,9 +234,9 @@ export async function commitWithToken(
             resolved.kind === 'folder' &&
             resolved.path === '/' &&
             ops.length > 0 &&
-            ops.every((op) => op.op === 'create' && !op.path.includes('/'))
+            ops.every((op) => op.op === 'create' || op.op === 'modify')
           ) {
-            // Grants and purges serialize on this vault lock. A direct create
+            // Grants and purges serialize on this vault lock. A create or modify
             // batch cannot change the root selector or introduce another scope.
             const scopes = await ctx.trx
               .selectFrom('access_scopes')
@@ -264,10 +270,11 @@ export async function commitWithToken(
             // finish after deleting the selector itself. Never authorize content.
             if (version.op === 'delete' && directoryDeletes.get(version.fileId) === version.path)
               return
+            if (version.op === 'conflict') operationRoot = undefined
             const access = { ...deps, db: ctx.trx }
             if (
-              !(stableRoot
-                ? folderCovers(stableRoot.path, version.path, ctx.configurationDirectories)
+              !(operationRoot
+                ? folderCovers(operationRoot.path, version.path, ctx.configurationDirectories)
                 : principal.scope.kind === 'group'
                   ? await groupPathAllowed(access, principal.scope, version.path)
                   : principal.scope.kind === 'file'
@@ -282,7 +289,8 @@ export async function commitWithToken(
         },
         authorize: async (ctx, op) => {
           directoryDeletes.clear()
-          await authorizeOp(ctx, deps, principal, op, publication, stableRoot)
+          operationRoot = op.op === 'create' || op.op === 'modify' ? stableRoot : undefined
+          await authorizeOp(ctx, deps, principal, op, publication, operationRoot)
           if (op.op !== 'delete_directory') return
           const access = {
             ...deps,
@@ -393,7 +401,7 @@ export async function commitWithToken(
               { ...deps, db: ctx.trx, configurationDirectories: ctx.configurationDirectories },
               v,
               kind,
-              stableRoot
+              operationRoot
             )
             if (v.blob_sha !== null)
               await ctx.trx
@@ -402,9 +410,9 @@ export async function commitWithToken(
                 .where('device_id', '=', principal.token.id)
                 .where('sha', '=', v.blob_sha)
                 .execute()
-            if (v.op !== 'delete') await ensureParents(ctx, deps, v.path, v.mtime)
+            if (v.op !== 'delete') await ensureParents(ctx, deps, v.path, v.mtime, operationRoot)
           }
-          if (!stableRoot)
+          if (!operationRoot)
             await refreshGroups(
               { ...deps, db: ctx.trx, configurationDirectories: ctx.configurationDirectories },
               ctx.vaultId,

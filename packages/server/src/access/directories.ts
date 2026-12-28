@@ -11,7 +11,7 @@ import {
 import type { Ctx } from '../oplog/commitCtx.js'
 import { runEngineOp } from '../oplog/commit.js'
 import { filesInTheWay, liveDirectories } from '../oplog/commitHead.js'
-import { recordItem } from './visibility.js'
+import { recordItem, type StableRootScope } from './visibility.js'
 import type { AccessDeps } from './tokens.js'
 import type { DirectoriesTable } from '../db/schemaAccess.js'
 
@@ -75,7 +75,13 @@ const wire = (d: Directory) => ({
   kind: 'directory' as const,
   mtime: d.mtime,
 })
-async function record(ctx: Ctx, deps: AccessDeps, dir: Directory, deleted = false) {
+async function record(
+  ctx: Ctx,
+  deps: AccessDeps,
+  dir: Directory,
+  deleted = false,
+  stableRoot?: StableRootScope
+) {
   const seq = await nextSequence(ctx)
   await ctx.trx.updateTable('directories').set({ seq }).where('id', '=', dir.id).execute()
   ctx.directories = undefined
@@ -85,24 +91,33 @@ async function record(ctx: Ctx, deps: AccessDeps, dir: Directory, deleted = fals
     wire(dir),
     seq,
     ctx.at.toISOString(),
-    deleted
+    deleted,
+    stableRoot
   )
   return seq
 }
-export async function ensureParents(ctx: Ctx, deps: AccessDeps, path: string, mtime: number) {
+export async function ensureParents(
+  ctx: Ctx,
+  deps: AccessDeps,
+  path: string,
+  mtime: number,
+  stableRoot?: StableRootScope
+) {
   const parent = parentPath(path)
   if (parent === '/') return
-  await mkdir(ctx, deps, parent, mtime)
+  await mkdir(ctx, deps, parent, mtime, stableRoot)
 }
 async function mkdir(
   ctx: Ctx,
   deps: AccessDeps,
   path: string,
-  mtime: number
+  mtime: number,
+  stableRoot?: StableRootScope
 ): Promise<CommitOpResult> {
   const existing = (await liveDirectories(ctx)).find((d) => d.path === path)
-  if (existing) return answer(existing, existing.seq || (await record(ctx, deps, existing)))
-  await ensureParents(ctx, deps, path, mtime)
+  if (existing)
+    return answer(existing, existing.seq || (await record(ctx, deps, existing, false, stableRoot)))
+  await ensureParents(ctx, deps, path, mtime, stableRoot)
   const parent = (await liveDirectories(ctx)).find((d) => d.path === parentPath(path))!
   const dir: Directory = {
     id: randomUUID(),
@@ -116,7 +131,7 @@ async function mkdir(
   }
   await ctx.trx.insertInto('directories').values(dir).execute()
   ctx.directories = undefined
-  return answer(dir, await record(ctx, deps, dir))
+  return answer(dir, await record(ctx, deps, dir, false, stableRoot))
 }
 function answer(dir: Directory, seq: number): CommitOpResult {
   return {
