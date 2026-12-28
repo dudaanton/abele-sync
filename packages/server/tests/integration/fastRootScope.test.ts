@@ -1,11 +1,13 @@
 import { sql, TableNode } from 'kysely'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { commitWithToken } from '../../src/access/commit.js'
 import { primaryItemId } from '../../src/access/items.js'
 import { authenticateToken, createUser } from '../../src/access/tokens.js'
 import { createDb } from '../../src/db/connect.js'
 import { withoutSqliteStatementCache } from '../../src/db/sqliteStatements.js'
+import * as merge from '../../src/merge/index.js'
 import { withVaultLock } from '../../src/oplog/lock.js'
+import { success, tokenFixture } from '../helpers/tokenFixture.js'
 import { V2SyncClient } from '../helpers/v2SyncClient.js'
 import { v2Server } from '../helpers/v2Server.js'
 
@@ -128,6 +130,36 @@ it('matches full root authorization and projection across two vaults', async () 
     expect(await run(true)).toEqual(fast)
   } finally {
     await t.close()
+  }
+})
+
+it('rolls back earlier writes and the receipt when a conflict output escapes a share', async () => {
+  const f = await tokenFixture()
+  try {
+    success(await f.root.create('Agents/Original.md', 'original'))
+    const blob = await f.guest.upload(Buffer.from('divergent'))
+    const before = await f.root.manifest()
+    const ops = ['Agents/First.md', 'Agents/Original.md'].map((path) => ({
+      op: 'create' as const,
+      path,
+      ...blob,
+      mtime: 1,
+    }))
+    const commit = () => f.guest.commit(ops, 'conflict-rollback')
+    const outside = vi.spyOn(merge, 'conflictCopyName').mockReturnValue('Outside.md')
+    try {
+      await expect(commit()).rejects.toMatchObject({ status: 500 })
+      expect(outside).toHaveBeenCalled()
+    } finally {
+      outside.mockRestore()
+    }
+    expect(await f.root.manifest()).toEqual(before)
+    expect((await f.root.changes(before.cursor)).items).toEqual([])
+    const receipt = await commit()
+    expect(receipt.results.map((result) => result.status)).toEqual(['applied', 'conflict'])
+    expect(await commit()).toEqual(receipt)
+  } finally {
+    await f.close()
   }
 })
 
