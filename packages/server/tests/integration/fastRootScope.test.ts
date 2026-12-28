@@ -2,7 +2,7 @@ import { sql, TableNode } from 'kysely'
 import { expect, it, vi } from 'vitest'
 import { commitWithToken } from '../../src/access/commit.js'
 import { primaryItemId } from '../../src/access/items.js'
-import { authenticateToken, createUser } from '../../src/access/tokens.js'
+import { authenticateToken, createUser, issueFromPrincipal } from '../../src/access/tokens.js'
 import { createDb } from '../../src/db/connect.js'
 import { withoutSqliteStatementCache } from '../../src/db/sqliteStatements.js'
 import * as merge from '../../src/merge/index.js'
@@ -235,6 +235,66 @@ it('projects successive edits of the same file before applying the next operatio
     expect(await f.guest.commit(ops, 'successive-edits')).toEqual(receipt)
   } finally {
     await f.close()
+  }
+})
+
+it('refreshes the scope inventory after a busy SQLite snapshot', async () => {
+  const t = await v2Server()
+  const writer = createDb(t.databaseUrl)
+  try {
+    const deps = { db: t.db, pepper: t.config.tokenPepper, dialect: t.dialect }
+    const root = new V2SyncClient((await createUser(deps, 'Owner', t.address)).token)
+    const folder = success((await root.commit([{ op: 'mkdir', path: 'Folder' }])).results[0]!)
+    const principal = await authenticateToken(deps, root.key)
+    const blob = await root.upload(Buffer.from('created after a scope grant'))
+    const cursor = (await root.manifest()).cursor
+    const inventoryQueries = new Set<object>()
+    const scopeCounts: number[] = []
+    let guest: V2SyncClient | undefined
+    const db = t.db.withPlugin({
+      transformQuery({ node, queryId }) {
+        if (
+          node.kind === 'SelectQueryNode' &&
+          node.limit &&
+          node.from?.froms.some(
+            (from) => TableNode.is(from) && from.table.identifier.name === 'access_scopes'
+          )
+        )
+          inventoryQueries.add(queryId)
+        return node
+      },
+      async transformResult({ result, queryId }) {
+        if (inventoryQueries.delete(queryId)) {
+          scopeCounts.push(result.rows.length)
+          if (scopeCounts.length === 1) {
+            // Hold the original read snapshot while a separate connection commits
+            // the grant, bypassing the mutex just as an independent process would.
+            const grant = await writer.db.transaction().execute((trx) =>
+              issueFromPrincipal({ ...deps, db: trx }, principal, {
+                scope: { kind: 'folder', id: folder.file_id },
+                label: 'Folder',
+              })
+            )
+            guest = new V2SyncClient(grant.token)
+          }
+        }
+        return result
+      },
+    })
+    const receipt = await commitWithToken(
+      { ...deps, db, store: t.store, hub: t.hub },
+      root.key,
+      [{ op: 'create', path: 'Folder/New.md', ...blob, mtime: 1 }],
+      'busy-snapshot'
+    )
+    expect(scopeCounts).toEqual([1, 2])
+    const file = success(receipt.results[0]!)
+    const expected = [{ type: 'content', file_id: file.file_id, cursor: file.seq }]
+    expect((await root.changes(cursor)).items).toMatchObject(expected)
+    expect((await guest!.changes(cursor)).items).toMatchObject(expected)
+  } finally {
+    await writer.close()
+    await t.close()
   }
 })
 
