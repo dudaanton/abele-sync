@@ -211,6 +211,33 @@ it('consumes only the committing token upload when two devices upload the same S
   }
 })
 
+it('projects successive edits of the same file before applying the next operation', async () => {
+  const f = await tokenFixture()
+  try {
+    const base = success(await f.root.create('Agents/Lines.md', 'one\ntwo\n'))
+    const first = await f.guest.upload(Buffer.from('ONE\ntwo\n'))
+    const second = await f.guest.upload(Buffer.from('one\nTWO\n'))
+    const cursor = (await f.guest.manifest()).cursor
+    const ops = [first, second].map((blob) => ({
+      op: 'modify' as const,
+      file_id: base.file_id,
+      base_version_id: base.version_id,
+      ...blob,
+      mtime: 2,
+    }))
+    const receipt = await f.guest.commit(ops, 'successive-edits')
+    const [one, two] = receipt.results.map(success)
+    // The merge records the incoming bytes before publishing the merged head.
+    expect(two!.seq).toBe(one!.seq + 2)
+    expect((await f.guest.content(base.file_id)).toString()).toBe('ONE\nTWO\n')
+    const feed = (await f.guest.changes(cursor)).items
+    expect(feed.map((event) => event.cursor)).toEqual([one!.seq, one!.seq + 1, two!.seq])
+    expect(await f.guest.commit(ops, 'successive-edits')).toEqual(receipt)
+  } finally {
+    await f.close()
+  }
+})
+
 it('reauthenticates a root item removed while its create is queued', async () => {
   const t = await v2Server()
   const connection = createDb(t.databaseUrl)
