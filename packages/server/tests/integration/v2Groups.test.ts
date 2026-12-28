@@ -26,6 +26,26 @@ for (const dialect of ['sqlite', 'pg'] as const) {
       })
       return { owner, group, guest: new V2SyncClient(issue.token), issue }
     }
+    it('indexes group links before the first group grant', async () => {
+      server = await v2Server(dialect)
+      const root = await createUser(
+        { db: server.db, pepper: server.config.tokenPepper, dialect },
+        'Owner',
+        server.address
+      )
+      const owner = new V2SyncClient(root.token)
+      const index = await owner.create('Index.md', '# Index\n')
+      if (index.status === 'rejected') throw new Error(index.message)
+      expect((await owner.create('Linked.md', '---\ngroups: ["[[Index]]"]\n---\n')).status).toBe(
+        'applied'
+      )
+      const grant = await owner.json('/tokens', 'POST', {
+        scope: { kind: 'group', id: index.file_id },
+        label: 'Group',
+      })
+      const initial = await new V2SyncClient(grant.token).manifest()
+      expect(initial.items.map((item) => item.path).sort()).toEqual(['Index.md', 'Linked.md'])
+    })
     it('indexes and authorizes a large note from bounded frontmatter without reading its whole blob', async () => {
       const { guest } = await setup()
       server.store.get = async () => {
