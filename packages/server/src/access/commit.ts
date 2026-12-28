@@ -23,6 +23,8 @@ import {
   recordFileVersion,
   groupPathAllowed,
   filePathAllowed,
+  folderCovers,
+  type StableRootScope,
 } from './visibility.js'
 import { indexVersion, qualifies, refreshGroups, ancestors } from './groups/graph.js'
 import {
@@ -37,10 +39,11 @@ export async function authorizeOp(
   deps: CommitDeps & AccessDeps,
   principal: TokenPrincipal,
   op: V2CommitOp,
-  publication = false
+  publication = false,
+  stableRoot?: StableRootScope
 ) {
   requireWrite(principal)
-  await activeScope({ ...deps, db: ctx.trx }, principal)
+  if (!stableRoot) await activeScope({ ...deps, db: ctx.trx }, principal)
   const access = { ...deps, db: ctx.trx, configurationDirectories: ctx.configurationDirectories }
   if (
     principal.scope.kind === 'file' &&
@@ -63,13 +66,15 @@ export async function authorizeOp(
         ? op.to_path
         : undefined
   if (path !== undefined) {
-    const allowed = group
-      ? await groupPathAllowed(access, principal.scope, path)
-      : principal.scope.kind === 'file'
-        ? 'file_id' in op &&
-          op.file_id === principal.scope.target_id &&
-          (await filePathAllowed(access, principal.scope, path))
-        : await covers(access, principal.scope, path)
+    const allowed = stableRoot
+      ? folderCovers(stableRoot.path, path, access.configurationDirectories)
+      : group
+        ? await groupPathAllowed(access, principal.scope, path)
+        : principal.scope.kind === 'file'
+          ? 'file_id' in op &&
+            op.file_id === principal.scope.target_id &&
+            (await filePathAllowed(access, principal.scope, path))
+          : await covers(access, principal.scope, path)
     if (!allowed) throw new AbeleError('forbidden', 'destination is outside this scope')
     if (op.op === 'create' || op.op === 'move') await validateDestination(ctx, path, false)
   }
@@ -178,6 +183,7 @@ export async function commitWithToken(
   let principal = await authenticateToken(deps, key)
   let processed = 0
   let commitBase = 0
+  let stableRoot: StableRootScope | undefined
   const directoryDeletes = new Map<string, string>()
   let keyed: KeyedRun | undefined
   if (idempotencyKey !== undefined) {
@@ -210,9 +216,38 @@ export async function commitWithToken(
         ...deps,
         ...(keyed ? { keyed } : {}),
         before: async (ctx) => {
+          stableRoot = undefined
           principal = await authenticateToken({ ...deps, db: ctx.trx }, key)
           requireWrite(principal)
-          await activeScope({ ...deps, db: ctx.trx }, principal)
+          const resolved = await activeScope({ ...deps, db: ctx.trx }, principal)
+          if (
+            !choose &&
+            !publication &&
+            principal.space.id === ctx.vaultId &&
+            principal.scope.boundary_scope_id === null &&
+            resolved.kind === 'folder' &&
+            resolved.path === '/' &&
+            ops.length > 0 &&
+            ops.every((op) => op.op === 'create' && !op.path.includes('/'))
+          ) {
+            // Grants and purges serialize on this vault lock. A direct create
+            // batch cannot change the root selector or introduce another scope.
+            const scopes = await ctx.trx
+              .selectFrom('access_scopes')
+              .selectAll()
+              .where('space_id', '=', ctx.vaultId)
+              .limit(2)
+              .execute()
+            const scope = scopes[0]
+            if (
+              scopes.length === 1 &&
+              scope?.id === principal.scope.id &&
+              scope.kind === 'folder' &&
+              scope.target_id === resolved.id &&
+              scope.boundary_scope_id === null
+            )
+              stableRoot = { scope, path: resolved.path }
+          }
           ctx.consumeUpload = async (sha) => {
             await ctx.trx
               .deleteFrom('blob_uploads')
@@ -231,12 +266,14 @@ export async function commitWithToken(
               return
             const access = { ...deps, db: ctx.trx }
             if (
-              !(principal.scope.kind === 'group'
-                ? await groupPathAllowed(access, principal.scope, version.path)
-                : principal.scope.kind === 'file'
-                  ? version.fileId === principal.scope.target_id &&
-                    (await filePathAllowed(access, principal.scope, version.path))
-                  : await covers(access, principal.scope, version.path))
+              !(stableRoot
+                ? folderCovers(stableRoot.path, version.path, ctx.configurationDirectories)
+                : principal.scope.kind === 'group'
+                  ? await groupPathAllowed(access, principal.scope, version.path)
+                  : principal.scope.kind === 'file'
+                    ? version.fileId === principal.scope.target_id &&
+                      (await filePathAllowed(access, principal.scope, version.path))
+                    : await covers(access, principal.scope, version.path))
             )
               throw new Error('engine output escaped the authorized scope; roll back the batch')
           }
@@ -245,7 +282,7 @@ export async function commitWithToken(
         },
         authorize: async (ctx, op) => {
           directoryDeletes.clear()
-          await authorizeOp(ctx, deps, principal, op, publication)
+          await authorizeOp(ctx, deps, principal, op, publication, stableRoot)
           if (op.op !== 'delete_directory') return
           const access = {
             ...deps,
@@ -355,7 +392,8 @@ export async function commitWithToken(
             await recordFileVersion(
               { ...deps, db: ctx.trx, configurationDirectories: ctx.configurationDirectories },
               v,
-              kind
+              kind,
+              stableRoot
             )
             if (v.blob_sha !== null)
               await ctx.trx
@@ -366,14 +404,15 @@ export async function commitWithToken(
                 .execute()
             if (v.op !== 'delete') await ensureParents(ctx, deps, v.path, v.mtime)
           }
-          await refreshGroups(
-            { ...deps, db: ctx.trx, configurationDirectories: ctx.configurationDirectories },
-            ctx.vaultId,
-            affected,
-            ctx.at.toISOString(),
-            versions,
-            ops.some((op) => op.op === 'move_directory' || op.op === 'delete_directory')
-          )
+          if (!stableRoot)
+            await refreshGroups(
+              { ...deps, db: ctx.trx, configurationDirectories: ctx.configurationDirectories },
+              ctx.vaultId,
+              affected,
+              ctx.at.toISOString(),
+              versions,
+              ops.some((op) => op.op === 'move_directory' || op.op === 'delete_directory')
+            )
           if (principal.scope.kind === 'group')
             for (const v of versions)
               if (

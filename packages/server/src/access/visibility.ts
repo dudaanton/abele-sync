@@ -104,10 +104,17 @@ export async function covers(
     }
     return false
   }
-  const prefix = resolved.scope.path
+  return folderCovers(resolved.scope.path, path, deps.configurationDirectories)
+}
+
+export function folderCovers(
+  prefix: string,
+  path: string,
+  configurationDirectories?: readonly string[]
+): boolean {
   return (
     prefix === '/' ||
-    (!isConfigurationPath(path, deps.configurationDirectories) &&
+    (!isConfigurationPath(path, configurationDirectories) &&
       (path === prefix || path.startsWith(prefix + '/')))
   )
 }
@@ -323,6 +330,12 @@ export async function refreshFileScopes(deps: AccessDeps, spaceId: string, at: s
   }
 }
 
+/** A locked create attempt has proved this is the vault's only scope. */
+export interface StableRootScope {
+  scope: AccessScopesTable
+  path: '/'
+}
+
 /** One durable event per engine/directory version, per effective selector.
  * Membership facts and content/leave/delete events are committed with the engine write. */
 export async function recordItem(
@@ -331,22 +344,31 @@ export async function recordItem(
   item: V2ManifestItem,
   cursor: number,
   at: string,
-  deleted: boolean
+  deleted: boolean,
+  stableRoot?: StableRootScope
 ) {
-  const scopes = await deps.db
-    .selectFrom('access_scopes')
-    .selectAll()
-    .where('space_id', '=', spaceId)
-    .execute()
+  const scopes = stableRoot
+    ? [stableRoot.scope]
+    : await deps.db
+        .selectFrom('access_scopes')
+        .selectAll()
+        .where('space_id', '=', spaceId)
+        .execute()
   for (const scope of scopes) {
     // Losing authority (revocation, escaped boundaries, deleted group roots) is not
     // deletion. A genuinely deleted directory is different: its formerly visible
     // items produce final delete events, without authorizing any new content.
-    const resolved = await effectiveScope(deps, { scope, space: { id: spaceId } })
-    if (resolved.scope.kind === 'group') continue
-    if (!resolved.active && !(deleted && (await selectorWasDeleted(deps, scope)))) continue
+    if (!stableRoot) {
+      const resolved = await effectiveScope(deps, { scope, space: { id: spaceId } })
+      if (resolved.scope.kind === 'group') continue
+      if (!resolved.active && !(deleted && (await selectorWasDeleted(deps, scope)))) continue
+    }
     const old = await member(deps.db, scope.id, item.file_id)
-    const visible = item.path !== '/' && (await covers(deps, scope, item.path, item.file_id))
+    const visible =
+      item.path !== '/' &&
+      (stableRoot
+        ? folderCovers(stableRoot.path, item.path, deps.configurationDirectories)
+        : await covers(deps, scope, item.path, item.file_id))
     let event: V2Change | undefined
     if (deleted && old) {
       event = {
@@ -390,7 +412,8 @@ export async function recordItem(
 export async function recordFileVersion(
   deps: AccessDeps & { configurationDirectories?: readonly string[] },
   v: Selectable<VersionsTable>,
-  kind: Database['files']['kind']
+  kind: Database['files']['kind'],
+  stableRoot?: StableRootScope
 ) {
   // Deletes have no blob; wire delete events don't expose a fictitious content item.
   const item = {
@@ -402,5 +425,5 @@ export async function recordFileVersion(
     size: v.size,
     mtime: v.mtime,
   }
-  await recordItem(deps, v.vault_id, item, v.seq, v.created_at, v.op === 'delete')
+  await recordItem(deps, v.vault_id, item, v.seq, v.created_at, v.op === 'delete', stableRoot)
 }

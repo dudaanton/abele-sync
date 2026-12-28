@@ -1,0 +1,196 @@
+import { sql } from 'kysely'
+import { expect, it } from 'vitest'
+import { commitWithToken } from '../../src/access/commit.js'
+import { primaryItemId } from '../../src/access/items.js'
+import { authenticateToken, createUser } from '../../src/access/tokens.js'
+import { createDb } from '../../src/db/connect.js'
+import { withoutSqliteStatementCache } from '../../src/db/sqliteStatements.js'
+import { withVaultLock } from '../../src/oplog/lock.js'
+import { V2SyncClient } from '../helpers/v2SyncClient.js'
+import { v2Server } from '../helpers/v2Server.js'
+
+it('matches full root authorization and projection across two vaults', async () => {
+  const now = () => new Date('2026-01-01T00:00:00Z')
+  const t = await v2Server('sqlite', { now })
+  try {
+    async function run(full: boolean) {
+      const deps = {
+        db: t.db,
+        dialect: t.dialect,
+        store: t.store,
+        hub: t.hub,
+        pepper: t.config.tokenPepper,
+        now,
+      }
+      const issued = await createUser(deps, 'Owner', t.address)
+      const root = new V2SyncClient(issued.token)
+      const { space_id: vault } = await root.json('/connection')
+      const scope = await t.db
+        .selectFrom('access_scopes')
+        .select('id')
+        .where('space_id', '=', vault)
+        .executeTakeFirstOrThrow()
+      const blob = await root.upload(Buffer.from('shared content'))
+      const ops = [
+        { op: 'create' as const, path: 'One.md', ...blob, mtime: 1 },
+        { op: 'create' as const, path: 'Guess.md', ...blob, sha: '0'.repeat(64), mtime: 1 },
+        { op: 'create' as const, path: '.obsidian', ...blob, mtime: 1 },
+      ]
+      const commit = () =>
+        full
+          ? withoutSqliteStatementCache(() =>
+              commitWithToken(deps, root.key, ops, 'same-request', async () => ops)
+            )
+          : commitWithToken(deps, root.key, ops, 'same-request')
+      const before = await root.manifest()
+      await sql
+        .raw(
+          "create trigger reject_create before insert on scope_changes when new.event like '%obsidian%' begin select raise(abort, 'synthetic projection fault'); end"
+        )
+        .execute(t.db)
+      try {
+        await expect(commit()).rejects.toThrow('synthetic projection fault')
+        expect(await root.manifest()).toEqual(before)
+        expect((await root.changes(before.cursor)).items).toEqual([])
+      } finally {
+        await sql`drop trigger reject_create`.execute(t.db)
+      }
+
+      const receipt = await commit()
+      const counters = async () => ({
+        blob: await t.db
+          .selectFrom('blobs')
+          .select('refs')
+          .where('sha', '=', blob.sha)
+          .executeTakeFirstOrThrow(),
+        usage: await t.db
+          .selectFrom('usage_daily')
+          .selectAll()
+          .where('vault_id', '=', vault)
+          .execute(),
+        sequence: await t.db
+          .selectFrom('vault_seq')
+          .select('head_seq')
+          .where('vault_id', '=', vault)
+          .executeTakeFirstOrThrow(),
+      })
+      const beforeReplay = await counters()
+      expect(await commit()).toEqual(receipt)
+      expect(await counters()).toEqual(beforeReplay)
+      expect(receipt.results.map((result) => result.status)).toEqual([
+        'applied',
+        'rejected',
+        'applied',
+      ])
+      expect(receipt.results[1]).toMatchObject({ code: 'not_found' })
+
+      const ids = new Map<string, string>()
+      for (const result of receipt.results) {
+        if (result.status === 'rejected') continue
+        ids.set(result.file_id, `file:${result.path}`)
+        ids.set(result.version_id, `version:${result.path}`)
+      }
+      const heads = await t.db
+        .selectFrom('files')
+        .select(['id', 'path', 'head_version_id'])
+        .where('vault_id', '=', vault)
+        .orderBy('path')
+        .execute()
+      const versions = await t.db
+        .selectFrom('versions')
+        .select(['id', 'file_id', 'seq', 'path', 'blob_sha', 'mtime', 'size'])
+        .where('vault_id', '=', vault)
+        .orderBy('seq')
+        .execute()
+      const membership = await t.db
+        .selectFrom('scope_members')
+        .select('item')
+        .where('scope_id', '=', scope.id)
+        .execute()
+      const feed = (await root.changes(before.cursor)).items
+      expect(feed).toHaveLength(2)
+      return JSON.parse(
+        JSON.stringify(
+          {
+            receipt,
+            heads,
+            versions,
+            membership: membership
+              .map(({ item }) => JSON.parse(item))
+              .sort((a, b) => a.path.localeCompare(b.path)),
+            feed,
+          },
+          (_key, value: unknown) => (typeof value === 'string' ? (ids.get(value) ?? value) : value)
+        )
+      )
+    }
+    const fast = await run(false)
+    expect(await run(true)).toEqual(fast)
+  } finally {
+    await t.close()
+  }
+})
+
+it('reauthenticates a root item removed while its create is queued', async () => {
+  const t = await v2Server()
+  const connection = createDb(t.databaseUrl)
+  try {
+    const deps = { db: t.db, pepper: t.config.tokenPepper }
+    const root = new V2SyncClient((await createUser(deps, 'Owner', t.address)).token)
+    const principal = await authenticateToken(deps, root.key)
+    const itemId = primaryItemId(principal.token.id)
+    const blob = await root.upload(Buffer.from('queued'))
+    let markDiscovered!: () => void
+    const discovered = new Promise<void>((resolve) => {
+      markDiscovered = resolve
+    })
+    const scopeQueries = new Set<object>()
+    const db = connection.db.withPlugin({
+      transformQuery({ node, queryId }) {
+        if (
+          node.kind === 'SelectQueryNode' &&
+          node.from?.froms.some(
+            (from) => from.kind === 'TableNode' && from.table.identifier.name === 'access_scopes'
+          )
+        )
+          scopeQueries.add(queryId)
+        return node
+      },
+      async transformResult({ result, queryId }) {
+        if (scopeQueries.delete(queryId)) markDiscovered()
+        return result
+      },
+    })
+    let response: Promise<unknown> | undefined
+    await withVaultLock(t.db, t.dialect, principal.space.id, async (trx) => {
+      response = commitWithToken(
+        { db, dialect: t.dialect, store: t.store, hub: t.hub, pepper: deps.pepper, itemId },
+        root.key,
+        [{ op: 'create', path: 'Queued.md', ...blob, mtime: 1 }],
+        'queued'
+      ).catch((error: unknown) => error)
+      await Promise.race([
+        discovered,
+        response.then((value) => {
+          throw value
+        }),
+      ])
+      await trx
+        .insertInto('access_token_items')
+        .values({
+          id: itemId,
+          token_id: principal.token.id,
+          scope_id: principal.scope.id,
+          added_by_token_id: null,
+          added_at: principal.token.created_at,
+          removed_at: new Date().toISOString(),
+        })
+        .execute()
+    })
+    expect(await response).toMatchObject({ code: 'forbidden', message: 'scope_removed' })
+    expect(await t.db.selectFrom('versions').select('id').execute()).toEqual([])
+  } finally {
+    await connection.close()
+    await t.close()
+  }
+})
