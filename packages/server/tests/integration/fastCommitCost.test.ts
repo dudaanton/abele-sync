@@ -16,13 +16,16 @@ it.each(PG_TEST_URL ? (['sqlite', 'pg'] as const) : (['sqlite'] as const))(
       this: Database.Database,
       sql
     ) {
-      const statement = prepare.call(this, sql)
-      for (const method of ['all', 'run'] as const) {
-        const execute = statement[method]
-        statement[method] = (...args) => {
-          executionsOnSqlite++
-          return execute.apply(statement, args)
-        }
+      const statement = prepare.call(this, sql) as Database.Statement<unknown[]>
+      const all = statement.all.bind(statement)
+      const run = statement.run.bind(statement)
+      statement.all = (...args) => {
+        executionsOnSqlite++
+        return all(...args)
+      }
+      statement.run = (...args) => {
+        executionsOnSqlite++
+        return run(...args)
       }
       return statement
     })

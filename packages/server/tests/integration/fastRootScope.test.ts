@@ -1,4 +1,4 @@
-import { sql } from 'kysely'
+import { sql, TableNode } from 'kysely'
 import { expect, it } from 'vitest'
 import { commitWithToken } from '../../src/access/commit.js'
 import { primaryItemId } from '../../src/access/items.js'
@@ -150,7 +150,7 @@ it('reauthenticates a root item removed while its create is queued', async () =>
         if (
           node.kind === 'SelectQueryNode' &&
           node.from?.froms.some(
-            (from) => from.kind === 'TableNode' && from.table.identifier.name === 'access_scopes'
+            (from) => TableNode.is(from) && from.table.identifier.name === 'access_scopes'
           )
         )
           scopeQueries.add(queryId)
