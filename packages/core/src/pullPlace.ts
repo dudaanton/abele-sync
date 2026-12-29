@@ -158,6 +158,7 @@ export class PullPlacer {
       | 'prefetchBytes'
       | 'heldStageLimits'
     > & {
+      cleanupOwner?: 'pull'
       peerPublications?: PeerPublicationAccess
       plannedPeerScreen?: boolean
       validatePreparedHead?: () => Promise<boolean>
@@ -277,7 +278,7 @@ export class PullPlacer {
       if (pending.from !== null && (await this.fs.stat(pending.from)) === null) return false
       // Once the planned result is absent or edited, the intent cannot authorize a later save.
       await this.pending.clear(change.file_id, !!this.opts.peerPublications?.reconciliationOwner)
-      if (!this.shared) await this.pending.flushCleanup()
+      if (this.opts.cleanupOwner !== 'pull') await this.pending.flushCleanup()
       return false
     }
     if (normalisePath(pending.target) !== change.path) return notWritten()
@@ -1082,7 +1083,7 @@ export class PullPlacer {
       ? await peers.withEffectTurn(remove, this.opts.signal)
       : await remove()
     if (!recorded) return false
-    if (!this.shared) await this.pending.flushCleanup()
+    if (this.opts.cleanupOwner !== 'pull') await this.pending.flushCleanup()
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
     if (!this.opts.signal?.aborted)
       await notifyApplied(this.opts, {
@@ -1202,7 +1203,7 @@ export class PullPlacer {
     recovery?: RecoveryPlacement
   ): Promise<boolean | 'aside'> {
     const result = await this.placeFile(change, sha, entry, fetched, local, moveOnly, recovery)
-    if (!this.shared) await this.pending.flushCleanup()
+    if (this.opts.cleanupOwner !== 'pull') await this.pending.flushCleanup()
     return result
   }
 

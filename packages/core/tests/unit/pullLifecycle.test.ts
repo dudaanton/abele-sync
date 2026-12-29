@@ -2369,6 +2369,91 @@ it('finishes a pull with neither its replaced receipt nor its staging records', 
   expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
 })
 
+it.each([false, true])('batches cleanup across excluded moves (failed feed=%s)', async (failed) => {
+  const { fs, state, bytes, sha, change } = await fixture()
+  await state.setCursor(1)
+  const items: ChangeItem[] = []
+  const downloads = new Map<string, Uint8Array>()
+  for (let pair = 0; pair < 3; pair++) {
+    const source = `source-${pair}.bin`
+    const fileId = `move-${pair}`
+    await fs.writeAtomic(source, bytes, 2)
+    await state.put({
+      path: source,
+      wirePath: source,
+      fileId,
+      versionId: 'old',
+      sha,
+      size: bytes.length,
+      mtime: 2,
+    })
+    const body = Uint8Array.of(pair + 3)
+    const digest = await sha256(body)
+    downloads.set(digest, body)
+    items.push(
+      {
+        ...change,
+        seq: 2 + pair * 2,
+        file_id: `download-${pair}`,
+        path: `download-${pair}.bin`,
+        sha: digest,
+        op: 'create',
+      },
+      {
+        ...change,
+        seq: 3 + pair * 2,
+        file_id: fileId,
+        path: `excluded/${source}`,
+        prev_path: source,
+        op: 'move',
+      }
+    )
+  }
+  const cleanups: number[] = []
+  const transaction = state.transaction.bind(state)
+  state.transaction = async (work) => {
+    let removed = 0
+    const result = await transaction(async (tx) => {
+      const setMeta = tx.setMeta!.bind(tx)
+      tx.setMeta = async (key, value) => {
+        if (key.startsWith('pull-cleanup:') && value === null) removed++
+        await setMeta(key, value)
+      }
+      return work(tx)
+    })
+    if (removed) cleanups.push(removed)
+    return result
+  }
+  const feedFailure = new Error('next feed page failed')
+  const requested: string[] = []
+  const run = pull(
+    {
+      changes: async (cursor: number) => {
+        if (cursor === 1) return { items, next_since: 7, head_seq: failed ? 8 : 7 }
+        throw feedFailure
+      },
+      getBlob: async (digest: string) => {
+        requested.push(digest)
+        const body = downloads.get(digest)
+        if (!body) throw new Error('unexpected download')
+        return body
+      },
+    } as unknown as EngineClient,
+    fs,
+    state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      filter: { excluded: (path) => path.startsWith('excluded/') },
+    }
+  )
+  if (failed) await expect(run).rejects.toBe(feedFailure)
+  else expect((await run).applied).toBe(6)
+  expect(requested.sort()).toEqual([...downloads.keys()].sort())
+  expect(cleanups).toEqual([3])
+  expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+})
+
 it('drains the installation receipt after restarting between intent writes', async () => {
   const f = await fixture()
   const state = new DurableStateStore(new SimScheduler(3))

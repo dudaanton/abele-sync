@@ -393,25 +393,48 @@ export class Puller {
       (id) => `pull-refused:${encodeURIComponent(id)}`
     )
     this.hash = opts.hash ?? sha256
-    this.placer = new PullPlacer(client, fs, state, this.opts, this.hash)
+    this.placer = new PullPlacer(
+      client,
+      fs,
+      state,
+      { ...this.opts, cleanupOwner: 'pull' },
+      this.hash
+    )
   }
 
   /** Staged changes, one page's worth of work with no cursor to move. */
   async apply(changes: ChangeItem[]): Promise<void> {
-    this.stagedReplay = true
-    await this.refused.load()
-    const cursor = await this.state.getCursor()
-    await this.page(changes, async () => {
-      await transact(this.state, (tx) => this.refused.persist(cursor, cursor > 0, tx))
+    await this.finishWithCleanup(async () => {
+      this.stagedReplay = true
+      await this.refused.load()
+      const cursor = await this.state.getCursor()
+      await this.page(changes, async () => {
+        await transact(this.state, (tx) => this.refused.persist(cursor, cursor > 0, tx))
+      })
+      this.syncHeld()
+      await this.placer.pending.recoverCleanup(false)
     })
-    this.syncHeld()
-    await this.placer.pending.recoverCleanup(false)
-    await this.placer.pending.flushCleanup()
   }
 
   async run(): Promise<void> {
     await this.placer.pending.recoverCleanup(false)
     await this.placer.pending.flushCleanup()
+    await this.finishWithCleanup(() => this.runFeed())
+  }
+
+  private async finishWithCleanup(work: () => Promise<void>): Promise<void> {
+    try {
+      await work()
+    } catch (error) {
+      // Preserve the pull failure. If cleanup also fails, its durable owners
+      // remain available for recovery.
+      await this.placer.pending.flushCleanup().catch(() => {})
+      throw error
+    }
+    await this.placer.pending.flushCleanup()
+  }
+
+  private async runFeed(): Promise<void> {
     await this.dispatchDepartures()
     await importLegacyPullHolds(this.state, this.client)
     this.reached = this.report.cursor
@@ -462,7 +485,6 @@ export class Puller {
       // An expired inventory may yield its partial result. Neither following
       // the feed nor rechecking unseen files can prove coverage of its tail.
       this.syncHeld()
-      await this.placer.pending.flushCleanup()
       return
     }
     if (!this.followedCheckpoint) {
@@ -499,7 +521,6 @@ export class Puller {
     }
     if (selected.size) await this.placeCurrentHead(selected)
     this.syncHeld()
-    await this.placer.pending.flushCleanup()
   }
 
   /** Feed evidence can explain a missing source or a case alias without a local intent. */
@@ -840,7 +861,7 @@ export class Puller {
     for (const row of items) {
       const change = asCreate(row)
       const owner = this.recoveryOwners.get(row.file_id)
-      if (owner) await this.placer.pending.retireSupersededHandoff(change, owner)
+      if (owner) await this.placer.pending.retireSupersededHandoff(change, owner, 'pull')
       const adopted = await this.adoptedMoveRevision(change.file_id, generation)
       if (adopted) {
         captures.push({ change, fileId: change.file_id, revision: adopted, adoptedMove: true })
@@ -1025,10 +1046,6 @@ export class Puller {
         }
       }
       await this.finishCurrentHeadOwners(selected, generation)
-      if (this.recoveryOwners.size) {
-        await this.placer.pending.recoverCleanup(false)
-        await this.placer.pending.flushCleanup()
-      }
       if (items.length || changes.length || clearedAbsentHold) await this.save()
     } finally {
       this.currentHeadPlacement = false
@@ -2064,7 +2081,6 @@ export class Puller {
 
   private async dispatchDepartures(): Promise<void> {
     const peers = this.opts.peerPublications
-    let revoked = false
     await dispatchDepartures(
       this.state,
       this.client,
@@ -2081,7 +2097,6 @@ export class Puller {
             row.generation
           )
         ) {
-          revoked = true
           await this.opts.retries?.succeeded(
             row.event.path,
             'recovery',
@@ -2091,10 +2106,6 @@ export class Puller {
         }
       }
     )
-    if (revoked) {
-      await this.placer.pending.recoverCleanup(false)
-      await this.placer.pending.flushCleanup()
-    }
   }
 
   /** A feed can route a permutation through an unoccupied temporary name.
@@ -2510,6 +2521,7 @@ export class Puller {
               this.state,
               {
                 ...this.opts,
+                cleanupOwner: 'pull',
                 signal,
                 plannedPeerScreen:
                   this.walking &&
