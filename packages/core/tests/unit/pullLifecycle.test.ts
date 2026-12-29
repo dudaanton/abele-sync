@@ -2216,12 +2216,11 @@ it('hands a refused claimed private stage to just one cleanup owner', async () =
   expect(await placer.place(change, f.sha, base, new Map(), new Map())).toBe(false)
   expect(refused).toBe(true)
   expect(await fs.read(base.path)).toEqual(new Uint8Array([7]))
-  const restarted = new PendingPullWrites(f.state, fs)
-  await restarted.recoverCleanup()
-  await restarted.flushCleanup()
   expect(discarded).toHaveLength(1)
   expect(await f.state.metadataKeys('pull-private:')).toEqual([])
   expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+  expect(await f.state.metadataKeys('pull-cleanup:')).toEqual([])
+  expect(fs.stages.size).toBe(0)
 })
 
 it('reuses the live stage after an ordinary refresh omits its ID', async () => {
@@ -2289,12 +2288,87 @@ it('hands a failed seal to the durable stage cleanup owner', async () => {
   expect(await placer.place({ ...f.change, op: 'create' }, f.sha, null, new Map(), new Map())).toBe(
     false
   )
-  const reopened = new PendingPullWrites(f.state, fs)
-  await reopened.recoverCleanup()
-  await reopened.flushCleanup()
   expect(discarded).toHaveLength(1)
   expect(fs.stages.size).toBe(0)
+  expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+  expect(await f.state.metadataKeys('pull-cleanup:')).toEqual([])
 })
+it('does not open a second transaction when the host re-reports its allocated stage', async () => {
+  const f = await fixture()
+  const pending = new PendingPullWrites(f.state, f.fs)
+  await pending.prepare(f.change, null, f.change.path, null, 'allocated-stage')
+  f.state.transaction = async () => {
+    throw new Error('an identical stage intent opened a transaction')
+  }
+  await pending.prepare(f.change, null, f.change.path, null, 'allocated-stage')
+  expect(await pending.stageId(f.change)).toBe('allocated-stage')
+})
+
+it('disposes a cleared stage only after its outer handover commits', async () => {
+  const f = await fixture()
+  const pending = new PendingPullWrites(f.state, f.fs)
+  await pending.prepare(f.change, null, f.change.path, null, 'old-stage')
+  const discarded: string[] = []
+  f.fs.discardStage = async (id) => {
+    expect(await f.state.getMeta('pull-write:file')).toBeNull()
+    const owner = await f.state.getMeta('pull-cleanup-head')
+    expect(JSON.parse((await f.state.getMeta(owner!))!).pending.stageId).toBe(id)
+    discarded.push(id)
+  }
+  await expect(
+    f.state.transaction(async (tx) => {
+      const scoped = pending.inTransaction(tx)
+      await scoped.clear(f.change.file_id)
+      await scoped.flushCleanup()
+      expect(discarded).toEqual([])
+      throw new Error('cut before commit')
+    })
+  ).rejects.toThrow('cut before commit')
+  expect(await pending.stageId(f.change)).toBe('old-stage')
+  expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+  await pending.clear(f.change.file_id)
+  await pending.flushCleanup()
+  expect(discarded).toEqual(['old-stage'])
+  expect(await f.state.metadataKeys('pull-cleanup:')).toEqual([])
+  expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+})
+
+it('finishes a pull with neither its replaced receipt nor its staging records', async () => {
+  const f = await fixture()
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const previous = { ...f.change, version_id: 'previous' }
+  const discarded: string[] = []
+  fs.discardInstallation = async (id) => {
+    discarded.push(id)
+  }
+  await new PendingPullWrites(f.state, fs).prepare(
+    previous,
+    null,
+    previous.path,
+    null,
+    undefined,
+    'superseded-receipt'
+  )
+  const placer = new PullPlacer(
+    f.client,
+    fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      prefetchBytes: 0,
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  expect(await placer.place(f.change, f.sha, null, new Map(), new Map())).toBe(true)
+  expect(discarded).toEqual(['superseded-receipt'])
+  expect(fs.stages.size).toBe(0)
+  expect(await f.state.metadataKeys('pull-write:')).toEqual([])
+  expect(await f.state.metadataKeys('pull-cleanup:')).toEqual([])
+  expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+})
+
 it('drains the installation receipt after restarting between intent writes', async () => {
   const f = await fixture()
   const state = new DurableStateStore(new SimScheduler(3))

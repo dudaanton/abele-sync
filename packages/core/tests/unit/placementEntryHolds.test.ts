@@ -7,6 +7,7 @@ import { recoverPendingPullWrites } from '../../src/pullRecovery.js'
 import { recoverPullEvictions } from '../../src/pullEvictions.js'
 import { pull } from '../../src/puller.js'
 import type { EngineClient } from '../../src/engineClient.js'
+import { StateTransaction } from '../../src/stateTransaction.js'
 
 async function fixture(
   intent = true,
@@ -124,6 +125,7 @@ const placerEffects = {
   true
 >
 const pendingEffects = {
+  inTransaction: true,
   prepare: true,
   markMoveCompleted: true,
   settled: true,
@@ -199,6 +201,15 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   recoverPending: (f) => recoverPendingPullWrites(f.fs, f.state, ['f'], f.client),
   recoverAbsentMove: (f) => recoverPendingPullWrites(f.fs, f.state, ['f'], f.client),
   recoverEvictions: (f) => recoverPullEvictions(f.fs, f.state, undefined, undefined, f.client),
+  inTransaction: async (f) => {
+    const tx = new StateTransaction(f.state)
+    try {
+      await f.pending.inTransaction(tx).clear(f.change.file_id)
+      expect(tx.mutations).toEqual([])
+    } finally {
+      tx.close()
+    }
+  },
 }
 it('covers every public effectful placer and intent method', () => {
   for (const name of Object.keys(placerEffects)) expect(entries).toHaveProperty(name)

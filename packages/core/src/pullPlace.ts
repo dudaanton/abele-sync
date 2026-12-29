@@ -277,6 +277,7 @@ export class PullPlacer {
       if (pending.from !== null && (await this.fs.stat(pending.from)) === null) return false
       // Once the planned result is absent or edited, the intent cannot authorize a later save.
       await this.pending.clear(change.file_id, !!this.opts.peerPublications?.reconciliationOwner)
+      if (!this.shared) await this.pending.flushCleanup()
       return false
     }
     if (normalisePath(pending.target) !== change.path) return notWritten()
@@ -1069,9 +1070,7 @@ export class PullPlacer {
             })
           }
           await tx.setMeta?.(scanHintKey(entry.path), null)
-          await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
-            entry.fileId
-          )
+          await this.pending.inTransaction(tx).clear(entry.fileId)
           if (!ownsTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
           afterStateCommit(tx, () => this.opts.expected.clear(entry.path))
           recorded = true
@@ -1083,6 +1082,7 @@ export class PullPlacer {
       ? await peers.withEffectTurn(remove, this.opts.signal)
       : await remove()
     if (!recorded) return false
+    if (!this.shared) await this.pending.flushCleanup()
     if (!this.drainCompletedSerial) checkCancellation(this.opts.signal)
     if (!this.opts.signal?.aborted)
       await notifyApplied(this.opts, {
@@ -1199,6 +1199,20 @@ export class PullPlacer {
     fetched: Map<string, Uint8Array>,
     local: Map<string, StateEntry>,
     moveOnly = false,
+    recovery?: RecoveryPlacement
+  ): Promise<boolean | 'aside'> {
+    const result = await this.placeFile(change, sha, entry, fetched, local, moveOnly, recovery)
+    if (!this.shared) await this.pending.flushCleanup()
+    return result
+  }
+
+  private async placeFile(
+    change: ChangeItem,
+    sha: string,
+    entry: StateEntry | null,
+    fetched: Map<string, Uint8Array>,
+    local: Map<string, StateEntry>,
+    moveOnly: boolean,
     recovery?: RecoveryPlacement
   ): Promise<boolean | 'aside'> {
     if (await this.refusal(change, entry)) return false
@@ -1583,17 +1597,19 @@ export class PullPlacer {
       if (from === null)
         await transact(this.state, async (tx) => {
           await tx.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
-          await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).prepare(
-            change,
-            entry,
-            target,
-            from,
-            undefined,
-            receipt,
-            entry ? ((await this.fs.fileIdentity?.(target)) ?? undefined) : undefined,
-            undefined,
-            peers?.reconciliationOwner
-          )
+          await this.pending
+            .inTransaction(tx)
+            .prepare(
+              change,
+              entry,
+              target,
+              from,
+              undefined,
+              receipt,
+              entry ? ((await this.fs.fileIdentity?.(target)) ?? undefined) : undefined,
+              undefined,
+              peers?.reconciliationOwner
+            )
         })
       else await this.state.setMeta?.(`pull-base:${target}`, JSON.stringify({ base: entry }))
     }
@@ -2020,7 +2036,7 @@ export class PullPlacer {
         }
         if (privateStage) {
           await transact(this.state, async (tx) => {
-            const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
+            const writes = this.pending.inTransaction(tx)
             await writes.prepare(
               change,
               entry,
@@ -2104,7 +2120,7 @@ export class PullPlacer {
             }
             if (claimed) {
               await transact(this.state, async (tx) => {
-                const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
+                const writes = this.pending.inTransaction(tx)
                 await writes.clear(change.file_id, !!peers?.reconciliationOwner)
                 if ((await writes.stageId(change)) === stage.id) return
                 if (recreated)
@@ -2572,10 +2588,9 @@ export class PullPlacer {
       await tx.setMeta?.(`pull-base:${target}`, null)
       if (from !== null) await tx.setMeta?.(scanHintKey(from), null)
       if (stageId === undefined && receiptId === undefined)
-        await new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client).clear(
-          change.file_id,
-          !!this.opts.peerPublications?.reconciliationOwner
-        )
+        await this.pending
+          .inTransaction(tx)
+          .clear(change.file_id, !!this.opts.peerPublications?.reconciliationOwner)
       else await this.pending.publishCleanup(tx, change, underTurn)
       if (!underTurn && !this.drainCompletedSerial) checkCancellation(this.opts.signal)
       recorded = true

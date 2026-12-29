@@ -1629,7 +1629,6 @@ async function recoverStandalonePullWrites(
             }
           } else if (!stageMissing(error) || intent.stageId === undefined) throw error
           await placer.pending.clear(fileId)
-          await placer.pending.recoverCleanup(false)
         }
       }
       // adopt either recorded the completed installation or preserved both local bytes

@@ -70,6 +70,13 @@ export function isUnreceiptedMove(
 }
 
 type Decision = Pick<ChangeItem, 'file_id' | 'version_id'>
+type PullCleanup = {
+  key: string
+  pending: PendingPullWrite
+  publication?: boolean
+  acknowledged: boolean
+  done: boolean
+}
 export interface DecisionRetirement {
   held: Decision[]
 }
@@ -77,10 +84,7 @@ export interface DecisionRetirement {
 /** A store without durable metadata cannot prove a previous process's write; never infer it. */
 export class PendingPullWrites {
   private decisionIndex?: { image: string | null; versions: Set<string> }
-  private cleanups = new Map<
-    string,
-    Array<{ key: string; pending: PendingPullWrite; acknowledged: boolean; done: boolean }>
-  >()
+  private cleanups = new Map<string, PullCleanup[]>()
   constructor(
     private readonly state: StateStore,
     private readonly fs?: FileSystem,
@@ -88,6 +92,12 @@ export class PendingPullWrites {
     private readonly client: Pick<EngineClient, 'pathRefusal'> = {},
     private readonly signal?: AbortSignal
   ) {}
+
+  inTransaction(tx: StateStore): PendingPullWrites {
+    const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client, this.signal)
+    writes.cleanups = this.cleanups
+    return writes
+  }
 
   /** Include durable intent names even when the caller no longer has its old base. */
   async refused(
@@ -262,6 +272,9 @@ export class PendingPullWrites {
     } else {
       const previous = await this.read(change.file_id, true)
       if (previous?.stageId || previous?.receiptId) {
+        // A host can report the same stage before allocation and again on
+        // return. Its already durable intent needs no publication boundary.
+        if (JSON.stringify(previous) === JSON.stringify(pending)) return
         await transact(this.state, async (tx) => {
           await transferArtifacts(tx, await new PendingPullWrites(tx).read(change.file_id, true))
           await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
@@ -332,24 +345,19 @@ export class PendingPullWrites {
     if (this.signal?.aborted) return
     for (const cleanup of this.cleanups.get(change.file_id) ?? []) {
       if (
-        cleanup.pending.fileId !== change.file_id ||
+        !cleanup.publication ||
         cleanup.pending.versionId !== change.version_id ||
         !cleanup.acknowledged ||
         cleanup.done
       )
         continue
-      checkCancellation(this.signal)
-      if (cleanup.pending.stageId) {
-        if (discard) await discard(cleanup.pending.stageId)
-        else await discardPullStage(this.fs!, cleanup.pending.stageId)
-      }
-      checkCancellation(this.signal)
-      if (cleanup.pending.receiptId) await this.fs!.discardInstallation?.(cleanup.pending.receiptId)
-      cleanup.done = true
+      await this.discardCleanup(cleanup, discard)
     }
     const pending = await this.read(change.file_id)
     if (
-      this.cleanups.get(change.file_id)?.some((row) => row.pending.versionId === change.version_id)
+      this.cleanups
+        .get(change.file_id)
+        ?.some((row) => row.publication && row.pending.versionId === change.version_id)
     )
       return
     if (pending?.versionId === change.version_id) await this.retire(pending, discard)
@@ -375,7 +383,7 @@ export class PendingPullWrites {
     if (pending.restriction && restriction === 'release')
       await releaseReconciliation(tx, pending.fileId, pending.restriction)
     if (pending.stageId) pending.retiring = true
-    const key = await this.enqueueCleanup(tx, pending)
+    await this.enqueueCleanup(tx, pending, true)
     // Legacy stage replay keeps a retirement alias until discard. With a turn,
     // the cleanup record owns the stage as soon as the ledger acknowledges it.
     if (pending.stageId && !underTurn)
@@ -383,13 +391,6 @@ export class PendingPullWrites {
     // The restriction policy was applied above. clear() would also release
     // a restriction that has just been handed to current-head recovery.
     else await tx.setMeta!(keyFor(pending.fileId), null)
-    const cleanup = { key, pending, acknowledged: false, done: false }
-    const group = this.cleanups.get(pending.fileId) ?? []
-    group.push(cleanup)
-    this.cleanups.set(pending.fileId, group)
-    afterStateCommit(tx, () => {
-      cleanup.acknowledged = true
-    })
   }
 
   /** Revoke older placement authority alongside authoritative scope loss. */
@@ -428,12 +429,45 @@ export class PendingPullWrites {
     return true
   }
 
-  private async enqueueCleanup(tx: StateStore, pending: PendingPullWrite): Promise<string> {
+  private async enqueueCleanup(
+    tx: StateStore,
+    pending: PendingPullWrite,
+    publication = false
+  ): Promise<void> {
     const key = `pull-cleanup:${crypto.randomUUID()}`
     const next = await tx.getMeta!('pull-cleanup-head')
     await tx.setMeta!(key, JSON.stringify({ pending, next }))
     await tx.setMeta!('pull-cleanup-head', key)
-    return key
+    const cleanup = { key, pending, publication, acknowledged: false, done: false }
+    // A live publication must recognize its retirement alias even inside a
+    // savepoint. Other transfers only enter the batch after durable commit.
+    if (publication) this.trackCleanup(cleanup)
+    afterStateCommit(tx, () => {
+      cleanup.acknowledged = true
+      if (!publication) this.trackCleanup(cleanup)
+    })
+  }
+
+  private trackCleanup(cleanup: PullCleanup): void {
+    const id = cleanup.pending.fileId
+    const group = this.cleanups.get(id) ?? []
+    group.push(cleanup)
+    this.cleanups.set(id, group)
+  }
+
+  private async discardCleanup(
+    cleanup: PullCleanup,
+    discard?: (id: string) => Promise<void>
+  ): Promise<void> {
+    const { pending } = cleanup
+    checkCancellation(this.signal)
+    if (pending.stageId) {
+      if (discard) await discard(pending.stageId)
+      else await discardPullStage(this.fs!, pending.stageId)
+    }
+    checkCancellation(this.signal)
+    if (pending.receiptId) await this.fs!.discardInstallation?.(pending.receiptId)
+    cleanup.done = true
   }
 
   /** One acknowledgement batch per pull, never two extra commits per file. */
@@ -445,14 +479,16 @@ export class PendingPullWrites {
       await work.step()
       for (const row of group)
         if (
-          row.done &&
+          row.acknowledged &&
           !(await this.refused(row.pending.fileId, [
             row.pending.wirePath,
             row.pending.target,
             row.pending.from,
           ]))
-        )
+        ) {
+          if (!row.done) await this.discardCleanup(row)
           done.set(row.key, row.pending)
+        }
     }
     if (!done.size) return
     await commitAppliedSettlement(
@@ -558,13 +594,11 @@ export class PendingPullWrites {
       const { pending } = row
       if (await this.refused(pending.fileId, [pending.wirePath, pending.target, pending.from]))
         continue
-      checkCancellation(this.signal)
-      if (pending.stageId) await discardPullStage(this.fs!, pending.stageId)
-      checkCancellation(this.signal)
-      if (pending.receiptId) await this.fs!.discardInstallation?.(pending.receiptId)
-      const group = this.cleanups.get(pending.fileId) ?? []
-      group.push({ key: row.key, pending, acknowledged: true, done: true })
-      this.cleanups.set(pending.fileId, group)
+      const known = this.cleanups.get(pending.fileId)?.find(({ key }) => key === row.key)
+      const cleanup = known ?? { key: row.key, pending, acknowledged: true, done: false }
+      cleanup.acknowledged = true
+      if (!cleanup.done) await this.discardCleanup(cleanup)
+      if (!known) this.trackCleanup(cleanup)
     }
   }
 
