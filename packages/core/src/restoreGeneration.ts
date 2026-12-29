@@ -1,4 +1,4 @@
-import { transferGenerationRestrictions } from './pullReconciliation.js'
+import { currentHeadOwners, transferGenerationRestrictions } from './pullReconciliation.js'
 import { transact } from './stateTransaction.js'
 import type { StateEntry, StateStore } from './state.js'
 import { readReconciliation, requestReconciliation } from './reconciliation.js'
@@ -85,7 +85,8 @@ export async function reconcileGeneration(
     entries.length > 0 ||
     pullKeys.size > 0 ||
     (await state.getJournal()) !== null ||
-    (await state.getCursor()) > 0
+    (await state.getCursor()) > 0 ||
+    (await currentHeadOwners(state)).size > 0
   await transact(state, async (tx) => {
     if (recovering) {
       const localReconciliation = await readReconciliation(tx)
@@ -106,17 +107,15 @@ export async function reconcileGeneration(
           metadata,
         })
       )
-      for (const entry of entries) {
-        await work.step()
-        await tx.delete(entry.path)
-      }
-      // Classify claims against the ledger that will survive the reset.
-      // Old intents and capture metadata still fence the transfer.
       await transferGenerationRestrictions(
         tx,
         entries.map((entry) => entry.fileId),
         generation
       )
+      for (const entry of entries) {
+        await work.step()
+        await tx.delete(entry.path)
+      }
       await tx.setJournal(null)
       await tx.setCursor(0)
       for (const key of resetKeys) {

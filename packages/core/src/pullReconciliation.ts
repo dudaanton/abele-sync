@@ -6,6 +6,8 @@ import { transact } from './stateTransaction.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
 import { pathOccupant } from './pathOccupant.js'
 import { generationOf } from './pullHistory.js'
+import { PendingPullWrites } from './pullWrite.js'
+import { readStaged } from './defer.js'
 
 /** Names an uncertain commit can still publish when its result is replayed. */
 export async function journalRecoveryRestrictions(state: StateStore) {
@@ -512,29 +514,36 @@ export async function transferGenerationRestrictions(
   generation: string
 ) {
   const owners = await currentHeadOwners(tx)
+  const hadOwners = owners.size > 0
   const previous = await generationOf(tx)
+  const staged = new Set((await readStaged(tx)).map(({ file_id }) => file_id))
+  const journalBlocks = await journalRecoveryRestrictions(tx)
+  const pending = new PendingPullWrites(tx)
   const keys = await tx.metadataKeys?.(prefix + 'file:')
   if (keys)
     ids = [...keys.map((key) => decodeURIComponent(key.slice((prefix + 'file:').length))), ...ids]
   for (const id of new Set([...ids, ...owners.keys()])) {
     const record = await reconciliationById(tx, id)
     if (record?.generation === previous && owners.get(id) === record.revision) {
-      if (record.schema === 2) await writeReconciliation(tx, id, { ...record, generation })
-      else if (
-        record.interruptedMove &&
-        !(await tx.byFileId(id)) &&
-        (await tx.getMeta?.(`pull-write:${id}`)) == null &&
+      if (
+        (record.schema === 2 || record.interruptedMove) &&
+        !staged.has(id) &&
+        !journalBlocks(id, record.paths) &&
         (await tx.getMeta?.(`removal-source:${id}`)) == null &&
-        !record.artifacts.some(({ kind }) => kind === 'capture')
+        (await tx.getMeta?.(`pull-evict:${id}`)) == null &&
+        !record.artifacts.some(({ kind }) => kind === 'capture') &&
+        (await pending.retireRestoreHandoff(record))
       ) {
-        // The restored manifest will settle the identity. The old move
-        // evidence cannot classify surviving files in the new generation.
-        await writeReconciliation(tx, id, scanOnlyRecord(record, generation))
+        // Let the restored manifest account for the surviving public names.
+        await writeReconciliation(tx, id, null)
+        owners.delete(id)
+        continue
       }
+      if (record.schema === 2) await writeReconciliation(tx, id, { ...record, generation })
     }
     if (record) owners.set(id, record.revision)
   }
-  if (owners.size) await saveCurrentHeadOwners(tx, owners)
+  if (hadOwners || owners.size) await saveCurrentHeadOwners(tx, owners)
 }
 
 type RecoveryName =

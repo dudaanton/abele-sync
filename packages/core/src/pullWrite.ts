@@ -4,6 +4,7 @@ import {
   reconciliationByPath,
   releaseReconciliation,
   writeReconciliation,
+  type ReconciliationRecord,
 } from './pullReconciliation.js'
 import { generationOf } from './pullHistory.js'
 import { ScanWork } from './scanWork.js'
@@ -625,6 +626,41 @@ export class PendingPullWrites {
     if (!pending?.compatibilityHandoff) return
     await this.enqueueCleanup(tx, pending)
     await tx.setMeta?.(keyFor(fileId), null)
+  }
+
+  /** Retire an obsolete stage only when its private ownership is accounted for. */
+  async retireRestoreHandoff(record: ReconciliationRecord): Promise<boolean> {
+    const raw = await this.state.getMeta?.(keyFor(record.fileId))
+    let pending: PendingPullWrite | null = null
+    try {
+      if (raw != null) pending = decodePullIntent(raw, record.fileId)
+    } catch {
+      return false
+    }
+    if (
+      pending &&
+      (pending.compatibilityHandoff !== true ||
+        pending.heldOrder !== undefined ||
+        pending.rollback ||
+        pending.retiring ||
+        (pending.restriction !== undefined && pending.restriction !== record.revision) ||
+        !record.paths.includes(pending.target))
+    )
+      return false
+    const owns = (intent: PendingPullWrite | null, kind: string, id: string) =>
+      intent?.fileId === record.fileId &&
+      ((kind === 'stage' && intent.stageId === id) ||
+        (kind === 'receipt' && intent.receiptId === id))
+    let unmatched = record.artifacts.filter(({ kind, id }) => !owns(pending, kind, id))
+    if (unmatched.length) {
+      for await (const { pending: cleanup } of this.cleanupRecords(this.state)) {
+        unmatched = unmatched.filter(({ kind, id }) => !owns(cleanup, kind, id))
+        if (!unmatched.length) break
+      }
+      if (unmatched.length) return false
+    }
+    if (pending) await this.retireCompatibilityHandoff(this.state, record.fileId)
+    return true
   }
 
   async resumeCurrentHeadStage(change: ChangeItem, revision: string): Promise<void> {

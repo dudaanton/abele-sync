@@ -45,7 +45,7 @@ const connection = {
   limits: { max_file_bytes: 200 * 1024 * 1024, quota_bytes: null },
 }
 
-it.each(['startup only', 'B restored', 'empty restore', 'A restored'])(
+it.each(['startup only', 'B restored', 'empty restore', 'A restored', 'occupied target'])(
   'recovers the released buffered move checkpoint (%s)',
   async (scenario) => {
     const dir = await mkdtemp(join(tmpdir(), 'abele-pull-startup-'))
@@ -98,17 +98,13 @@ async function settleRestoredBufferedMove(
   })
   expect(await reconcileGeneration(state, 'restored-generation')).toBe(true)
   expect(await state.byFileId(old.fileId)).toBeNull()
-  expect(JSON.parse((await state.getMeta('reconciliation:v1:file:file'))!)).toMatchObject({
-    schema: 2,
-    generation: 'restored-generation',
-    baseline: null,
-    incoming: null,
-  })
+  expect(state.metadataKeys('reconciliation:v1:')).toEqual([])
+  expect(await state.getMeta('reconciliation-current-head')).toBeNull()
   const restoredBytes = Uint8Array.from(checkpoint.bytes)
   const head: ChangeItem = {
     file_id: scenario === 'B restored' ? 'other' : old.fileId,
     version_id: 'restored-version',
-    path: scenario === 'B restored' ? moved.path : old.path,
+    path: scenario === 'B restored' || scenario === 'occupied target' ? moved.path : old.path,
     sha: scenario === 'B restored' ? old.sha : await sha256(restoredBytes),
     size: old.size,
     mtime: moved.mtime,
@@ -123,28 +119,72 @@ async function settleRestoredBufferedMove(
   const outbound: CommitOp[] = []
   const commitRaw: EngineClient['commitRaw'] = async (ops) => {
     outbound.push(...ops)
-    if (ops.length !== 1 || ops[0]?.op !== 'modify')
-      throw new Error('unexpected outbound operation')
-    const row = { ...head, ...ops[0], version_id: 'edited', seq: 2 }
-    history.push(row)
-    return { body: { head_seq: 2, results: [{ ...row, status: 'applied' }] }, replayed: false }
+    const results = ops.map((op) => {
+      if (op.op !== 'modify' && op.op !== 'create')
+        throw new Error(`unexpected outbound operation: ${op.op}`)
+      // The binary create race keeps the restored head when mtimes are equal.
+      if (op.op === 'create' && op.path === head.path)
+        return {
+          ...head,
+          sha: head.sha!,
+          mtime: head.mtime!,
+          size: head.size!,
+          status: 'merged' as const,
+        }
+      const row = {
+        ...head,
+        ...op,
+        file_id: op.op === 'create' ? 'preserved' : op.file_id,
+        version_id: 'edited',
+        seq: (history.at(-1)?.seq ?? 0) + 1,
+      }
+      history.push(row)
+      return { ...row, status: 'applied' as const }
+    })
+    return { body: { head_seq: history.at(-1)?.seq ?? 0, results }, replayed: false }
   }
   const headSeq = () => history.at(-1)?.seq ?? 0
   const client = {
     commitRaw,
     hasBlob: async () => true,
     getBlob: async () => restoredBytes,
+    versionBytes: async () => restoredBytes,
     state: async () => ({
       head_seq: headSeq(),
       settings: { max_file_bytes: 10000, quota_bytes: null },
     }),
     manifest: async () => ({ items: history, next: null, head_seq: headSeq() }),
+    versions: async (id: string) => history.filter(({ file_id }) => file_id === id).reverse(),
     changes: async (cursor: number) => ({
       items: history.filter(({ seq }) => seq > cursor),
       next_since: headSeq(),
       head_seq: headSeq(),
     }),
   } as unknown as EngineClient
+  const engine = new SyncEngine({ fs, state, client, selective: selectiveDefaults() })
+  if (scenario === 'occupied target') {
+    await engine.sync()
+    await engine.sync()
+    expect(await fs.read(moved.path)).toEqual(restoredBytes)
+    const survivors = []
+    for await (const info of fs.list()) if (info.path !== moved.path) survivors.push(info.path)
+    expect(survivors).toHaveLength(1)
+    expect(await fs.read(survivors[0]!)).toEqual(Uint8Array.from(moved.bytes))
+    expect(await state.byFileId(old.fileId)).toMatchObject({
+      versionId: head.version_id,
+      path: moved.path,
+    })
+    expect(outbound).toHaveLength(2)
+    expect(outbound).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ op: 'create', path: survivors[0], sha: old.sha }),
+        expect.objectContaining({ op: 'create', path: moved.path, sha: old.sha }),
+      ])
+    )
+    expect(state.metadataKeys('reconciliation:v1:')).toEqual([])
+    expect(await state.getMeta('reconciliation-current-head')).toBeNull()
+    return
+  }
   const filter = { excluded: () => false }
   await pull(client, fs, state, { expected: new ExpectedWrites(), dirty: new Set(), filter })
   expect(state.metadataKeys('reconciliation:v1:')).toEqual([])
@@ -173,7 +213,6 @@ async function settleRestoredBufferedMove(
       path: moved.path,
     })
     await fs.writeAtomic(moved.path, edited, 3)
-    const engine = new SyncEngine({ fs, state, client, selective: selectiveDefaults() })
     await engine.sync()
     await engine.sync()
     expect(outbound).toEqual([
@@ -188,40 +227,63 @@ async function settleRestoredBufferedMove(
   }
 }
 
-it('opens a replica with a staged move handed to current-head recovery', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'abele-staged-move-'))
-  const image = releasedPulls.find(({ phase }) => phase === 'sealed-move')!
-  const options = { dir, key, fetch: async () => Response.json(connection) }
-  try {
-    const replica = await openNodeReplica(options)
+it.each([false, true])(
+  'opens a replica with a staged move handoff (restore=%s)',
+  async (restore) => {
+    const dir = await mkdtemp(join(tmpdir(), 'abele-staged-move-'))
+    const image = releasedPulls.find(({ phase }) => phase === 'sealed-move')!
+    const options = { dir, key, fetch: async () => Response.json(connection) }
+    let stageId: string
     try {
-      await replica.state.put(image.base)
-      const intent = JSON.parse(image.intent)
-      const stage = await replica.fs.beginAtomicWrite!('new.bin', 2, null)
-      await stage.append(0, Uint8Array.from(image.bytes))
-      await stage.seal({ sha: intent.sha, size: intent.size })
-      await replica.state.setMeta(
-        `pull-write:${image.base.fileId}`,
-        JSON.stringify({ ...intent, stageId: stage.id })
-      )
-      for (const file of image.files)
-        await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+      const replica = await openNodeReplica(options)
+      try {
+        await replica.state.put(image.base)
+        if (restore) await replica.state.setMeta(GENERATION_KEY, 'displaced-generation')
+        const intent = JSON.parse(image.intent)
+        const stage = await replica.fs.beginAtomicWrite!('new.bin', 2, null)
+        stageId = stage.id
+        await stage.append(0, Uint8Array.from(image.bytes))
+        await stage.seal({ sha: intent.sha, size: intent.size })
+        await replica.state.setMeta(
+          `pull-write:${image.base.fileId}`,
+          JSON.stringify({ ...intent, stageId: stage.id })
+        )
+        for (const file of image.files)
+          await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+      } finally {
+        replica.close()
+      }
+      const reopened = await openNodeReplica(options)
+      try {
+        const saved = reopened.state.getMeta(`pull-write:${image.base.fileId}`)
+        expect(JSON.parse(saved!)).toMatchObject({ compatibilityHandoff: true })
+        expect(await reopened.state.byFileId(image.base.fileId)).toEqual(image.base)
+        expect(await readFile(join(dir, 'new.bin'))).toEqual(Buffer.from(image.files[0]!.bytes))
+        if (restore) {
+          await settleRestoredBufferedMove(reopened, 'B restored')
+          expect(reopened.state.metadataKeys('pull-cleanup:')).toEqual([])
+          const stages = []
+          for await (const stage of reopened.fs.listStages!()) stages.push(stage.id)
+          expect(stages).not.toContain(stageId)
+        }
+      } finally {
+        reopened.close()
+      }
+      if (restore) {
+        const restarted = await openNodeReplica(options)
+        try {
+          expect(await restarted.fs.read('new.bin')).toEqual(Uint8Array.of(7, 8, 9))
+          expect(await restarted.state.byFileId('other')).toMatchObject({ versionId: 'edited' })
+          expect(restarted.state.metadataKeys('reconciliation:v1:')).toEqual([])
+        } finally {
+          restarted.close()
+        }
+      }
     } finally {
-      replica.close()
+      await rm(dir, { recursive: true, force: true })
     }
-    const reopened = await openNodeReplica(options)
-    try {
-      const saved = reopened.state.getMeta(`pull-write:${image.base.fileId}`)
-      expect(JSON.parse(saved!)).toMatchObject({ compatibilityHandoff: true })
-      expect(await reopened.state.byFileId(image.base.fileId)).toEqual(image.base)
-      expect(await readFile(join(dir, 'new.bin'))).toEqual(Buffer.from(image.files[0]!.bytes))
-    } finally {
-      reopened.close()
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true })
   }
-})
+)
 
 it.each([
   { saved: false, handedOff: false },
