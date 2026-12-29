@@ -861,7 +861,8 @@ export class Puller {
     for (const row of items) {
       const change = asCreate(row)
       const owner = this.recoveryOwners.get(row.file_id)
-      if (owner) await this.placer.pending.retireSupersededHandoff(change, owner, 'pull')
+      // Keep the current-head restriction through disposal of the old hand-off.
+      if (owner) await this.placer.pending.retireSupersededHandoff(change, owner)
       const adopted = await this.adoptedMoveRevision(change.file_id, generation)
       if (adopted) {
         captures.push({ change, fileId: change.file_id, revision: adopted, adoptedMove: true })
@@ -2081,6 +2082,7 @@ export class Puller {
 
   private async dispatchDepartures(): Promise<void> {
     const peers = this.opts.peerPublications
+    let revoked = false
     await dispatchDepartures(
       this.state,
       this.client,
@@ -2097,6 +2099,7 @@ export class Puller {
             row.generation
           )
         ) {
+          revoked = true
           await this.opts.retries?.succeeded(
             row.event.path,
             'recovery',
@@ -2106,6 +2109,10 @@ export class Puller {
         }
       }
     )
+    if (revoked) {
+      await this.placer.pending.recoverCleanup(false)
+      await this.placer.pending.flushCleanup()
+    }
   }
 
   /** A feed can route a permutation through an unoccupied temporary name.

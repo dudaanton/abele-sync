@@ -664,11 +664,7 @@ export class PendingPullWrites {
     })
   }
 
-  async retireSupersededHandoff(
-    change: ChangeItem,
-    revision: string,
-    cleanupOwner?: 'pull'
-  ): Promise<void> {
+  async retireSupersededHandoff(change: ChangeItem, revision: string): Promise<void> {
     if (await this.refused(change.file_id, [change.path, change.prev_path])) return
     const retired = await transact(this.state, async (tx) => {
       if ((await currentHeadOwners(tx)).get(change.file_id) !== revision) return false
@@ -682,7 +678,7 @@ export class PendingPullWrites {
       await this.retireCompatibilityHandoff(tx, change.file_id)
       return true
     })
-    if (retired && cleanupOwner !== 'pull') {
+    if (retired) {
       await this.recoverCleanup(false)
       await this.flushCleanup()
     }
