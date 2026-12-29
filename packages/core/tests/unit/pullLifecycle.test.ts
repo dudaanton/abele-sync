@@ -1441,28 +1441,43 @@ it.each([
   }
 )
 
-it.each([
+const passiveReplayEdits = [
+  'owner edit',
+  'owner departure',
+  'intermediate edit',
+  'intermediate respell',
+  'equal replacement',
+  'destination deferred',
+  'new head name',
+  'head deleted',
+] as const
+
+const passiveReplayCases = [
   { peer: false, streamed: false },
   { peer: false, streamed: true },
   { peer: true, streamed: false },
   { peer: true, streamed: true },
-])('replays passive placement cut points ($peer, $streamed)', async ({ peer, streamed }) => {
+].flatMap((topology) =>
+  (['initial cuts', 'replay cuts', ...passiveReplayEdits] as const).map((phase) => ({
+    ...topology,
+    phase,
+  }))
+)
+
+it.each(passiveReplayCases)('replays passive cuts ($peer, $streamed, $phase)', async (variant) => {
+  const { peer, streamed, phase } = variant
   const publish = streamed ? 'fs.stage.commit#1' : 'fs.conditionalFile#1'
-  const edits = [
-    'owner edit',
-    'owner departure',
-    'intermediate edit',
-    'intermediate respell',
-    'equal replacement',
-    'destination deferred',
-    'new head name',
-    'head deleted',
-  ] as const
-  const replay = async (firstCut = publish, secondCut?: string, edit?: (typeof edits)[number]) => {
+  const replay = async (
+    firstCut = publish,
+    secondCut?: string,
+    edit?: (typeof passiveReplayEdits)[number]
+  ) => {
     const scheduler = new SimScheduler(1)
     let state = new DurableStateStore(scheduler)
+    let writer = new DurableStateStore(scheduler)
     let fs = new MemoryStreamingFS(scheduler)
     const f = await seedDisplacedAliases(undefined, undefined, undefined, { state, fs })
+    await writer.put(f.foreign)
     let ownerPath = f.foreign.path
     let ownerBytes = f.old
     let intermediate = 'three.bin'
@@ -1587,6 +1602,7 @@ it.each([
       scheduler.crash()
       fs = fs.reopen()
       state = state.reopen()
+      writer = writer.reopen()
       traceDurableEffects()
     }
     const sync = async () => {
@@ -1640,6 +1656,84 @@ it.each([
     expect(await state.metadataKeys('reconciliation:v1:'), boundary).toEqual([])
     expect(await state.getJournal()).toBeNull()
     expect(fs.stages.size, boundary).toBe(0)
+    if (secondCut) {
+      const current = head as ChangeItem | null
+      const foreign = {
+        ...f.change,
+        file_id: f.foreign.fileId,
+        version_id: edit === 'owner departure' ? 'departed-owner' : f.foreign.versionId,
+        path: ownerPath,
+        sha: f.foreign.sha,
+        mtime: f.foreign.mtime,
+      }
+      const history: ChangeItem[] = []
+      const outbound: CommitOp[] = []
+      const commitRaw: EngineClient['commitRaw'] = async (ops) => {
+        outbound.push(...ops)
+        const results = ops.map((op) => {
+          if (op.op !== 'create' && op.op !== 'modify')
+            throw new Error(`unexpected outbound ${op.op}`)
+          const row = {
+            ...foreign,
+            ...op,
+            seq: 4 + history.length,
+            version_id: `writer-${history.length}`,
+            file_id: op.op === 'create' ? 'visible-duplicate' : op.file_id,
+            path: op.op === 'create' ? op.path : ownerPath,
+          }
+          history.push(row)
+          return { ...row, status: 'applied' as const }
+        })
+        return { body: { head_seq: history.at(-1)?.seq ?? 3, results }, replayed: false }
+      }
+      Object.assign(f.client, {
+        commitRaw,
+        hasBlob: async () => true,
+        state: async () => ({
+          head_seq: history.at(-1)?.seq ?? 3,
+          settings: { max_file_bytes: 10000, quota_bytes: null },
+        }),
+        manifest: async () => ({
+          items: current ? [foreign, current] : [foreign],
+          next: null,
+          head_seq: 3,
+        }),
+        changes: async (cursor: number) => ({
+          items: history.filter(({ seq }) => seq > cursor),
+          next_since: history.at(-1)?.seq ?? 3,
+          head_seq: history.at(-1)?.seq ?? 3,
+        }),
+      })
+      const engine = new SyncEngine({
+        fs,
+        state: writer,
+        client: f.client,
+        selective: selectiveDefaults(),
+        peerPublications: {
+          withEffectTurn: options.peerPublications?.withEffectTurn ?? peerEffectQueue(),
+          lookup: async () => ({ status: 'none' }),
+          lookupReconciliation: (key) => lookupReconciliation([state], key),
+          reconciliationOwner: 'writer',
+        },
+      })
+      await engine.sync()
+      await engine.sync()
+      const expectedOps = [
+        ...(edit === 'owner edit'
+          ? [expect.objectContaining({ op: 'modify', file_id: f.foreign.fileId })]
+          : []),
+        expect.objectContaining({
+          op: 'create',
+          path: intermediate,
+          sha: await sha256(intermediateBytes),
+        }),
+      ]
+      expect(outbound, boundary).toEqual(expectedOps)
+      expect(history).toHaveLength(expectedOps.length)
+      expect(history.some(({ op }) => op === 'delete')).toBe(false)
+      expect(await writer.getJournal()).toBeNull()
+      expect(await writer.metadataKeys('reconciliation:v1:')).toEqual([])
+    }
     return { beforeRestart: scheduler.points.slice(start, first), afterRestart: checkpoints }
   }
   const { beforeRestart, afterRestart } = await replay()
@@ -1647,12 +1741,14 @@ it.each([
     /^(state\.(setMeta|setCursor|put|delete|commit)|fs\.(conditionalFile|stage\..+)|saved\..+)#/.test(
       point
     )
-  for (const point of beforeRestart.filter(isEffect)) await replay(point)
-  for (const point of afterRestart.filter(isEffect)) await replay(publish, point)
-  for (const edit of edits) {
-    await replay(publish, undefined, edit)
+  if (phase === 'initial cuts') {
+    for (const point of beforeRestart.filter(isEffect)) await replay(point)
+  } else if (phase === 'replay cuts') {
+    for (const point of afterRestart.filter(isEffect)) await replay(publish, point)
+  } else {
+    await replay(publish, undefined, phase)
     for (const point of afterRestart.filter((point) => point.startsWith('saved.')))
-      await replay(publish, point, edit)
+      await replay(publish, point, phase)
   }
 })
 
