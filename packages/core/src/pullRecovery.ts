@@ -390,7 +390,7 @@ async function recoverPullWrites(
               (await tx.getMeta?.(`pull-write:${fileId}`)) === raw &&
               !(await readStaged(tx)).some((decision) => decision.file_id === fileId)
             )
-              await cleanup.retireCompatibilityHandoff(tx, fileId)
+              await cleanup.retireCompatibilityHandoff(tx, fileId, record)
           })
         }
         continue
@@ -850,16 +850,10 @@ async function recoverPullWrites(
                   ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
                 ],
         }
-        await writeReconciliation(
-          tx,
-          fileId,
-          passive
-            ? {
-                ...passive,
-                paths: [...new Set([...passive.paths, intent.target])],
-              }
-            : ordinary
-        )
+        const claim = passive
+          ? { ...passive, paths: [...new Set([...passive.paths, intent.target])] }
+          : ordinary
+        await writeReconciliation(tx, fileId, claim)
         owners.set(fileId, revision)
         await saveCurrentHeadOwners(tx, owners)
         if (
@@ -874,7 +868,7 @@ async function recoverPullWrites(
           // Neither authorizes placement before current-head selection.
           await tx.setMeta(owner, JSON.stringify({ ...intent, compatibilityHandoff: true }))
         } else {
-          await placer.pending.publishCleanup(tx, change, true, 'retain')
+          await placer.pending.publishCleanup(tx, change, true, 'retain', claim)
           if ((await tx.getMeta(owner)) !== null)
             throw new EngineError('conflict', 'pull intent changed during handoff')
         }

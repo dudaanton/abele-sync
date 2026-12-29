@@ -66,6 +66,7 @@ export class SettlingFileSystem implements FileSystem, BusyPaths {
   readonly conditionalFile?: FileSystem['conditionalFile']
   readonly conditionalOwnership?: FileSystem['conditionalOwnership']
   readonly conditionalCapture?: FileSystem['conditionalCapture']
+  readonly privateArtifactMissing?: FileSystem['privateArtifactMissing']
   readonly installedFile?: FileSystem['installedFile']
   readonly discardInstallation?: FileSystem['discardInstallation']
   readonly recoverConditionalFiles?: FileSystem['recoverConditionalFiles']
@@ -98,6 +99,8 @@ export class SettlingFileSystem implements FileSystem, BusyPaths {
     this.conditionalOwnership = disk.conditionalOwnership
     this.conditionalCapture = disk.conditionalCapture
     if (disk.installedFile) this.installedFile = disk.installedFile.bind(disk)
+    if (disk.privateArtifactMissing)
+      this.privateArtifactMissing = disk.privateArtifactMissing.bind(disk)
     if (disk.discardInstallation) this.discardInstallation = disk.discardInstallation.bind(disk)
     if (disk.recoverConditionalFiles)
       this.recoverConditionalFiles = disk.recoverConditionalFiles.bind(disk)

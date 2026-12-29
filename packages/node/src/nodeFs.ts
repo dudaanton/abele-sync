@@ -167,6 +167,19 @@ export class NodeFileSystem implements FileSystem {
     if (!this[pathAdmission](path).allowed) return Promise.resolve(false)
     return installedFile(this.base, receipt, path, sha)
   }
+  async privateArtifactMissing(kind: 'stage' | 'receipt', id: string): Promise<boolean> {
+    if (!(kind === 'stage' ? /^[a-f0-9]{32}$/ : /^[a-zA-Z0-9-]{1,128}$/).test(id)) return false
+    const folders = kind === 'stage' ? ['stages'] : ['installations', 'conditional']
+    for (const folder of folders) {
+      try {
+        await lstat(await containedIn(this.base, `${STATE_DIR}/${folder}/${id}`))
+        return false
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false
+      }
+    }
+    return true
+  }
   async discardInstallation(receipt: string): Promise<void> {
     await this.acknowledgePublication({ kind: 'installation', id: receipt })
     await discardInstallation(this.base, receipt, () => this.checkEffect())

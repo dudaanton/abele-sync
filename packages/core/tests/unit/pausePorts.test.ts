@@ -15,6 +15,7 @@ const ports = {
   pathKey: 'read',
   conditionalFile: 'effect',
   installedFile: 'read',
+  privateArtifactMissing: 'read',
   verifiedInstallation: 'read',
   fingerprintAfterAcceptance: 'read',
   boundedReadAvailable: 'read',

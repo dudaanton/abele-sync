@@ -223,7 +223,7 @@ export class V2EngineClient implements EngineClient {
     if (!connectionPrepared) await this.prepareConnection(signal)
     const generation = this.http.observedGeneration
     const work = new ScanWork({ signal })
-    if (await reconcileGeneration(state, generation, { signal })) {
+    if (await reconcileGeneration(state, generation, { signal, fs })) {
       this.files.clear()
       this.byteSources.clear()
       this.localNoteCache.clear()

@@ -1,4 +1,4 @@
-import { mkdtemp, rm, readFile, readdir, symlink, unlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, readFile, readdir, symlink, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -7,6 +7,7 @@ import {
   GENERATION_KEY,
   pull,
   reconcileGeneration,
+  recoverPullIntents,
   selectiveDefaults,
   sha256,
   SyncEngine,
@@ -82,6 +83,74 @@ it.each(['startup only', 'B restored', 'empty restore', 'A restored', 'occupied 
   }
 )
 
+it.each(['acknowledged', 'queued', 'released stale reference', 'unexplained artifact'])(
+  'restores over a receipt-only interrupted move (%s)',
+  async (scenario) => {
+    const dir = await mkdtemp(join(tmpdir(), 'abele-move-receipt-'))
+    const image = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
+    const receiptId = 'a'.repeat(32)
+    const claimKey = 'reconciliation:v1:file:file'
+    const options = { dir, key, fetch: async () => Response.json(connection) }
+    try {
+      let replica = await openNodeReplica(options)
+      try {
+        await replica.state.put(image.base)
+        await replica.state.setMeta(GENERATION_KEY, 'displaced-generation')
+        await replica.state.setMeta(
+          `pull-write:${image.base.fileId}`,
+          JSON.stringify({ ...JSON.parse(image.intent), format: 2, receiptId })
+        )
+        for (const file of image.files)
+          await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+        if (scenario === 'queued') {
+          await recoverPullIntents(replica.fs, replica.state, [image.base.fileId])
+        } else {
+          replica.close()
+          replica = await openNodeReplica(options)
+        }
+
+        expect(await replica.state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
+        expect(replica.state.metadataKeys('pull-cleanup:')).toHaveLength(
+          scenario === 'queued' ? 1 : 0
+        )
+        const claim = JSON.parse((await replica.state.getMeta(claimKey))!)
+        if (scenario === 'released stale reference' || scenario === 'unexplained artifact') {
+          if (scenario === 'unexplained artifact')
+            await mkdir(join(dir, '.abele-sync', 'installations', receiptId), { recursive: true })
+          await replica.state.setMeta(
+            claimKey,
+            JSON.stringify({ ...claim, artifacts: [{ kind: 'receipt', id: receiptId }] })
+          )
+        } else {
+          expect(claim.artifacts).toEqual([])
+        }
+        if (scenario === 'unexplained artifact') {
+          expect(
+            await reconcileGeneration(replica.state, 'restored-generation', { fs: replica.fs })
+          ).toBe(true)
+          expect(await replica.state.getMeta(claimKey)).toMatch(receiptId)
+          expect(await replica.fs.read('new.bin')).toEqual(Uint8Array.from(image.files[0]!.bytes))
+          return
+        }
+        await settleRestoredBufferedMove(replica, 'B restored')
+      } finally {
+        replica.close()
+      }
+      const restarted = await openNodeReplica(options)
+      try {
+        expect(await restarted.fs.read('new.bin')).toEqual(Uint8Array.of(7, 8, 9))
+        expect(await restarted.state.byFileId('other')).toMatchObject({ versionId: 'edited' })
+        expect(restarted.state.metadataKeys('reconciliation:v1:')).toEqual([])
+        expect(restarted.state.metadataKeys('pull-cleanup:')).toEqual([])
+      } finally {
+        restarted.close()
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+)
+
 async function settleRestoredBufferedMove(
   replica: Awaited<ReturnType<typeof openNodeReplica>>,
   scenario: string
@@ -96,7 +165,7 @@ async function settleRestoredBufferedMove(
     generation: 'displaced-generation',
     interruptedMove: true,
   })
-  expect(await reconcileGeneration(state, 'restored-generation')).toBe(true)
+  expect(await reconcileGeneration(state, 'restored-generation', { fs })).toBe(true)
   expect(await state.byFileId(old.fileId)).toBeNull()
   expect(state.metadataKeys('reconciliation:v1:')).toEqual([])
   expect(await state.getMeta('reconciliation-current-head')).toBeNull()

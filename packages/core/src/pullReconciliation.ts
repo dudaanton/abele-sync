@@ -511,7 +511,8 @@ export async function saveCurrentHeadOwners(tx: StateStore, owners: Map<string, 
 export async function transferGenerationRestrictions(
   tx: StateStore,
   ids: Iterable<string>,
-  generation: string
+  generation: string,
+  fs?: Pick<FileSystem, 'privateArtifactMissing'>
 ) {
   const owners = await currentHeadOwners(tx)
   const hadOwners = owners.size > 0
@@ -532,7 +533,7 @@ export async function transferGenerationRestrictions(
         (await tx.getMeta?.(`removal-source:${id}`)) == null &&
         (await tx.getMeta?.(`pull-evict:${id}`)) == null &&
         !record.artifacts.some(({ kind }) => kind === 'capture') &&
-        (await pending.retireRestoreHandoff(record))
+        (await pending.retireRestoreHandoff(record, fs))
       ) {
         // Let the restored manifest account for the surviving public names.
         await writeReconciliation(tx, id, null)

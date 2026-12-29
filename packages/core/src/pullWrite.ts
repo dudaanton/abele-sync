@@ -205,12 +205,14 @@ export class PendingPullWrites {
         receiptId: previous.receiptId === pending.receiptId ? undefined : previous.receiptId,
         stageId: previous.stageId === pending.stageId ? undefined : previous.stageId,
       }
-      if (superseded.receiptId || superseded.stageId) await this.enqueueCleanup(tx, superseded)
+      if (!superseded.receiptId && !superseded.stageId) return
+      await this.enqueueCleanup(tx, superseded)
+      return superseded
     }
     if (connection && base !== null) {
       await transact(this.state, async (tx) => {
         const previous = await new PendingPullWrites(tx).read(change.file_id, true)
-        await transferArtifacts(tx, previous)
+        const superseded = await transferArtifacts(tx, previous)
         const handoff = (await currentHeadOwners(tx)).get(change.file_id)
         if (handoff) {
           const restriction = await reconciliationById(tx, change.file_id)
@@ -225,10 +227,16 @@ export class PendingPullWrites {
             if ((await reconciliationByPath(tx, path)).some((row) => row.fileId !== change.file_id))
               throw new EngineError('conflict', 'current-head placement path is restricted')
           }
-          if (added.length)
+          const artifacts =
+            superseded &&
+            (superseded.restriction === undefined || superseded.restriction === handoff)
+              ? this.remainingArtifacts(restriction, superseded)
+              : restriction.artifacts
+          if (added.length || artifacts.length !== restriction.artifacts.length)
             await writeReconciliation(tx, change.file_id, {
               ...restriction,
               paths: [...restriction.paths, ...added],
+              artifacts,
             })
           await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
           return
@@ -371,7 +379,9 @@ export class PendingPullWrites {
     tx: StateStore,
     change: ChangeItem,
     underTurn = false,
-    restriction: 'release' | 'retain' = 'release'
+    restriction: 'release' | 'retain' = 'release',
+    // Startup validated the live intent and claimed this revision in this transaction.
+    handedOffClaim?: ReconciliationRecord
   ): Promise<void> {
     const current = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
     if (await current.refused(change.file_id, [change.path, change.prev_path])) return
@@ -391,7 +401,10 @@ export class PendingPullWrites {
       await tx.setMeta!(keyFor(pending.fileId), JSON.stringify(pending))
     // The restriction policy was applied above. clear() would also release
     // a restriction that has just been handed to current-head recovery.
-    else await tx.setMeta!(keyFor(pending.fileId), null)
+    else {
+      await tx.setMeta!(keyFor(pending.fileId), null)
+      if (handedOffClaim) await this.unlinkTransferredArtifacts(tx, handedOffClaim, pending)
+    }
   }
 
   /** Revoke older placement authority alongside authoritative scope loss. */
@@ -621,15 +634,42 @@ export class PendingPullWrites {
     } else await this.state.setMeta?.(keyFor(fileId), null)
   }
 
-  async retireCompatibilityHandoff(tx: StateStore, fileId: string): Promise<void> {
+  private async unlinkTransferredArtifacts(
+    tx: StateStore,
+    record: ReconciliationRecord,
+    pending: PendingPullWrite
+  ) {
+    const artifacts = this.remainingArtifacts(record, pending)
+    if (artifacts.length !== record.artifacts.length)
+      await writeReconciliation(tx, record.fileId, { ...record, artifacts })
+  }
+
+  private remainingArtifacts(record: ReconciliationRecord, pending: PendingPullWrite) {
+    return record.artifacts.filter(
+      ({ kind, id }) =>
+        !(kind === 'stage' && id === pending.stageId) &&
+        !(kind === 'receipt' && id === pending.receiptId)
+    )
+  }
+
+  async retireCompatibilityHandoff(
+    tx: StateStore,
+    fileId: string,
+    claim?: ReconciliationRecord
+  ): Promise<void> {
     const pending = await new PendingPullWrites(tx).read(fileId, true)
     if (!pending?.compatibilityHandoff) return
     await this.enqueueCleanup(tx, pending)
     await tx.setMeta?.(keyFor(fileId), null)
+    if (claim && (pending.restriction === undefined || pending.restriction === claim.revision))
+      await this.unlinkTransferredArtifacts(tx, claim, pending)
   }
 
   /** Retire an obsolete stage only when its private ownership is accounted for. */
-  async retireRestoreHandoff(record: ReconciliationRecord): Promise<boolean> {
+  async retireRestoreHandoff(
+    record: ReconciliationRecord,
+    fs?: Pick<FileSystem, 'privateArtifactMissing'>
+  ): Promise<boolean> {
     if (await this.refused(record.fileId, [...record.paths])) return false
     const raw = await this.state.getMeta?.(keyFor(record.fileId))
     let pending: PendingPullWrite | null = null
@@ -658,7 +698,14 @@ export class PendingPullWrites {
         unmatched = unmatched.filter(({ kind, id }) => !owns(cleanup, kind, id))
         if (!unmatched.length) break
       }
-      if (unmatched.length) return false
+      for (const { kind, id } of unmatched) {
+        if (
+          (kind !== 'stage' && kind !== 'receipt') ||
+          typeof id !== 'string' ||
+          (await fs?.privateArtifactMissing?.(kind, id)) !== true
+        )
+          return false
+      }
     }
     if (pending) await this.retireCompatibilityHandoff(this.state, record.fileId)
     return true
@@ -717,7 +764,12 @@ export class PendingPullWrites {
         saved.versionId === change.version_id
       )
         return false
-      await this.retireCompatibilityHandoff(tx, change.file_id)
+      const claim = await reconciliationById(tx, change.file_id)
+      await this.retireCompatibilityHandoff(
+        tx,
+        change.file_id,
+        claim?.revision === revision ? claim : undefined
+      )
       return true
     })
     if (retired) {

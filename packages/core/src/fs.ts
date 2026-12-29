@@ -112,6 +112,8 @@ export interface FileSystem extends Partial<StreamingFileSystem> {
    * bounded physical reads are currently available. Omission asserts openRead is
    * always bounded. False allows eager proofs/sweeps up to EAGER_READ_CAP only. */
   boundedReadAvailable?(path: string): Promise<boolean>
+  /** Restore-only proof that no private object exists for this reference. */
+  privateArtifactMissing?(kind: 'stage' | 'receipt', id: string): Promise<boolean>
   discardInstallation?(receipt: string): Promise<void>
   recoverConditionalFiles?(): Promise<void>
   /** Every regular file. Symlinks are skipped, directories are never yielded. */

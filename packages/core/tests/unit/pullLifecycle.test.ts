@@ -1,3 +1,4 @@
+import { decorateStateTransactions } from '../helpers/stateTransactions.js'
 import { DurableStateStore } from '../sim/durableState.js'
 import { EngineError } from '../../src/errors.js'
 import { fileErrors, FileRetries } from '../../src/fileRetry.js'
@@ -152,6 +153,46 @@ async function fixture() {
   } as unknown as EngineClient
   return { fs, state, bytes, sha, change, client }
 }
+it('adds no reads or transactions to ordinary receipt publication and cleanup', async () => {
+  const f = await fixture()
+  const counts = { transactions: 0, metadata: 0, reads: 0, privateProbes: 0 }
+  decorateStateTransactions(f.state, (state) => {
+    const transaction = state.transaction.bind(state)
+    const getMeta = state.getMeta!.bind(state)
+    state.transaction = (work) => {
+      counts.transactions++
+      return transaction(work)
+    }
+    state.getMeta = (key) => {
+      counts.metadata++
+      return getMeta(key)
+    }
+  })
+  const read = f.fs.read.bind(f.fs)
+  f.fs.read = (path) => {
+    counts.reads++
+    return read(path)
+  }
+  f.fs.privateArtifactMissing = async () => {
+    counts.privateProbes++
+    return true
+  }
+  await pull(
+    {
+      ...f.client,
+      getBlob: async () => f.bytes,
+      state: async () => ({ head_seq: 2 }),
+      manifest: async () => ({ items: [{ ...f.change, op: 'create' }], next: null, head_seq: 2 }),
+      changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+    } as unknown as EngineClient,
+    f.fs,
+    f.state,
+    { expected: new ExpectedWrites(), dirty: new Set(), filter: { excluded: () => false } }
+  )
+  expect(await f.state.byFileId('file')).toMatchObject({ versionId: 'new' })
+  expect(counts).toEqual({ transactions: 7, metadata: 78, reads: 0, privateProbes: 0 })
+})
+
 it.each([undefined, 11])(
   'recovery orders a receipt by its real sequence, never a synthetic one (seq=%s)',
   async (seq) => {

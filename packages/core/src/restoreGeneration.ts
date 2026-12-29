@@ -1,5 +1,6 @@
 import { currentHeadOwners, transferGenerationRestrictions } from './pullReconciliation.js'
 import { transact } from './stateTransaction.js'
+import type { FileSystem } from './fs.js'
 import type { StateEntry, StateStore } from './state.js'
 import { readReconciliation, requestReconciliation } from './reconciliation.js'
 import { AUTHORED_MARK, DEPARTURE_MARK, departureMarkKeys } from './departureMarks.js'
@@ -38,7 +39,7 @@ const RESET_KEYS = [
 export async function reconcileGeneration(
   state: StateStore,
   generation: string | undefined,
-  opts: ScanScheduling = {}
+  opts: ScanScheduling & { fs?: Pick<FileSystem, 'privateArtifactMissing'> } = {}
 ) {
   if (generation === undefined) return false // old server: unchanged behavior
   if (!state.getMeta || !state.setMeta)
@@ -110,7 +111,8 @@ export async function reconcileGeneration(
       await transferGenerationRestrictions(
         tx,
         entries.map((entry) => entry.fileId),
-        generation
+        generation,
+        opts.fs
       )
       for (const entry of entries) {
         await work.step()
