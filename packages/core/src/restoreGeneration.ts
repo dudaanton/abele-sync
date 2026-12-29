@@ -108,7 +108,8 @@ export async function reconcileGeneration(
       )
       await transferGenerationRestrictions(
         tx,
-        entries.map((entry) => entry.fileId)
+        entries.map((entry) => entry.fileId),
+        generation
       )
       for (const entry of entries) {
         await work.step()

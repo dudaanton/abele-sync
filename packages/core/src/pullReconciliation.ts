@@ -498,13 +498,24 @@ export async function saveCurrentHeadOwners(tx: StateStore, owners: Map<string, 
   await tx.setMeta?.(CURRENT_HEAD_OWNERS, owners.size ? JSON.stringify([...owners]) : null)
 }
 
-export async function transferGenerationRestrictions(tx: StateStore, ids: Iterable<string>) {
+export async function transferGenerationRestrictions(
+  tx: StateStore,
+  ids: Iterable<string>,
+  generation: string
+) {
   const owners = await currentHeadOwners(tx)
+  const previous = await generationOf(tx)
   const keys = await tx.metadataKeys?.(prefix + 'file:')
   if (keys)
     ids = [...keys.map((key) => decodeURIComponent(key.slice((prefix + 'file:').length))), ...ids]
-  for (const id of new Set(ids)) {
+  for (const id of new Set([...ids, ...owners.keys()])) {
     const record = await reconciliationById(tx, id)
+    if (
+      record?.schema === 2 &&
+      record.generation === previous &&
+      owners.get(id) === record.revision
+    )
+      await writeReconciliation(tx, id, { ...record, generation })
     if (record) owners.set(id, record.revision)
   }
   if (owners.size) await saveCurrentHeadOwners(tx, owners)

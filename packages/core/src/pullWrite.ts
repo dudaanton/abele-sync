@@ -659,6 +659,11 @@ export class PendingPullWrites {
               (await this.fs!.stat(pending.target)) === null)))
       )
         return
+      if (
+        (pending.from !== null || pending.base !== null) &&
+        (await reconciliationById(tx, change.file_id))?.schema === 2
+      )
+        return
       const { compatibilityHandoff: _, ...resumable } = pending
       await tx.setMeta?.(keyFor(change.file_id), JSON.stringify(resumable))
     })

@@ -257,6 +257,22 @@ export class LocalPaths {
         ?.some((candidate) => candidate.kind === 'file' && candidate.path === physicalPath) ?? false
     )
   }
+  hasOnlyAccountedFileAliases(
+    path: string,
+    aliases: readonly string[],
+    key: (name: string) => string
+  ): boolean {
+    const candidates = this.entries.get(path.normalize('NFC')) ?? []
+    return (
+      candidates.some((candidate) => candidate.path === path && candidate.kind === 'file') &&
+      candidates.every(
+        (candidate) =>
+          candidate.kind === 'file' &&
+          (candidate.path === path ||
+            (aliases.includes(candidate.path) && key(candidate.path) !== key(path)))
+      )
+    )
+  }
   directory(path: string): Candidate | undefined {
     return this.entries
       .get(path.normalize('NFC'))

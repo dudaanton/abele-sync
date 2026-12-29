@@ -163,6 +163,7 @@ export class PullPlacer {
       plannedPeerScreen?: boolean
       validatePreparedHead?: () => Promise<boolean>
       validatePreparedAuthority?: (fileId: string) => Promise<boolean>
+      passiveAliases?: readonly string[]
     },
     private readonly hash: (bytes: Uint8Array) => Promise<string>,
     private readonly sequenceKnown = true,
@@ -798,11 +799,20 @@ export class PullPlacer {
     // A fully collected remote snapshot can acknowledge fresh equal bytes directly.
     let target: string
     try {
+      const aliases = newest && entry === null ? this.opts.passiveAliases : undefined
+      const key = this.fs.pathKey?.bind(this.fs)
+      const inventory =
+        aliases && key ? await LocalPaths.forFile(this.fs, change.path, this.state) : undefined
       target = await resolveLocalFile(
         this.fs,
         this.state,
         change.path,
-        entry?.wirePath === change.path ? entry.path : undefined
+        entry?.wirePath === change.path
+          ? entry.path
+          : aliases && key && inventory?.hasOnlyAccountedFileAliases(change.path, aliases, key)
+            ? change.path
+            : undefined,
+        inventory
       )
     } catch (error) {
       if (!this.inTheWay(error) && !(error instanceof AbeleError && error.code === 'path_taken'))
@@ -841,7 +851,12 @@ export class PullPlacer {
     const before = await this.fs.stat(target)
     if (before === null) return false
     const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
-    if (this.opts.peerPublications && occupant && occupant.fileId !== change.file_id) return 'held'
+    if (
+      (this.opts.peerPublications || this.opts.passiveAliases) &&
+      occupant &&
+      occupant.fileId !== change.file_id
+    )
+      return 'held'
     if (
       !newest &&
       occupant !== null &&
@@ -1130,6 +1145,18 @@ export class PullPlacer {
     return saved.base === null || saved.base.sha !== sha
   }
 
+  private async passiveCreateAllowed(change: ChangeItem, target: string): Promise<boolean> {
+    const occupant = await pathOccupant(this.fs, this.state, target, change.file_id)
+    return (
+      (occupant === null || occupant.fileId === change.file_id) &&
+      (await this.fs.stat(target)) === null &&
+      !this.opts.dirty.has(change.path) &&
+      !this.opts.dirty.has(target) &&
+      !this.opts.defer?.(change.path) &&
+      !this.opts.defer?.(target.normalize('NFC'))
+    )
+  }
+
   private async clearPath(
     path: string,
     base: StateEntry,
@@ -1238,6 +1265,7 @@ export class PullPlacer {
     }
     const from = entry === null || entry.path === target ? null : entry.path
 
+    if (this.opts.passiveAliases && from !== null) return false
     if (!(await this.pending.authorizes(change, entry, target))) return false
     const peers = this.opts.peerPublications
     const peerAuthority = peers
@@ -1756,6 +1784,7 @@ export class PullPlacer {
         )
           return refuse()
         const have = await this.fs.stat(target)
+        if (this.opts.passiveAliases && have !== null) return refuse()
         if (recoveringAbsence && (have !== null || (await fromStat()) !== null)) return false
         const current =
           !recovery?.preservedTarget &&
@@ -1808,7 +1837,11 @@ export class PullPlacer {
                 effect: { kind: 'write', bytes, mtime: change.mtime ?? 0, receipt },
               },
               from === null,
-              peerAuthority
+              this.opts.passiveAliases
+                ? async () =>
+                    (!peerAuthority || (await peerAuthority())) &&
+                    (await this.passiveCreateAllowed(change, target))
+                : peerAuthority
             ))
           ) {
             this.opts.expected.clear(target)
@@ -2056,6 +2089,11 @@ export class PullPlacer {
           })
           claimed = true
         }
+        if (
+          this.opts.passiveAliases &&
+          (beforeTarget !== null || !(await this.passiveCreateAllowed(change, target)))
+        )
+          throw new EngineError('conflict', 'pull target changed before passive installation')
         if (
           from !== null &&
           beforeFrom !== null &&
@@ -2347,7 +2385,7 @@ export class PullPlacer {
       if (occupant.fileId === change.file_id) return { free: observed }
       // The arriving identity has no sequenced departure for its predecessor.
       // Keep that ledger row and object until its own effect can settle.
-      if (this.opts.peerPublications) return 'held'
+      if (this.opts.peerPublications || this.opts.passiveAliases) return 'held'
       await this.settlement()
       // Unknown hosts use conservative name equivalence. An alias may therefore
       // be a distinct public file: never evict it as an exact-path replacement.
@@ -2559,6 +2597,7 @@ export class PullPlacer {
       // Only a fresh authoritative snapshot may replace a verified equal
       // occupant. Saved intents cannot take this branch, even with equal bytes.
       if (occupant !== null && occupant.fileId !== change.file_id && freshReplacement !== null) {
+        if (this.opts.passiveAliases) return
         if (
           occupant.path !== target ||
           !replayAuthority(change.file_id, base, current, null) ||

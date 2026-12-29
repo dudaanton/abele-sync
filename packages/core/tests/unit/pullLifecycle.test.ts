@@ -33,7 +33,7 @@ import type { EngineClient } from '../../src/engineClient.js'
 import { recoverPendingPullWrites, recoverPullIntents } from '../../src/pullRecovery.js'
 
 async function seedCurrentHeadHandoff(
-  state: MemoryStateStore,
+  state: StateStore,
   entries: Record<string, string>,
   interruptedMove?: true
 ) {
@@ -1015,6 +1015,104 @@ it.each(['head', 'generation', 'revision'] as const)(
     })
   }
 )
+
+async function seedDisplacedAliases(
+  paths = ['one.bin', 'three.bin'],
+  intermediate = 'three.bin',
+  destination = 'file.bin',
+  storage?: { state: DurableStateStore; fs: FileSystem }
+) {
+  const f = { ...(await fixture()), ...storage }
+  f.change.path = destination
+  const old = new Uint8Array([1])
+  const foreign = {
+    path: 'one.bin',
+    wirePath: 'one.bin',
+    fileId: 'other',
+    versionId: 'other-head',
+    size: 1,
+    sha: await sha256(old),
+    mtime: 1,
+  }
+  await f.state.put(foreign)
+  await f.fs.writeAtomic(foreign.path, old, 1)
+  await f.fs.writeAtomic(intermediate, f.bytes, 2)
+  const id = f.change.file_id
+  await seedCurrentHeadHandoff(f.state, { [id]: paths[0]! }, true)
+  const record = (await reconciliationById(f.state, id))!
+  await writeReconciliation(f.state, id, {
+    ...record,
+    paths,
+    baseline: { ...foreign, fileId: id, versionId: 'old' },
+    incoming: { versionId: 'interrupted', sha: f.sha, size: 1 },
+  })
+  await f.state.setCursor(2)
+  Object.assign(f.client, {
+    getBlob: async () => f.bytes,
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+    state: async () => ({ head_seq: 2 }),
+    manifest: async () => ({ items: [f.change], next: null, head_seq: 2 }),
+  })
+  const options = {
+    expected: new ExpectedWrites(),
+    dirty: new Set<string>(),
+    filter: { excluded: () => false },
+  }
+  return { ...f, id, old, foreign, options }
+}
+
+it.each([
+  ['three.bin', 'one.bin'],
+  ['one.bin', 'three.bin'],
+])('recovers the Seed 7 checkpoint with alias order %s, %s', async (first, second) => {
+  const f = await seedDisplacedAliases([first, second])
+  const intermediate = await f.fs.fileIdentity?.('three.bin')
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.state.byFileId(f.id)).toMatchObject({ versionId: f.change.version_id })
+  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+  expect(await f.fs.read('three.bin')).toEqual(f.bytes)
+  expect(await f.fs.fileIdentity?.('three.bin')).toBe(intermediate)
+  expect(await f.fs.read('one.bin')).toEqual(f.old)
+  expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+  const names: string[] = []
+  for await (const info of f.fs.list()) names.push(info.path)
+  expect(names.sort()).toEqual(['file.bin', 'one.bin', 'three.bin'])
+})
+
+it.each([false, true])('holds a foreign destination row (present=%s)', async (present) => {
+  const f = await seedDisplacedAliases()
+  const path = f.change.path
+  await f.state.put({
+    ...f.foreign,
+    fileId: 'destination-owner',
+    path,
+    wirePath: path,
+    sha: f.sha,
+  })
+  if (present) await f.fs.writeAtomic(path, f.bytes, 2)
+  const before = await f.fs.stat(path)
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.state.byFileId(f.id)).toBeNull()
+  expect(await f.state.byFileId('destination-owner')).toMatchObject({ path })
+  expect(await f.fs.stat(path)).toEqual(before)
+  expect(await f.fs.read('three.bin')).toEqual(f.bytes)
+})
+
+it('adopts an exact selected NFC file beside a protected physical spelling', async () => {
+  const decomposed = 'e\u0301.bin'
+  const composed = 'é.bin'
+  const f = await seedDisplacedAliases(['one.bin', decomposed], decomposed, composed)
+  await f.fs.writeAtomic(composed, f.bytes, 2)
+  const original = await f.fs.fileIdentity?.(decomposed)
+  const selected = await f.fs.fileIdentity?.(composed)
+  expect(original).not.toEqual(selected)
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.state.byFileId(f.id)).toMatchObject({ path: composed })
+  expect(await f.fs.fileIdentity?.(decomposed)).toBe(original)
+  expect(await f.fs.fileIdentity?.(composed)).toBe(selected)
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+})
 
 it('preserves an edited move destination before retiring an absent head without a tombstone', async () => {
   const f = await fixture()

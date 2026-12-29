@@ -2,6 +2,7 @@ import { ConflictCopyError, moveToCopy } from './conflictCopy.js'
 import { MANIFEST_PAGE, readCurrentHeads } from './currentHeadInventory.js'
 import {
   currentHeadOwners,
+  passiveHandoff,
   planRecovery,
   type RecoveryFacts,
   reconciliationById,
@@ -29,6 +30,7 @@ import {
   placeWave,
 } from './placement.js'
 import { pathOccupant } from './pathOccupant.js'
+import { decodePullIntent } from './pullRecovery.js'
 import { hasStoredDirectoryRefusals } from './v2Directories.js'
 import { placementRefusal } from './placementRefusal.js'
 import { hostPathRefusal } from './pathAdmission.js'
@@ -298,6 +300,7 @@ export class Puller {
     installation?: { sha: string; receipt: string }
   } | null = null
   private recoveryOwners = new Map<string, string>()
+  private passiveOwners = new Map<string, ReconciliationRecord>()
 
   private wantsCurrentHead(id: string): boolean {
     return this.recoveryOwners.has(id)
@@ -406,6 +409,12 @@ export class Puller {
   async apply(changes: ChangeItem[]): Promise<void> {
     await this.finishWithCleanup(async () => {
       this.stagedReplay = true
+      const owners = await currentHeadOwners(this.state)
+      for (const change of changes) {
+        if (!owners.has(change.file_id)) continue
+        const record = await reconciliationById(this.state, change.file_id)
+        if (record?.schema === 2) this.passiveOwners.set(change.file_id, record)
+      }
       await this.refused.load()
       const cursor = await this.state.getCursor()
       await this.page(changes, async () => {
@@ -441,6 +450,7 @@ export class Puller {
     this.recoveryOwners = await currentHeadOwners(this.state)
     this.inventoryComplete = this.report.cursor > 0
     const generation = await generationOf(this.state)
+    if (this.recoveryOwners.size) await this.finishCurrentHeadOwners(new Map(), generation, true)
     await this.holds.load(generation)
     await this.refused.load(generation)
     const durable = this.holds.header
@@ -863,6 +873,14 @@ export class Puller {
       const owner = this.recoveryOwners.get(row.file_id)
       // Keep the current-head restriction through disposal of the old hand-off.
       if (owner) await this.placer.pending.retireSupersededHandoff(change, owner)
+      const passive = await this.protectAliases(row.file_id, row, generation)
+      if (passive !== null) {
+        if (passive) {
+          await this.placer.pending.resumeCurrentHeadStage(change, owner!)
+          changes.push(change)
+        } else this.hold(change)
+        continue
+      }
       const adopted = await this.adoptedMoveRevision(change.file_id, generation)
       if (adopted) {
         captures.push({ change, fileId: change.file_id, revision: adopted, adoptedMove: true })
@@ -1046,6 +1064,8 @@ export class Puller {
           this.peerCapturePlacement = null
         }
       }
+      // Standalone stages keep a retirement alias until the cleanup ack.
+      if (this.passiveOwners.size) await this.placer.pending.flushCleanup()
       await this.finishCurrentHeadOwners(selected, generation)
       if (items.length || changes.length || clearedAbsentHold) await this.save()
     } finally {
@@ -1067,7 +1087,7 @@ export class Puller {
       ? ({ kind: 'present', ownership: 'unverified' } as const)
       : ({ kind: 'absent' } as const)
     let target: RecoveryFacts['target'] = { kind: 'absent' }
-    for (const path of record.paths) {
+    for (const path of record.schema === 2 ? [] : record.paths) {
       if (path === entry.path || record.preservedCopies?.includes(path)) continue
       const observed = await this.fs.stat(path)
       if (!observed || this.opts.filter.excluded(path.normalize('NFC'), observed.size)) continue
@@ -1096,11 +1116,17 @@ export class Puller {
   ): Promise<boolean> {
     const revision = this.recoveryOwners.get(id)
     if (!revision) return true
+    const passive = await this.protectAliases(id, row, generation)
+    if (passive !== null) return passive
     const peers = this.opts.peerPublications
     const preserve = async () => {
       const record = await reconciliationById(this.state, id)
       if (!record) return true
-      if (record.revision !== revision || (await generationOf(this.state)) !== generation)
+      if (
+        record.schema === 2 ||
+        record.revision !== revision ||
+        (await generationOf(this.state)) !== generation
+      )
         return false
       if (
         (row && this.opts.filter.excluded(row.path, row.size)) ||
@@ -1536,11 +1562,55 @@ export class Puller {
     }
   }
 
+  private async protectAliases(id: string, row: ManifestItem | null, generation: string | null) {
+    const revision = this.recoveryOwners.get(id)
+    if (!revision) return null
+    const initial = await reconciliationById(this.state, id)
+    if (initial?.schema !== 2 && !initial?.interruptedMove) return null
+    const protect = () =>
+      transact(this.state, async (tx) => {
+        this.assertClaim()
+        const record = await reconciliationById(tx, id)
+        if (record?.revision !== revision || JSON.stringify(record) !== JSON.stringify(initial))
+          return false
+        const passive = await passiveHandoff(
+          this.fs,
+          tx,
+          record,
+          row?.path ?? null,
+          row?.version_id ?? null,
+          generation
+        )
+        if (passive === null) return null
+        if (passive === 'held') return false
+        const raw = await tx.getMeta?.(`pull-write:${id}`)
+        if (raw != null) {
+          const intent = decodePullIntent(raw, id)
+          if (
+            !intent.compatibilityHandoff &&
+            (record.schema === 1 || intent.base !== null || intent.from !== null || intent.rollback)
+          )
+            return false
+        }
+        if (record.schema === 1) await writeReconciliation(tx, id, passive)
+        return passive
+      })
+    const peers = this.opts.peerPublications
+    const result = peers?.withEffectTurn
+      ? await peers.withEffectTurn(protect, this.opts.signal)
+      : await protect()
+    if (result === null || result === false) return result
+    this.passiveOwners.set(id, result)
+    return true
+  }
+
   private async finishCurrentHeadOwners(
     selected: Map<string, ManifestItem>,
-    generation: string | null
+    generation: string | null,
+    committedOnly = false
   ) {
     for (const [id, revision] of this.recoveryOwners) {
+      if (committedOnly && (await reconciliationById(this.state, id))?.schema !== 2) continue
       const finish = () =>
         transact(this.state, async (tx) => {
           if ((await generationOf(tx)) !== generation) return
@@ -1548,12 +1618,41 @@ export class Puller {
           if (owners.get(id) !== revision || this.heldFiles.has(id)) return
           const record = await reconciliationById(tx, id)
           if (record && record.revision !== revision) return
+          if (committedOnly && record?.schema !== 2) return
+          if (record?.schema === 2) {
+            if (record.generation !== generation) return
+            const raw = await tx.getMeta?.(`pull-write:${id}`)
+            if (raw != null && !decodePullIntent(raw, id).compatibilityHandoff) return
+            if ((await readStaged(tx)).some(({ file_id }) => file_id === id)) return
+          }
           const row = selected.get(id)
           const entry = await tx.byFileId(id)
+          if (
+            record?.schema === 2 &&
+            (await passiveHandoff(
+              this.fs,
+              tx,
+              record,
+              row?.path ?? entry?.wirePath ?? null,
+              row?.version_id ?? entry?.versionId ?? null,
+              generation
+            )) === 'held'
+          )
+            return
           const excludedHead = row && this.opts.filter.excluded(row.path, row.size)
           const settledExclusion =
             excludedHead && (!entry || this.opts.filter.excluded(entry.path, entry.size))
-          if (!settledExclusion && (row ? entry?.versionId !== row.version_id : entry !== null))
+          if (committedOnly) {
+            if (
+              !entry ||
+              !(await olderPull(tx, { file_id: id, seq: 0 }, entry, true)) ||
+              !(await this.fs.stat(entry.path))
+            )
+              return
+          } else if (
+            !settledExclusion &&
+            (row ? entry?.versionId !== row.version_id : entry !== null)
+          )
             return
           if (
             row &&
@@ -1561,7 +1660,7 @@ export class Puller {
             (!entry || entry.wirePath !== row.path || (await this.fs.stat(entry.path)) === null)
           )
             return
-          for (const path of record?.paths ?? []) {
+          for (const path of record?.schema === 2 ? [] : (record?.paths ?? [])) {
             if (path === entry?.path || record?.preservedCopies?.includes(path)) continue
             const info = await this.fs.stat(path)
             if (!info) continue
@@ -1611,10 +1710,13 @@ export class Puller {
           await this.placer.pending.retireCompatibilityHandoff(tx, id)
           owners.delete(id)
           await saveCurrentHeadOwners(tx, owners)
+          return owners
         })
       const peers = this.opts.peerPublications
-      if (peers?.withEffectTurn) await peers.withEffectTurn(finish, this.opts.signal)
-      else await finish()
+      const remaining = peers?.withEffectTurn
+        ? await peers.withEffectTurn(finish, this.opts.signal)
+        : await finish()
+      if (remaining) this.recoveryOwners = remaining
     }
   }
 
@@ -2542,6 +2644,10 @@ export class Puller {
                   peers?.screenedPlainCreate(change) === true,
                 validatePreparedHead: this.validatePreparedHead,
                 validatePreparedAuthority: this.validatePreparedAuthority,
+                passiveAliases:
+                  this.currentHeadPlacement || this.stagedReplay
+                    ? this.passiveOwners.get(change.file_id)?.paths
+                    : undefined,
               },
               this.hash,
               true,
