@@ -106,15 +106,17 @@ export async function reconcileGeneration(
           metadata,
         })
       )
+      for (const entry of entries) {
+        await work.step()
+        await tx.delete(entry.path)
+      }
+      // Classify claims against the ledger that will survive the reset.
+      // Old intents and capture metadata still fence the transfer.
       await transferGenerationRestrictions(
         tx,
         entries.map((entry) => entry.fileId),
         generation
       )
-      for (const entry of entries) {
-        await work.step()
-        await tx.delete(entry.path)
-      }
       await tx.setJournal(null)
       await tx.setCursor(0)
       for (const key of resetKeys) {

@@ -2,8 +2,17 @@ import { mkdtemp, rm, readFile, readdir, symlink, unlink } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { selectiveDefaults, sha256, SyncEngine } from '@abele/sync-core'
-import { encodeAccessToken } from '@abele/sync-protocol'
+import {
+  ExpectedWrites,
+  GENERATION_KEY,
+  pull,
+  reconcileGeneration,
+  selectiveDefaults,
+  sha256,
+  SyncEngine,
+  type EngineClient,
+} from '@abele/sync-core'
+import { encodeAccessToken, type ChangeItem, type CommitOp } from '@abele/sync-protocol'
 import releasedPulls from '../../../core/tests/fixtures/released-pull-5ee4498.json' with { type: 'json' }
 import {
   openNodeReplica,
@@ -36,36 +45,148 @@ const connection = {
   limits: { max_file_bytes: 200 * 1024 * 1024, quota_bytes: null },
 }
 
-it('converts an interrupted released pull during Node startup', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'abele-pull-startup-'))
-  const image = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
-  const transport = vi.fn(async () => Response.json(connection))
-  const options = { dir, key, fetch: transport }
-  try {
-    const replica = await openNodeReplica(options)
+it.each(['startup only', 'B restored', 'empty restore', 'A restored'])(
+  'recovers the released buffered move checkpoint (%s)',
+  async (scenario) => {
+    const dir = await mkdtemp(join(tmpdir(), 'abele-pull-startup-'))
+    const image = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
+    const transport = vi.fn(async () => Response.json(connection))
+    const options = { dir, key, fetch: transport }
     try {
-      await replica.state.put(image.base)
-      replica.state.setMeta(`pull-write:${image.base.fileId}`, image.intent)
-      for (const file of image.files)
-        await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+      const replica = await openNodeReplica(options)
+      try {
+        await replica.state.put(image.base)
+        if (scenario !== 'startup only')
+          await replica.state.setMeta(GENERATION_KEY, 'displaced-generation')
+        replica.state.setMeta(`pull-write:${image.base.fileId}`, image.intent)
+        for (const file of image.files)
+          await replica.fs.writeAtomic(file.path, Uint8Array.from(file.bytes), file.mtime)
+      } finally {
+        replica.close()
+      }
+      transport.mockClear()
+      const reopened = await openNodeReplica(options)
+      try {
+        expect(transport).toHaveBeenCalledTimes(1)
+        expect(reopened.state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
+        expect(await reopened.state.byFileId(image.base.fileId)).toEqual(image.base)
+        for (const file of image.files)
+          expect(await readFile(join(dir, file.path))).toEqual(Buffer.from(file.bytes))
+        if (scenario !== 'startup only') await settleRestoredBufferedMove(reopened, scenario)
+      } finally {
+        reopened.close()
+      }
     } finally {
-      replica.close()
+      await rm(dir, { recursive: true, force: true })
     }
-    transport.mockClear()
-    const reopened = await openNodeReplica(options)
-    try {
-      expect(transport).toHaveBeenCalledTimes(1)
-      expect(reopened.state.getMeta(`pull-write:${image.base.fileId}`)).toBeNull()
-      expect(await reopened.state.byFileId(image.base.fileId)).toEqual(image.base)
-      for (const file of image.files)
-        expect(await readFile(join(dir, file.path))).toEqual(Buffer.from(file.bytes))
-    } finally {
-      reopened.close()
-    }
-  } finally {
-    await rm(dir, { recursive: true, force: true })
   }
-})
+)
+
+async function settleRestoredBufferedMove(
+  replica: Awaited<ReturnType<typeof openNodeReplica>>,
+  scenario: string
+) {
+  const { fs, state } = replica
+  const checkpoint = releasedPulls.find(({ phase }) => phase === 'buffered-move')!
+  const old = checkpoint.base
+  const moved = checkpoint.files[0]!
+  const object = await fs.fileIdentity?.(moved.path)
+  expect(JSON.parse((await state.getMeta('reconciliation:v1:file:file'))!)).toMatchObject({
+    schema: 1,
+    generation: 'displaced-generation',
+    interruptedMove: true,
+  })
+  expect(await reconcileGeneration(state, 'restored-generation')).toBe(true)
+  expect(await state.byFileId(old.fileId)).toBeNull()
+  expect(JSON.parse((await state.getMeta('reconciliation:v1:file:file'))!)).toMatchObject({
+    schema: 2,
+    generation: 'restored-generation',
+    baseline: null,
+    incoming: null,
+  })
+  const restoredBytes = Uint8Array.from(checkpoint.bytes)
+  const head: ChangeItem = {
+    file_id: scenario === 'B restored' ? 'other' : old.fileId,
+    version_id: 'restored-version',
+    path: scenario === 'B restored' ? moved.path : old.path,
+    sha: scenario === 'B restored' ? old.sha : await sha256(restoredBytes),
+    size: old.size,
+    mtime: moved.mtime,
+    seq: 1,
+    op: 'create',
+    prev_path: null,
+    kind: 'attachment',
+    actor: { kind: 'system', id: 'server', name: 'server' },
+    at: '',
+  }
+  const history: ChangeItem[] = scenario === 'empty restore' ? [] : [head]
+  const outbound: CommitOp[] = []
+  const commitRaw: EngineClient['commitRaw'] = async (ops) => {
+    outbound.push(...ops)
+    if (ops.length !== 1 || ops[0]?.op !== 'modify')
+      throw new Error('unexpected outbound operation')
+    const row = { ...head, ...ops[0], version_id: 'edited', seq: 2 }
+    history.push(row)
+    return { body: { head_seq: 2, results: [{ ...row, status: 'applied' }] }, replayed: false }
+  }
+  const headSeq = () => history.at(-1)?.seq ?? 0
+  const client = {
+    commitRaw,
+    hasBlob: async () => true,
+    getBlob: async () => restoredBytes,
+    state: async () => ({
+      head_seq: headSeq(),
+      settings: { max_file_bytes: 10000, quota_bytes: null },
+    }),
+    manifest: async () => ({ items: history, next: null, head_seq: headSeq() }),
+    changes: async (cursor: number) => ({
+      items: history.filter(({ seq }) => seq > cursor),
+      next_since: headSeq(),
+      head_seq: headSeq(),
+    }),
+  } as unknown as EngineClient
+  const filter = { excluded: () => false }
+  await pull(client, fs, state, { expected: new ExpectedWrites(), dirty: new Set(), filter })
+  expect(state.metadataKeys('reconciliation:v1:')).toEqual([])
+  expect(await state.getMeta('reconciliation-current-head')).toBeNull()
+  expect(await fs.fileIdentity?.(moved.path)).toBe(object)
+  expect(await fs.read(moved.path)).toEqual(Uint8Array.from(moved.bytes))
+  const names: string[] = []
+  for await (const info of fs.list()) names.push(info.path)
+  expect(names.sort()).toEqual(
+    scenario === 'A restored' ? [moved.path, old.path].sort() : [moved.path]
+  )
+  if (scenario === 'A restored') {
+    expect(await fs.read(old.path)).toEqual(restoredBytes)
+    expect(await state.byFileId(old.fileId)).toMatchObject({
+      versionId: head.version_id,
+      path: old.path,
+    })
+  } else {
+    expect(await fs.stat(old.path)).toBeNull()
+    expect(await state.byFileId(old.fileId)).toBeNull()
+  }
+  if (scenario === 'B restored') {
+    const edited = Uint8Array.of(7, 8, 9)
+    expect(await state.byFileId(head.file_id)).toMatchObject({
+      versionId: head.version_id,
+      path: moved.path,
+    })
+    await fs.writeAtomic(moved.path, edited, 3)
+    const engine = new SyncEngine({ fs, state, client, selective: selectiveDefaults() })
+    await engine.sync()
+    await engine.sync()
+    expect(outbound).toEqual([
+      expect.objectContaining({
+        op: 'modify',
+        file_id: head.file_id,
+        base_version_id: head.version_id,
+        sha: await sha256(edited),
+      }),
+    ])
+    expect(await state.byFileId(head.file_id)).toMatchObject({ versionId: 'edited' })
+  }
+}
 
 it('opens a replica with a staged move handed to current-head recovery', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'abele-staged-move-'))
