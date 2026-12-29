@@ -4,6 +4,8 @@ import { caseKey } from '@abele/sync-protocol'
 import type { StateEntry, StateStore } from './state.js'
 import { transact } from './stateTransaction.js'
 import { ScanWork, scanScheduling } from './scanWork.js'
+import { pathOccupant } from './pathOccupant.js'
+import { generationOf } from './pullHistory.js'
 
 /** Names an uncertain commit can still publish when its result is replayed. */
 export async function journalRecoveryRestrictions(state: StateStore) {
@@ -36,7 +38,7 @@ export async function journalRecoveryRestrictions(state: StateStore) {
 }
 
 export interface ReconciliationRecord {
-  schema: 1
+  schema: 1 | 2
   connection: string
   generation: string | null
   revision: string
@@ -67,9 +69,105 @@ export async function reconciliationById(
 function decodeRecord(raw: string | null | undefined, id: string): ReconciliationRecord | null {
   if (raw == null) return null
   const record = JSON.parse(raw) as ReconciliationRecord
-  if (record.schema !== 1 || record.fileId !== id || !Array.isArray(record.paths))
+  if (
+    (record.schema !== 1 && record.schema !== 2) ||
+    record.fileId !== id ||
+    !Array.isArray(record.paths) ||
+    (record.schema === 2 && !validPassiveRecord(record))
+  )
     throw new Error('reconciliation state unreadable')
   return record
+}
+
+function validPassiveRecord(record: ReconciliationRecord): boolean {
+  return (
+    typeof record.connection === 'string' &&
+    (record.generation === null || typeof record.generation === 'string') &&
+    typeof record.revision === 'string' &&
+    record.paths.length > 0 &&
+    record.paths.every((path) => typeof path === 'string' && path.length > 0) &&
+    record.baseline === null &&
+    record.incoming === null &&
+    record.baselineIdentity === undefined &&
+    record.interruptedMove === undefined &&
+    record.uninstalledCreate === undefined &&
+    record.movedObject === undefined &&
+    record.preservedCopies === undefined &&
+    Array.isArray(record.artifacts) &&
+    record.artifacts.every(
+      (artifact) =>
+        artifact != null &&
+        (artifact.kind === 'stage' || artifact.kind === 'receipt') &&
+        typeof artifact.id === 'string' &&
+        artifact.id.length > 0
+    )
+  )
+}
+
+export async function foreignReconciliationOccupant(
+  fs: FileSystem,
+  tx: StateStore,
+  id: string,
+  path: string
+): Promise<boolean> {
+  const occupant = await pathOccupant(fs, tx, path, id)
+  return occupant !== null && occupant.fileId !== id
+}
+
+/** A foreign ledger row can justify leaving aliases alone. */
+export async function passiveHandoff(
+  fs: FileSystem,
+  tx: StateStore,
+  record: ReconciliationRecord,
+  target: string | null,
+  version: string | null,
+  generation: string | null
+): Promise<ReconciliationRecord | 'held' | null> {
+  if (record.schema === 1 && !record.interruptedMove) return null
+  const id = record.fileId
+  const entry = await tx.byFileId(id)
+  if (record.schema === 1 && entry && (entry.versionId !== version || entry.wirePath !== target))
+    return null
+  if (target !== null && (await foreignReconciliationOccupant(fs, tx, id, target))) return 'held'
+  if (
+    entry &&
+    entry.path !== target &&
+    (await foreignReconciliationOccupant(fs, tx, id, entry.path))
+  )
+    return 'held'
+  if (record.schema === 1) {
+    let foreign = false
+    for (const path of record.paths) {
+      if (record.preservedCopies?.includes(path)) continue
+      if (await foreignReconciliationOccupant(fs, tx, id, path)) {
+        foreign = true
+        break
+      }
+    }
+    if (!foreign) return null
+  }
+  if (
+    record.generation !== generation ||
+    (await generationOf(tx)) !== generation ||
+    (await currentHeadOwners(tx)).get(id) !== record.revision ||
+    record.artifacts.some(({ kind }) => kind === 'capture')
+  )
+    return 'held'
+  const paths = target === null ? record.paths : [...record.paths, target]
+  if ((await journalRecoveryRestrictions(tx))(id, paths)) return 'held'
+  for (const path of paths)
+    if ((await reconciliationByPath(tx, path)).some((other) => other.fileId !== id)) return 'held'
+  return {
+    schema: 2,
+    connection: record.connection,
+    generation,
+    revision: record.revision,
+    fileId: id,
+    paths: record.paths,
+    artifacts: record.artifacts,
+    baseline: null,
+    incoming: null,
+  }
 }
 
 async function indexedIds(state: StateStore, path: string): Promise<string[]> {
@@ -107,7 +205,12 @@ export async function writeReconciliation(
   record: ReconciliationRecord | null
 ): Promise<void> {
   if (!tx.getMeta || !tx.setMeta) throw new Error('reconciliation storage unavailable')
-  if (record && (record.fileId !== id || !record.paths.length))
+  if (
+    record &&
+    (record.fileId !== id ||
+      !record.paths.length ||
+      (record.schema === 2 && !validPassiveRecord(record)))
+  )
     throw new Error('invalid reconciliation record')
   const previous = await reconciliationById(tx, id)
   const next = new Set((record?.paths ?? []).map(pathKey))
@@ -338,6 +441,10 @@ export async function recoveryScanPaths(
     if (!record || (owners && owners.get(id) !== record.revision)) continue
     if (settleOwnerless && (await releaseOwnerlessRestriction(state, record))) continue
     for (const path of record.paths) paths.add(caseKey(path))
+    if (record.schema === 2) {
+      const entry = await state.byFileId(id)
+      if (entry) paths.add(caseKey(entry.wirePath))
+    }
   }
   for (const key of noPullIntents ? [] : ((await state.metadataKeys?.('pull-write:')) ?? [])) {
     await work.step()
