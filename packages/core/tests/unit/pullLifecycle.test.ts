@@ -16,7 +16,7 @@ import {
   writeReconciliation,
 } from '../../src/pullReconciliation.js'
 import { peerEffectQueue } from '../../src/peerEffectQueue.js'
-import type { ChangeItem } from '@abele/sync-protocol'
+import type { ChangeItem, CommitOp } from '@abele/sync-protocol'
 import { MemoryFileSystem, type FileSystem } from '../../src/fs.js'
 import {
   MemoryStateStore,
@@ -28,6 +28,9 @@ import { ExpectedWrites } from '../../src/echo.js'
 import { applyStaged, pull } from '../../src/puller.js'
 import { sha256 } from '../../src/hash.js'
 import { SyncEngine } from '../../src/engine.js'
+import { scan } from '../../src/scanner.js'
+import { recoverOrphanStages } from '../../src/stageRecovery.js'
+import type { AtomicStage } from '../../src/streaming.js'
 import { selectiveDefaults } from '../../src/selective.js'
 import type { EngineClient } from '../../src/engineClient.js'
 import { recoverPendingPullWrites, recoverPullIntents } from '../../src/pullRecovery.js'
@@ -1020,14 +1023,15 @@ async function seedDisplacedAliases(
   paths = ['one.bin', 'three.bin'],
   intermediate = 'three.bin',
   destination = 'file.bin',
-  storage?: { state: DurableStateStore; fs: FileSystem }
+  storage?: { state?: DurableStateStore; fs: FileSystem },
+  foreignPath = 'one.bin'
 ) {
   const f = { ...(await fixture()), ...storage }
   f.change.path = destination
   const old = new Uint8Array([1])
   const foreign = {
-    path: 'one.bin',
-    wirePath: 'one.bin',
+    path: foreignPath,
+    wirePath: foreignPath,
     fileId: 'other',
     versionId: 'other-head',
     size: 1,
@@ -1113,6 +1117,498 @@ it('adopts an exact selected NFC file beside a protected physical spelling', asy
   expect(await f.fs.fileIdentity?.(composed)).toBe(selected)
   expect(await reconciliationById(f.state, f.id)).toBeNull()
 })
+
+it.each([
+  { names: ['one.bin', 'ONE.bin', 'file.bin'], fold: false, edited: true },
+  { names: ['one.bin', 'Image.bin', 'image.bin'], fold: false, equal: true },
+  { names: ['owner/old.bin', 'intermediate/three.bin', 'file.bin'], fold: true, respell: true },
+  {
+    names: ['owner/old.bin', 'intermediate/three.bin', 'file.bin'],
+    fold: true,
+    installed: true,
+    respell: true,
+  },
+  { names: ['one.bin', 'three.bin', 'file.bin'], fold: false, allForeign: true },
+  { names: ['one.bin', 'three.bin', 'file.bin'], fold: false, replaced: true },
+])('settles protected name variants %#', async (order) => {
+  const [former, intermediate, destination] = order.names as [string, string, string]
+  const fs = new MemoryFileSystem({ caseInsensitive: order.fold })
+  const f = await seedDisplacedAliases(
+    [former, intermediate],
+    intermediate,
+    destination,
+    { fs },
+    former
+  )
+  let actualFormer = former
+  let actualIntermediate = intermediate
+  if (order.edited) await fs.writeAtomic(former, new Uint8Array([5]), 3)
+  if (order.respell) {
+    actualFormer = 'owner/OLD.bin'
+    actualIntermediate = 'intermediate/THREE.bin'
+    await fs.move(former, actualFormer)
+    await fs.move(intermediate, actualIntermediate)
+    f.fs.listChildren = async (parent) => {
+      if (parent) throw new Error('alias parent cannot be listed')
+      return [...fs.snapshot().keys()]
+        .filter((name) => !name.includes('/'))
+        .map((path) => ({ kind: 'file' as const, path }))
+    }
+    f.fs.list = async function* () {
+      throw new Error('global listing unavailable')
+    }
+    const stat = fs.stat.bind(fs)
+    f.fs.stat = async (path) => {
+      const info = await stat(path)
+      return info && { ...info, path }
+    }
+  }
+  if (order.replaced) {
+    await fs.remove(intermediate)
+    await fs.writeAtomic(intermediate, f.bytes, 3)
+  }
+  if (order.allForeign)
+    await f.state.put({
+      ...f.foreign,
+      fileId: 'independent',
+      path: intermediate,
+      wirePath: intermediate,
+      sha: f.sha,
+    })
+  if (order.equal || order.installed) await fs.writeAtomic(destination, f.bytes, 2)
+  if (order.installed)
+    await f.state.put({
+      ...f.foreign,
+      fileId: f.id,
+      versionId: f.change.version_id,
+      path: destination,
+      wirePath: destination,
+      sha: f.sha,
+      mtime: 2,
+    })
+  const formerObject = await fs.fileIdentity(actualFormer)
+  const intermediateObject = await fs.fileIdentity(actualIntermediate)
+  const expected = fs.snapshot()
+  expected.set(destination, f.bytes)
+  await pull(f.client, fs, f.state, f.options)
+  expect(fs.snapshot()).toEqual(expected)
+  expect(await fs.fileIdentity(actualFormer)).toBe(formerObject)
+  expect(await fs.fileIdentity(actualIntermediate)).toBe(intermediateObject)
+  expect(await f.state.byFileId(f.id)).toMatchObject({ path: destination })
+  expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+})
+
+it('holds exact NFC adoption while a third spelling is unexplained', async () => {
+  const known = 'A\u030a\u0301.bin'
+  const third = '\u00c5\u0301.bin'
+  const destination = '\u01fa.bin'
+  const f = await seedDisplacedAliases(['one.bin', known], known, destination)
+  await f.fs.writeAtomic(destination, f.bytes, 2)
+  await f.fs.writeAtomic(third, f.bytes, 2)
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.state.byFileId(f.id)).toBeNull()
+  expect(await f.fs.read(known)).toEqual(f.bytes)
+  expect(await f.fs.read(third)).toEqual(f.bytes)
+  await f.fs.remove(third)
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.state.byFileId(f.id)).toMatchObject({ path: destination })
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+})
+
+it('retains the passive retry after the former occupant departs', async () => {
+  const f = await seedDisplacedAliases()
+  const localSave = new Uint8Array([9])
+  await f.fs.writeAtomic(f.change.path, localSave, 3)
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await reconciliationById(f.state, f.id)).toMatchObject({ schema: 2 })
+  expect(await f.fs.read(f.change.path)).toEqual(localSave)
+
+  await f.fs.move(f.foreign.path, 'departed.bin')
+  await f.state.delete(f.foreign.path)
+  await f.fs.remove(f.change.path)
+  const original = await f.fs.fileIdentity?.('three.bin')
+  const stat = f.fs.stat.bind(f.fs)
+  f.fs.stat = async (path) => {
+    if (path === f.foreign.path || path === 'three.bin') throw new Error('alias stat unavailable')
+    return stat(path)
+  }
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+  expect(await f.fs.fileIdentity?.('three.bin')).toBe(original)
+  expect(await f.fs.read('departed.bin')).toEqual(f.old)
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+})
+
+it('honors a stopped peer claim at the destination and leaves its intermediate alone', async () => {
+  const f = await seedDisplacedAliases()
+  const stopped = new MemoryStateStore()
+  const intermediate = {
+    ...f.foreign,
+    fileId: 'stopped-file',
+    path: 'three.bin',
+    wirePath: 'three.bin',
+    sha: f.sha,
+  }
+  await stopped.put(intermediate)
+  const claim = {
+    schema: 1 as const,
+    connection: 'stopped',
+    revision: 'stopped-revision',
+    generation: null,
+    fileId: 'stopped-claim',
+    paths: [f.change.path],
+    baseline: null,
+    incoming: null,
+    artifacts: [],
+  }
+  await writeReconciliation(stopped, claim.fileId, claim)
+  const options = {
+    ...f.options,
+    peerPublications: {
+      lookup: async () => ({ status: 'none' as const }),
+      lookupReconciliation: (key: Parameters<typeof lookupReconciliation>[1]) =>
+        lookupReconciliation([stopped], key),
+      withEffectTurn: peerEffectQueue(),
+      reconciliationOwner: 'local',
+    },
+  }
+  await pull(f.client, f.fs, f.state, options)
+  expect(await f.state.byFileId(f.id)).toBeNull()
+  expect(await f.fs.stat(f.change.path)).toBeNull()
+  expect(await reconciliationById(f.state, f.id)).toMatchObject({ schema: 2 })
+  await writeReconciliation(stopped, claim.fileId, null)
+  const original = await f.fs.fileIdentity?.('three.bin')
+  await pull(f.client, f.fs, f.state, options)
+  expect(await f.state.byFileId(f.id)).toMatchObject({ path: f.change.path })
+  expect(await stopped.byFileId(intermediate.fileId)).toEqual(intermediate)
+  expect(await f.fs.fileIdentity?.('three.bin')).toBe(original)
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+})
+
+it('holds a passive create when the destination becomes deferred during preparation', async () => {
+  const f = await seedDisplacedAliases()
+  let deferred = false
+  const transaction = f.state.transaction.bind(f.state)
+  f.state.transaction = async (work) => {
+    const result = await transaction(work)
+    if (await f.state.getMeta(`pull-write:${f.id}`)) deferred = true
+    return result
+  }
+  await pull(f.client, f.fs, f.state, {
+    ...f.options,
+    defer: (path) => deferred && path === f.change.path,
+  })
+  expect(deferred).toBe(true)
+  expect(await f.fs.stat(f.change.path)).toBeNull()
+  expect(await f.fs.read('three.bin')).toEqual(f.bytes)
+  expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+  expect(await reconciliationById(f.state, f.id)).toMatchObject({ schema: 2 })
+  f.state.transaction = transaction
+  await recoverPendingPullWrites(f.fs, f.state, [f.id], f.client, f.options)
+  await pull(f.client, f.fs, f.state, f.options)
+  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+  expect(await reconciliationById(f.state, f.id)).toBeNull()
+})
+
+it.each([false, true])(
+  'keeps a save after passive create preparation and startup (peer=%s)',
+  async (peer) => {
+    const f = await seedDisplacedAliases()
+    const options = {
+      ...f.options,
+      peerPublications: peer
+        ? {
+            lookup: async () => ({ status: 'none' as const }),
+            withEffectTurn: peerEffectQueue(),
+            reconciliationOwner: 'local',
+          }
+        : undefined,
+    }
+    const conditional = f.fs.conditionalFile!.bind(f.fs)
+    const save = new Uint8Array([9])
+    f.fs.conditionalFile = async (operation) => {
+      if (operation.path === f.change.path && operation.effect.kind === 'write') {
+        expect(await f.state.getMeta(`pull-write:${f.id}`)).not.toBeNull()
+        await f.fs.writeAtomic(operation.path, save, 3)
+        throw new Error('cut after create preparation')
+      }
+      return conditional(operation)
+    }
+    await expect(pull(f.client, f.fs, f.state, options)).rejects.toThrow(
+      'cut after create preparation'
+    )
+    f.fs.conditionalFile = conditional
+    Object.assign(f.client, {
+      state: async () => ({ head_seq: 2, settings: { max_file_bytes: 10000, quota_bytes: null } }),
+      commitRaw: async () => {
+        throw new Error('a protected file reached push')
+      },
+    })
+    await new SyncEngine({
+      fs: f.fs,
+      state: f.state,
+      client: f.client,
+      selective: selectiveDefaults(),
+      peerPublications: options.peerPublications,
+    }).sync()
+    expect(await reconciliationById(f.state, f.id)).toMatchObject({
+      schema: 2,
+      paths: ['one.bin', 'three.bin', f.change.path],
+      baseline: null,
+      incoming: null,
+    })
+    expect(await f.fs.read(f.change.path)).toEqual(save)
+    expect(await f.state.byFileId(f.id)).toBeNull()
+    await f.fs.remove(f.change.path)
+    await pull(f.client, f.fs, f.state, options)
+    expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+    expect(await f.fs.read('three.bin')).toEqual(f.bytes)
+    expect(await reconciliationById(f.state, f.id)).toBeNull()
+  }
+)
+
+it.each([
+  { peer: false, streamed: false },
+  { peer: false, streamed: true },
+  { peer: true, streamed: false },
+  { peer: true, streamed: true },
+])('replays passive placement cut points ($peer, $streamed)', async ({ peer, streamed }) => {
+  const publish = streamed ? 'fs.stage.commit#1' : 'fs.conditionalFile#1'
+  const replay = async (firstCut = publish, secondCut?: string) => {
+    const scheduler = new SimScheduler(1)
+    let state = new DurableStateStore(scheduler)
+    let fs = new MemoryStreamingFS(scheduler)
+    const f = await seedDisplacedAliases(undefined, undefined, undefined, { state, fs })
+    const original = await fs.fileIdentity('three.bin')
+    const options = {
+      ...f.options,
+      prefetchBytes: streamed ? 0 : undefined,
+      peerPublications: peer
+        ? {
+            lookup: async () => ({ status: 'none' as const }),
+            withEffectTurn: peerEffectQueue(),
+            reconciliationOwner: 'local',
+          }
+        : undefined,
+    }
+    const traceDurableEffects = () => {
+      const epoch = scheduler.epoch
+      const transaction = state.transaction.bind(state)
+      state.transaction = async (work) => {
+        const result = await transaction(work)
+        await scheduler.point('saved.transaction', epoch)
+        return result
+      }
+      const conditional = fs.conditionalFile.bind(fs)
+      fs.conditionalFile = async (operation) => {
+        const result = await conditional(operation)
+        if (result) await scheduler.point('saved.conditionalFile', epoch)
+        return result
+      }
+      const traceStage = (stage: AtomicStage) => {
+        const commit = stage.commit.bind(stage)
+        const discard = stage.discard.bind(stage)
+        stage.commit = async (signal) => {
+          await commit(signal)
+          await scheduler.point('saved.stage.commit', epoch)
+        }
+        stage.discard = async () => {
+          await discard()
+          await scheduler.point('saved.stage.discard', epoch)
+        }
+        return stage
+      }
+      const begin = fs.beginAtomicWrite.bind(fs)
+      const reopen = fs.reopenStage.bind(fs)
+      fs.beginAtomicWrite = async (...args) => traceStage(await begin(...args))
+      fs.reopenStage = async (...args) => traceStage(await reopen(...args))
+    }
+    traceDurableEffects()
+    scheduler.cut = firstCut
+    const start = scheduler.points.length
+    const run = async (work: () => Promise<unknown>) => {
+      const epoch = scheduler.epoch
+      try {
+        await work()
+      } catch (error) {
+        if (scheduler.epoch === epoch) throw error
+      }
+    }
+    await run(() => pull(f.client, fs, state, options))
+    expect(scheduler.points).toContain(firstCut)
+    const first = scheduler.points.length
+    const restart = () => {
+      scheduler.crash()
+      fs = fs.reopen()
+      state = state.reopen()
+      traceDurableEffects()
+    }
+    const sync = async () => {
+      await recoverPendingPullWrites(fs, state, [f.id], f.client, options)
+      await recoverOrphanStages(fs, state, undefined, undefined, peer)
+      await pull(f.client, fs, state, options)
+    }
+    restart()
+    scheduler.cut = secondCut
+    await run(sync)
+    const checkpoints = scheduler.points.slice(first)
+    if (secondCut) {
+      expect(checkpoints).toContain(secondCut)
+      scheduler.cut = undefined
+      restart()
+      await sync()
+    }
+    expect(await state.byFileId(f.id)).toMatchObject({ versionId: f.change.version_id })
+    expect(await state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+    expect(await fs.fileIdentity('three.bin')).toBe(original)
+    expect(fs.snapshot()).toEqual(
+      new Map([
+        ['one.bin', f.old],
+        ['three.bin', f.bytes],
+        [f.change.path, f.bytes],
+      ])
+    )
+    expect(await state.getMeta(`pull-write:${f.id}`)).toBeNull()
+    expect(await state.metadataKeys('pull-cleanup:')).toEqual([])
+    const boundary = `${firstCut} / ${secondCut ?? 'no second cut'}`
+    expect(await state.metadataKeys('reconciliation:v1:'), boundary).toEqual([])
+    expect(await state.getJournal()).toBeNull()
+    expect(fs.stages.size, boundary).toBe(0)
+    return { beforeRestart: scheduler.points.slice(start, first), afterRestart: checkpoints }
+  }
+  const { beforeRestart, afterRestart } = await replay()
+  const isEffect = (point: string) =>
+    /^(state\.(setMeta|setCursor|put|delete|commit)|fs\.(conditionalFile|stage\..+)|saved\..+)#/.test(
+      point
+    )
+  for (const point of beforeRestart.filter(isEffect)) await replay(point)
+  for (const point of afterRestart.filter(isEffect)) await replay(publish, point)
+})
+
+it('releases the edited foreign row for an ordinary scan and push after placement', async () => {
+  const f = await seedDisplacedAliases()
+  const edited = new Uint8Array([7])
+  await f.fs.writeAtomic('one.bin', edited, 3)
+  expect((await scan(f.fs, f.state, f.options.filter)).ops).toEqual([])
+  expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+
+  const history: ChangeItem[] = [f.change]
+  const outbound: CommitOp[] = []
+  const commitRaw: EngineClient['commitRaw'] = async (ops) => {
+    outbound.push(...ops)
+    const results = ops.map((op) => {
+      if (op.op !== 'create' && op.op !== 'modify') throw new Error(`unexpected ${op.op}`)
+      const seq = history.at(-1)!.seq + 1
+      const row = {
+        ...f.change,
+        ...op,
+        file_id: op.op === 'modify' ? op.file_id : 'duplicate',
+        path: op.op === 'modify' ? f.foreign.path : op.path,
+        version_id: `accepted-${seq}`,
+        seq,
+      }
+      history.push(row)
+      return { ...row, status: 'applied' as const }
+    })
+    return { body: { head_seq: history.at(-1)!.seq, results }, replayed: false }
+  }
+  Object.assign(f.client, {
+    commitRaw,
+    hasBlob: async () => false,
+    putBlob: async () => {},
+    state: async () => ({
+      head_seq: history.at(-1)!.seq,
+      settings: { max_file_bytes: 10000, quota_bytes: null },
+    }),
+    changes: async (cursor: number) => ({
+      items: history.filter(({ seq }) => seq > cursor),
+      head_seq: history.at(-1)!.seq,
+      next_since: history.at(-1)!.seq,
+    }),
+  })
+  const engine = new SyncEngine({
+    fs: f.fs,
+    state: f.state,
+    client: f.client,
+    selective: selectiveDefaults(),
+  })
+  for (let cycle = 0; cycle < 3; cycle++) await engine.sync()
+  expect(outbound).toEqual([
+    expect.objectContaining({ op: 'modify', file_id: f.foreign.fileId, sha: await sha256(edited) }),
+    expect.objectContaining({ op: 'create', path: 'three.bin', sha: f.sha }),
+  ])
+  expect(history.slice(1).map(({ op, path }) => [op, path])).toEqual([
+    ['modify', 'one.bin'],
+    ['create', 'three.bin'],
+  ])
+  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+  expect(await f.fs.read('one.bin')).toEqual(edited)
+  expect(await f.fs.read('three.bin')).toEqual(f.bytes)
+  expect(await f.state.getJournal()).toBeNull()
+})
+
+it.each([
+  { receiptOnly: false, deleted: false },
+  { receiptOnly: false, deleted: true },
+  { receiptOnly: true, deleted: false },
+  { receiptOnly: true, deleted: true },
+])(
+  'processes the newer feed after a passive install cut ($receiptOnly, $deleted)',
+  async ({ receiptOnly, deleted }) => {
+    const f = await seedDisplacedAliases()
+    const transaction = f.state.transaction.bind(f.state)
+    const conditional = f.fs.conditionalFile!.bind(f.fs)
+    if (receiptOnly) {
+      f.fs.conditionalFile = async (op) => {
+        const applied = await conditional(op)
+        if (applied && op.path === f.change.path) throw new Error('cut after installation')
+        return applied
+      }
+    } else {
+      f.state.transaction = async (work) => {
+        const result = await transaction(work)
+        if (await f.state.byFileId(f.id)) throw new Error('cut after ledger commit')
+        return result
+      }
+    }
+    await expect(pull(f.client, f.fs, f.state, f.options)).rejects.toThrow(
+      receiptOnly ? 'cut after installation' : 'cut after ledger commit'
+    )
+    expect(await reconciliationById(f.state, f.id)).toMatchObject({ schema: 2 })
+    f.state.transaction = transaction
+    f.fs.conditionalFile = conditional
+    const next: ChangeItem = {
+      ...f.change,
+      op: deleted ? 'delete' : 'move',
+      seq: 3,
+      path: deleted ? f.change.path : 'next.bin',
+      prev_path: deleted ? null : f.change.path,
+      version_id: 'next',
+      ...(deleted ? { sha: null, size: null, mtime: null } : {}),
+    }
+    Object.assign(f.client, {
+      changes: async (cursor: number) => ({
+        items: cursor < 3 ? [next] : [],
+        next_since: 3,
+        head_seq: 3,
+      }),
+      manifest: async () => ({ items: deleted ? [] : [next], next: null, head_seq: 3 }),
+      state: async () => ({ head_seq: 3 }),
+    })
+    await recoverPendingPullWrites(f.fs, f.state, [f.id], f.client, f.options)
+    await pull(f.client, f.fs, f.state, f.options)
+    expect(await reconciliationById(f.state, f.id)).toBeNull()
+    expect(await f.fs.stat(f.change.path)).toBeNull()
+    if (deleted) expect(await f.state.byFileId(f.id)).toBeNull()
+    else {
+      expect(await f.state.byFileId(f.id)).toMatchObject({ path: next.path, versionId: 'next' })
+      expect(await f.fs.read(next.path)).toEqual(f.bytes)
+    }
+    expect(await f.fs.read('three.bin')).toEqual(f.bytes)
+    expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+  }
+)
 
 it('preserves an edited move destination before retiring an absent head without a tombstone', async () => {
   const f = await fixture()

@@ -150,6 +150,7 @@ export async function passiveHandoff(
     record.generation !== generation ||
     (await generationOf(tx)) !== generation ||
     (await currentHeadOwners(tx)).get(id) !== record.revision ||
+    (await tx.getMeta?.(`removal-source:${id}`)) != null ||
     record.artifacts.some(({ kind }) => kind === 'capture')
   )
     return 'held'

@@ -5,10 +5,12 @@ import { provenUninstalled, stageMissing } from './pullStages.js'
 import {
   currentHeadOwners,
   journalRecoveryRestrictions,
+  passiveHandoff,
   reconciliationById,
   reconciliationByPath,
   saveCurrentHeadOwners,
   writeReconciliation,
+  type ReconciliationRecord,
 } from './pullReconciliation.js'
 import {
   AbeleError,
@@ -392,6 +394,24 @@ async function recoverPullWrites(
         continue
       }
       const owner = `pull-write:${fileId}`
+      const createClaim =
+        intent.base === null && intent.from === null
+          ? await reconciliationById(state, fileId)
+          : null
+      const passiveCreate =
+        createClaim &&
+        (await passiveHandoff(
+          fs,
+          state,
+          createClaim,
+          intent.target,
+          intent.versionId,
+          await generationOf(state)
+        ))
+      if (passiveCreate === 'held') {
+        report.held.push(change)
+        continue
+      }
       if (intent.from !== null) protectedPaths.add(normalisePath(intent.from))
       if (intent.base) protectedPaths.add(intent.base.path)
       // Another unfinished effect already owns an overlapping name. Keep the
@@ -553,6 +573,7 @@ async function recoverPullWrites(
       if (!(await allowed())) {
         const peerHead = await peers?.lookup({ fileId })
         if (
+          !passiveCreate &&
           peers &&
           entry === null &&
           intent.base === null &&
@@ -697,18 +718,26 @@ async function recoverPullWrites(
           (await fs.fileIdentity?.(intent.target)) === intent.sourceIdentity
         ) {
           priorPeerBase = proof
-        } else if (!peerOwnsDestination) {
+        } else if (!peerOwnsDestination && !passiveCreate) {
           report.held.push(change)
           continue
         }
       }
-      if (!peerOwnsDestination && !priorPeerBase && (await placer.adopt(change, entry, true))) {
+      if (
+        (!passiveCreate || (await allowed())) &&
+        !peerOwnsDestination &&
+        !priorPeerBase &&
+        (await placer.adopt(change, entry, true))
+      ) {
         await placer.pending.flushCleanup()
         await transact(state, clearRetries)
         continue
       }
       const uninstalledCreate =
-        intent.base === null && intent.from === null && (await provenUninstalled(fs, intent))
+        !passiveCreate &&
+        intent.base === null &&
+        intent.from === null &&
+        (await provenUninstalled(fs, intent))
       const converted = await transact(state, async (tx) => {
         if (!tx.getMeta || !tx.setMeta)
           throw new EngineError('io', 'reconciliation storage unavailable')
@@ -721,6 +750,7 @@ async function recoverPullWrites(
           return false
         const existing = await reconciliationById(tx, fileId)
         const owners = await currentHeadOwners(tx)
+        if (passiveCreate && JSON.stringify(existing) !== JSON.stringify(createClaim)) return false
         if (
           existing &&
           existing.revision !== intent.restriction &&
@@ -728,6 +758,16 @@ async function recoverPullWrites(
         )
           return false
         const generation = await generationOf(tx)
+        const passive =
+          existing && intent.base === null && intent.from === null
+            ? await passiveHandoff(fs, tx, existing, intent.target, intent.versionId, generation)
+            : null
+        if (
+          passive === 'held' ||
+          (passiveCreate && !passive) ||
+          (existing?.schema === 2 && !passive)
+        )
+          return false
         if (priorPeerBase) {
           const current = await tx.byFileId(fileId)
           if (current?.path !== entry?.path || current?.versionId !== entry?.versionId) return false
@@ -743,7 +783,7 @@ async function recoverPullWrites(
           )
         }
         const revision = existing?.revision ?? crypto.randomUUID()
-        await writeReconciliation(tx, fileId, {
+        const ordinary: ReconciliationRecord = {
           schema: 1,
           connection: existing?.connection ?? connection ?? peers?.reconciliationOwner ?? 'local',
           generation,
@@ -784,7 +824,17 @@ async function recoverPullWrites(
                   ...(intent.stageId ? [{ kind: 'stage' as const, id: intent.stageId }] : []),
                   ...(intent.receiptId ? [{ kind: 'receipt' as const, id: intent.receiptId }] : []),
                 ],
-        })
+        }
+        await writeReconciliation(
+          tx,
+          fileId,
+          passive
+            ? {
+                ...passive,
+                paths: [...new Set([...passive.paths, intent.target])],
+              }
+            : ordinary
+        )
         owners.set(fileId, revision)
         await saveCurrentHeadOwners(tx, owners)
         if (
@@ -871,6 +921,14 @@ async function recoverStandalonePullWrites(
     try {
       const intent = decodePullIntent(raw, fileId)
       if (intent.compatibilityHandoff) continue
+      if (intent.base === null && intent.from === null) {
+        const record = await reconciliationById(state, fileId)
+        if (record?.schema === 2 || record?.interruptedMove) {
+          const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
+          report.held.push(...converted.held)
+          continue
+        }
+      }
       // An interrupted update can have installed bytes that the person then
       // moved away. Let the current head settle before scanning the old name.
       if (

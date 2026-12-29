@@ -415,6 +415,16 @@ export class Puller {
         const record = await reconciliationById(this.state, change.file_id)
         if (record?.schema === 2) this.passiveOwners.set(change.file_id, record)
       }
+      if (this.passiveOwners.size)
+        this.validatePreparedAuthority = async (id) => {
+          const record = this.passiveOwners.get(id)
+          return (
+            !record ||
+            ((await generationOf(this.state)) === record.generation &&
+              (await currentHeadOwners(this.state)).get(id) === record.revision &&
+              (await reconciliationById(this.state, id))?.schema === 2)
+          )
+        }
       await this.refused.load()
       const cursor = await this.state.getCursor()
       await this.page(changes, async () => {
@@ -1027,10 +1037,11 @@ export class Puller {
       if ((await generationOf(this.state)) !== generation) return invalidateHead()
       const expected = this.recoveryOwners.get(id)
       const owners = await currentHeadOwners(this.state)
+      const record = expected === undefined ? null : await reconciliationById(this.state, id)
       if (
         owners.get(id) !== expected ||
-        (expected !== undefined &&
-          (await reconciliationById(this.state, id))?.revision !== expected)
+        (expected !== undefined && record?.revision !== expected) ||
+        (this.passiveOwners.has(id) && (record?.schema !== 2 || record.generation !== generation))
       )
         return invalidateHead()
       return true
