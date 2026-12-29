@@ -1656,67 +1656,100 @@ it.each([
   }
 })
 
-it('releases the edited foreign row for an ordinary scan and push after placement', async () => {
-  const f = await seedDisplacedAliases()
-  const edited = new Uint8Array([7])
-  await f.fs.writeAtomic('one.bin', edited, 3)
-  expect((await scan(f.fs, f.state, f.options.filter)).ops).toEqual([])
-  expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+it.each([false, true])(
+  'releases the edited foreign row for ordinary push (restored=%s)',
+  async (restored) => {
+    const f = await seedDisplacedAliases()
+    const edited = new Uint8Array([7])
+    const intermediate = restored ? Uint8Array.of(8) : f.bytes
+    await f.fs.writeAtomic('three.bin', intermediate, 2)
+    const object = await f.fs.fileIdentity?.('three.bin')
+    if (!restored) await f.fs.writeAtomic('one.bin', edited, 3)
+    expect((await scan(f.fs, f.state, f.options.filter)).ops).toEqual([])
+    expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
 
-  const history: ChangeItem[] = [f.change]
-  const outbound: CommitOp[] = []
-  const commitRaw: EngineClient['commitRaw'] = async (ops) => {
-    outbound.push(...ops)
-    const results = ops.map((op) => {
-      if (op.op !== 'create' && op.op !== 'modify') throw new Error(`unexpected ${op.op}`)
-      const seq = history.at(-1)!.seq + 1
-      const row = {
-        ...f.change,
-        ...op,
-        file_id: op.op === 'modify' ? op.file_id : 'duplicate',
-        path: op.op === 'modify' ? f.foreign.path : op.path,
-        version_id: `accepted-${seq}`,
-        seq,
-      }
-      history.push(row)
-      return { ...row, status: 'applied' as const }
+    const foreignHead: ChangeItem = {
+      ...f.change,
+      file_id: f.foreign.fileId,
+      version_id: f.foreign.versionId,
+      path: f.foreign.path,
+      sha: f.foreign.sha,
+      mtime: f.foreign.mtime,
+    }
+    const history: ChangeItem[] = [restored ? foreignHead : f.change]
+    const outbound: CommitOp[] = []
+    const commitRaw: EngineClient['commitRaw'] = async (ops) => {
+      outbound.push(...ops)
+      const results = ops.map((op) => {
+        if (op.op !== 'create' && op.op !== 'modify') throw new Error(`unexpected ${op.op}`)
+        const seq = history.at(-1)!.seq + 1
+        const row = {
+          ...f.change,
+          ...op,
+          file_id: op.op === 'modify' ? op.file_id : 'duplicate',
+          path: op.op === 'modify' ? f.foreign.path : op.path,
+          version_id: `accepted-${seq}`,
+          seq,
+        }
+        history.push(row)
+        return { ...row, status: 'applied' as const }
+      })
+      return { body: { head_seq: history.at(-1)!.seq, results }, replayed: false }
+    }
+    Object.assign(f.client, {
+      commitRaw,
+      hasBlob: async () => false,
+      putBlob: async () => {},
+      state: async () => ({
+        head_seq: history.at(-1)!.seq,
+        settings: { max_file_bytes: 10000, quota_bytes: null },
+      }),
+      changes: async (cursor: number) => ({
+        items: history.filter(({ seq }) => seq > cursor),
+        head_seq: history.at(-1)!.seq,
+        next_since: history.at(-1)!.seq,
+      }),
     })
-    return { body: { head_seq: history.at(-1)!.seq, results }, replayed: false }
+    const engine = new SyncEngine({
+      fs: f.fs,
+      state: f.state,
+      client: f.client,
+      selective: selectiveDefaults(),
+    })
+    if (restored) {
+      const record = (await reconciliationById(f.state, f.id))!
+      await f.state.setMeta(GENERATION_KEY, 'previous-generation')
+      await writeReconciliation(f.state, f.id, { ...record, generation: 'previous-generation' })
+      await reconcileGeneration(f.state, 'restored-generation')
+      Object.assign(f.client, {
+        manifest: async () => ({ items: [foreignHead], next: null, head_seq: 2 }),
+      })
+      await pull(f.client, f.fs, f.state, f.options)
+      expect(await reconciliationById(f.state, f.id)).toBeNull()
+      expect(await f.state.byFileId(f.foreign.fileId)).toEqual(f.foreign)
+      expect(await f.fs.fileIdentity?.('three.bin')).toBe(object)
+      await f.fs.writeAtomic('one.bin', edited, 3)
+    }
+    for (let cycle = 0; cycle < 3; cycle++) await engine.sync()
+    expect(outbound).toEqual([
+      expect.objectContaining({
+        op: 'modify',
+        file_id: f.foreign.fileId,
+        sha: await sha256(edited),
+      }),
+      expect.objectContaining({ op: 'create', path: 'three.bin', sha: await sha256(intermediate) }),
+    ])
+    expect(history.slice(1).map(({ op, path }) => [op, path])).toEqual([
+      ['modify', 'one.bin'],
+      ['create', 'three.bin'],
+    ])
+    if (restored) expect(await f.fs.stat(f.change.path)).toBeNull()
+    else expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
+    expect(await f.fs.read('one.bin')).toEqual(edited)
+    expect(await f.fs.read('three.bin')).toEqual(intermediate)
+    expect(await f.state.getJournal()).toBeNull()
   }
-  Object.assign(f.client, {
-    commitRaw,
-    hasBlob: async () => false,
-    putBlob: async () => {},
-    state: async () => ({
-      head_seq: history.at(-1)!.seq,
-      settings: { max_file_bytes: 10000, quota_bytes: null },
-    }),
-    changes: async (cursor: number) => ({
-      items: history.filter(({ seq }) => seq > cursor),
-      head_seq: history.at(-1)!.seq,
-      next_since: history.at(-1)!.seq,
-    }),
-  })
-  const engine = new SyncEngine({
-    fs: f.fs,
-    state: f.state,
-    client: f.client,
-    selective: selectiveDefaults(),
-  })
-  for (let cycle = 0; cycle < 3; cycle++) await engine.sync()
-  expect(outbound).toEqual([
-    expect.objectContaining({ op: 'modify', file_id: f.foreign.fileId, sha: await sha256(edited) }),
-    expect.objectContaining({ op: 'create', path: 'three.bin', sha: f.sha }),
-  ])
-  expect(history.slice(1).map(({ op, path }) => [op, path])).toEqual([
-    ['modify', 'one.bin'],
-    ['create', 'three.bin'],
-  ])
-  expect(await f.fs.read(f.change.path)).toEqual(f.bytes)
-  expect(await f.fs.read('one.bin')).toEqual(edited)
-  expect(await f.fs.read('three.bin')).toEqual(f.bytes)
-  expect(await f.state.getJournal()).toBeNull()
-})
+)
 
 it('replays a second writer’s push cuts after the passive claim releases', async () => {
   const replay = async (cut?: string) => {

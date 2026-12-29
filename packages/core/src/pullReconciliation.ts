@@ -158,12 +158,19 @@ export async function passiveHandoff(
   if ((await journalRecoveryRestrictions(tx))(id, paths)) return 'held'
   for (const path of paths)
     if ((await reconciliationByPath(tx, path)).some((other) => other.fileId !== id)) return 'held'
+  return scanOnlyRecord(record, generation)
+}
+
+function scanOnlyRecord(
+  record: ReconciliationRecord,
+  generation: string | null
+): ReconciliationRecord {
   return {
     schema: 2,
     connection: record.connection,
     generation,
     revision: record.revision,
-    fileId: id,
+    fileId: record.fileId,
     paths: record.paths,
     artifacts: record.artifacts,
     baseline: null,
@@ -511,12 +518,20 @@ export async function transferGenerationRestrictions(
     ids = [...keys.map((key) => decodeURIComponent(key.slice((prefix + 'file:').length))), ...ids]
   for (const id of new Set([...ids, ...owners.keys()])) {
     const record = await reconciliationById(tx, id)
-    if (
-      record?.schema === 2 &&
-      record.generation === previous &&
-      owners.get(id) === record.revision
-    )
-      await writeReconciliation(tx, id, { ...record, generation })
+    if (record?.generation === previous && owners.get(id) === record.revision) {
+      if (record.schema === 2) await writeReconciliation(tx, id, { ...record, generation })
+      else if (
+        record.interruptedMove &&
+        !(await tx.byFileId(id)) &&
+        (await tx.getMeta?.(`pull-write:${id}`)) == null &&
+        (await tx.getMeta?.(`removal-source:${id}`)) == null &&
+        !record.artifacts.some(({ kind }) => kind === 'capture')
+      ) {
+        // The restored manifest will settle the identity. The old move
+        // evidence cannot classify surviving files in the new generation.
+        await writeReconciliation(tx, id, scanOnlyRecord(record, generation))
+      }
+    }
     if (record) owners.set(id, record.revision)
   }
   if (owners.size) await saveCurrentHeadOwners(tx, owners)
