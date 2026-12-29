@@ -923,7 +923,18 @@ async function recoverStandalonePullWrites(
       if (intent.compatibilityHandoff) continue
       if (intent.base === null && intent.from === null) {
         const record = await reconciliationById(state, fileId)
-        if (record?.schema === 2 || record?.interruptedMove) {
+        if (
+          record?.schema === 2 ||
+          (record?.interruptedMove &&
+            (await passiveHandoff(
+              fs,
+              state,
+              record,
+              intent.target,
+              intent.versionId,
+              await generationOf(state)
+            )) !== null)
+        ) {
           const converted = await recoverPullWrites(fs, state, [fileId], client, opts, 'local')
           report.held.push(...converted.held)
           continue

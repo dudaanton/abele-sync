@@ -800,7 +800,7 @@ export class PullPlacer {
     let target: string
     try {
       const aliases = newest && entry === null ? this.opts.passiveAliases : undefined
-      const key = this.fs.pathKey?.bind(this.fs)
+      const key = aliases ? this.fs.pathKey?.bind(this.fs) : undefined
       const inventory =
         aliases && key ? await LocalPaths.forFile(this.fs, change.path, this.state) : undefined
       target = await resolveLocalFile(

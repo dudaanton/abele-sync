@@ -265,6 +265,7 @@ export class LocalPaths {
     const candidates = this.entries.get(path.normalize('NFC')) ?? []
     return (
       candidates.some((candidate) => candidate.path === path && candidate.kind === 'file') &&
+      new Set(candidates.map((candidate) => key(candidate.path))).size === candidates.length &&
       candidates.every(
         (candidate) =>
           candidate.kind === 'file' &&

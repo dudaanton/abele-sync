@@ -1033,6 +1033,7 @@ export class Puller {
       return invalidateHead()
     }
     this.validatePreparedAuthority = async (id) => {
+      this.assertClaim()
       if (this.report.currentHeadUnavailable) return false
       if ((await generationOf(this.state)) !== generation) return invalidateHead()
       const expected = this.recoveryOwners.get(id)
@@ -1624,6 +1625,7 @@ export class Puller {
       if (committedOnly && (await reconciliationById(this.state, id))?.schema !== 2) continue
       const finish = () =>
         transact(this.state, async (tx) => {
+          this.assertClaim()
           if ((await generationOf(tx)) !== generation) return
           const owners = await currentHeadOwners(tx)
           if (owners.get(id) !== revision || this.heldFiles.has(id)) return
@@ -1717,6 +1719,7 @@ export class Puller {
             const occupant = await tx.get(path)
             if (!occupant || occupant.fileId === id) return
           }
+          this.assertClaim()
           if (record) await releaseReconciliation(tx, id, revision)
           await this.placer.pending.retireCompatibilityHandoff(tx, id)
           owners.delete(id)
