@@ -1,7 +1,7 @@
 import { readCurrentHeads, type CurrentHeadClient } from './currentHeadInventory.js'
 import { ConflictCopyError, keepCopy, moveToCopy } from './conflictCopy.js'
 import { readStaged, touchesDeferred } from './defer.js'
-import { discardPullStage, provenUninstalled, stageMissing } from './pullStages.js'
+import { provenUninstalled, stageMissing } from './pullStages.js'
 import {
   currentHeadOwners,
   journalRecoveryRestrictions,
@@ -1411,8 +1411,7 @@ async function recoverStandalonePullWrites(
                   throw new FileOperationError(intent.target, error)
                 }
               }
-              if (intent.stageId) await discardPullStage(fs, intent.stageId)
-              await placer.pending.prepare(change, entry, intent.target, intent.from)
+              await placer.pending.prepare(change, entry, intent.target, intent.from, null)
               preservedTarget = { ...target, sha: content.sha }
               recreatedSource = intent.from !== null && (await fs.stat(intent.from)) !== null
             } else if (kind === 'settings' || kind === 'note' || restoreNewerSource) {
@@ -1517,9 +1516,8 @@ async function recoverStandalonePullWrites(
                   if (!stageMissing(error)) throw error
                 }
               }
-              await discardPullStage(fs, intent.stageId)
             }
-            await placer.pending.prepare(change, entry, intent.target, intent.from)
+            await placer.pending.prepare(change, entry, intent.target, intent.from, null)
             recreatedSource = true
           }
         }
@@ -1630,10 +1628,8 @@ async function recoverStandalonePullWrites(
               }
             }
           } else if (!stageMissing(error) || intent.stageId === undefined) throw error
-          const current = await state.getMeta?.(`pull-write:${fileId}`)
-          const stages = [intent.stageId, current && decodePullIntent(current, fileId).stageId]
-          for (const id of new Set(stages)) if (id) await discardPullStage(fs, id)
           await placer.pending.clear(fileId)
+          await placer.pending.recoverCleanup(false)
         }
       }
       // adopt either recorded the completed installation or preserved both local bytes

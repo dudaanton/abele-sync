@@ -2054,3 +2054,291 @@ it.each([false, true])(
     }
   }
 )
+
+it('keeps a live or cleanup owner for receipts and stages across each refresh write and commit cut', async () => {
+  const change = (await fixture()).change
+  async function replay(cut?: string) {
+    const clock = new SimScheduler(1)
+    let state = new DurableStateStore(clock)
+    const fs = new MemoryFileSystem()
+    const discardedStages: string[] = []
+    fs.discardStage = async (id) => {
+      discardedStages.push(id)
+    }
+    await fs.conditionalFile!({
+      path: change.path,
+      expected: null,
+      effect: { kind: 'write', bytes: new Uint8Array([2]), mtime: 2, receipt: 'old-receipt' },
+    })
+    await new PendingPullWrites(state, fs).prepare(
+      change,
+      null,
+      change.path,
+      null,
+      'old-stage',
+      'old-receipt'
+    )
+    const refresh = () =>
+      new PendingPullWrites(state, fs).prepare(
+        change,
+        null,
+        change.path,
+        null,
+        'new-stage',
+        'new-receipt'
+      )
+    const start = clock.points.length
+    clock.cut = cut
+    if (cut) {
+      await expect(refresh()).rejects.toThrow('abandoned epoch')
+      state = state.reopen()
+      const current = new PendingPullWrites(state, fs)
+      expect(await current.receiptId(change)).toBe('old-receipt')
+      expect(await current.stageId(change)).toBe('old-stage')
+      expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+      clock.cut = undefined
+    }
+    await refresh()
+    const points = clock.points.slice(start)
+    state = state.reopen()
+    const reopened = new PendingPullWrites(state, fs)
+    expect(await reopened.receiptId(change)).toBe('new-receipt')
+    expect(await reopened.stageId(change)).toBe('new-stage')
+    const head = await state.getMeta('pull-cleanup-head')
+    expect(JSON.parse((await state.getMeta(head!))!).pending).toMatchObject({
+      receiptId: 'old-receipt',
+      stageId: 'old-stage',
+    })
+    await reopened.recoverCleanup()
+    await reopened.flushCleanup()
+    expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+    expect(await fs.installedFile!('old-receipt', change.path, change.sha!)).toBe(false)
+    expect(await fs.read(change.path)).toEqual(new Uint8Array([2]))
+
+    // The host can drain a completed installation before disconnecting.
+    const expected = { sha: change.sha!, size: 1, mtime: 2 }
+    expect(
+      await fs.conditionalFile!({
+        path: change.path,
+        expected,
+        effect: { kind: 'write', bytes: new Uint8Array([2]), mtime: 2, receipt: 'new-receipt' },
+      })
+    ).toBe(true)
+    expect(await fs.installedFile!('new-receipt', change.path, change.sha!)).toBe(true)
+    await reopened.clear(change.file_id)
+    await reopened.recoverCleanup()
+    await reopened.flushCleanup()
+    expect(discardedStages).toEqual(['old-stage', 'new-stage'])
+    expect(await state.metadataKeys('pull-write:')).toEqual([])
+    expect(await state.getMeta('pull-cleanup-head')).toBeNull()
+    expect(await fs.installedFile!('new-receipt', change.path, change.sha!)).toBe(false)
+    expect(await fs.read(change.path)).toEqual(new Uint8Array([2]))
+    return points.filter((point) => /^state\.(setMeta|commit)#/.test(point))
+  }
+  const cuts = await replay()
+  expect(cuts).toHaveLength(4)
+  for (const cut of cuts) await replay(cut)
+})
+
+it('explicitly drops a stage on refresh and gives cleanup one durable owner', async () => {
+  const f = await fixture()
+  const pending = new PendingPullWrites(f.state, f.fs)
+  await pending.prepare(f.change, null, f.change.path, null, 'obsolete', 'receipt')
+  await pending.prepare(f.change, null, f.change.path, null, null)
+  expect(await pending.stageId(f.change)).toBeUndefined()
+  expect(await pending.receiptId(f.change)).toBe('receipt')
+  const head = await f.state.getMeta('pull-cleanup-head')
+  expect(JSON.parse((await f.state.getMeta(head!))!)).toEqual({
+    pending: expect.objectContaining({ stageId: 'obsolete' }),
+    next: null,
+  })
+  expect(JSON.parse((await f.state.getMeta(head!))!).pending.receiptId).toBeUndefined()
+  const discarded: string[] = []
+  f.fs.discardStage = async (id) => {
+    discarded.push(id)
+  }
+  const restart = new PendingPullWrites(f.state, f.fs)
+  await restart.recoverCleanup()
+  await restart.flushCleanup()
+  await restart.recoverCleanup()
+  expect(discarded).toEqual(['obsolete'])
+  expect(await restart.receiptId(f.change)).toBe('receipt')
+})
+
+it('hands a refused claimed private stage to just one cleanup owner', async () => {
+  const f = await fixture()
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const old = new Uint8Array([1])
+  const base = {
+    path: 'old.bin',
+    wirePath: 'old.bin',
+    fileId: f.change.file_id,
+    versionId: 'old',
+    sha: await sha256(old),
+    size: 1,
+    mtime: 1,
+  }
+  await f.state.put(base)
+  await fs.writeAtomic(base.path, old, 1)
+  const move = fs.conditionalFile.bind(fs)
+  let refused = false
+  fs.conditionalFile = async (op) => {
+    if (op.effect.kind === 'move' && op.path === base.path) {
+      refused = true
+      await fs.writeAtomic(base.path, new Uint8Array([7]), 1)
+    }
+    return move(op)
+  }
+  const discarded: string[] = []
+  const discard = fs.discardStage.bind(fs)
+  fs.discardStage = async (id) => {
+    discarded.push(id)
+    await discard(id)
+  }
+  const placer = new PullPlacer(
+    f.client,
+    fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      prefetchBytes: 0,
+      filter: { excluded: () => false },
+      peerPublications: {
+        lookup: async () => ({ status: 'none' }),
+        withEffectTurn: peerEffectQueue(),
+        reconciliationOwner: 'local',
+      },
+    },
+    sha256
+  )
+  const change = { ...f.change, op: 'move' as const, prev_path: base.path }
+  expect(await placer.place(change, f.sha, base, new Map(), new Map())).toBe(false)
+  expect(refused).toBe(true)
+  expect(await fs.read(base.path)).toEqual(new Uint8Array([7]))
+  const restarted = new PendingPullWrites(f.state, fs)
+  await restarted.recoverCleanup()
+  await restarted.flushCleanup()
+  expect(discarded).toHaveLength(1)
+  expect(await f.state.metadataKeys('pull-private:')).toEqual([])
+  expect(await f.state.getMeta('pull-cleanup-head')).toBeNull()
+})
+
+it('reuses the live stage after an ordinary refresh omits its ID', async () => {
+  const f = await fixture()
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const change = { ...f.change, op: 'create' as const }
+  const stage = await fs.beginAtomicWrite(change.path, 2, null)
+  await stage.append(0, f.bytes)
+  await stage.seal({ sha: f.sha, size: f.bytes.length })
+  const pending = new PendingPullWrites(f.state, fs)
+  await pending.prepare(change, null, change.path, null, stage.id)
+  await pending.prepare(change, null, change.path, null)
+  f.client.openVersion = async () => {
+    throw new Error('an existing stage was downloaded again')
+  }
+  fs.beginAtomicWrite = async () => {
+    throw new Error('an existing stage was allocated again')
+  }
+  const placer = new PullPlacer(
+    f.client,
+    fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      prefetchBytes: 0,
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  expect(await placer.place(change, f.sha, null, new Map(), new Map())).toBe(true)
+  expect(await fs.read(change.path)).toEqual(f.bytes)
+  expect(await f.state.byFileId(change.file_id)).toMatchObject({ versionId: change.version_id })
+})
+
+it('hands a failed seal to the durable stage cleanup owner', async () => {
+  const f = await fixture()
+  const fs = new MemoryStreamingFS(new SimScheduler(1))
+  const begin = fs.beginAtomicWrite.bind(fs)
+  fs.beginAtomicWrite = async (...args) => {
+    const stage = await begin(...args)
+    stage.seal = async () => {
+      throw new EngineError('conflict', 'invalid stage digest')
+    }
+    return stage
+  }
+  const discarded: string[] = []
+  const discard = fs.discardStage.bind(fs)
+  fs.discardStage = async (id) => {
+    discarded.push(id)
+    await discard(id)
+  }
+  const placer = new PullPlacer(
+    f.client,
+    fs,
+    f.state,
+    {
+      expected: new ExpectedWrites(),
+      dirty: new Set(),
+      prefetchBytes: 0,
+      filter: { excluded: () => false },
+    },
+    sha256
+  )
+  expect(await placer.place({ ...f.change, op: 'create' }, f.sha, null, new Map(), new Map())).toBe(
+    false
+  )
+  const reopened = new PendingPullWrites(f.state, fs)
+  await reopened.recoverCleanup()
+  await reopened.flushCleanup()
+  expect(discarded).toHaveLength(1)
+  expect(fs.stages.size).toBe(0)
+})
+it('drains the installation receipt after restarting between intent writes', async () => {
+  const f = await fixture()
+  const state = new DurableStateStore(new SimScheduler(3))
+  const base = {
+    path: f.change.path,
+    wirePath: f.change.path,
+    fileId: f.change.file_id,
+    versionId: 'old',
+    sha: await sha256(new Uint8Array([1])),
+    size: 1,
+    mtime: 1,
+  }
+  await state.put(base)
+  await state.setCursor(1)
+  await f.fs.writeAtomic(base.path, new Uint8Array([1]), 1)
+  const pending = new PendingPullWrites(state, f.fs)
+  await pending.prepare(f.change, base, base.path, null, undefined, 'installed-receipt')
+  expect(
+    await f.fs.conditionalFile!({
+      path: base.path,
+      expected: base,
+      effect: { kind: 'write', bytes: f.bytes, mtime: 2, receipt: 'installed-receipt' },
+    })
+  ).toBe(true)
+  await pending.prepare(f.change, base, base.path, null)
+  // Restart after the refresh is durable, before the next write records its receipt.
+  const reopened = state.reopen()
+  const client = {
+    state: async () => ({ head_seq: 2, settings: { max_file_bytes: 10000, quota_bytes: null } }),
+    changes: async () => ({ items: [], next_since: 2, head_seq: 2 }),
+  } as unknown as EngineClient
+  const engine = new SyncEngine({
+    fs: f.fs,
+    state: reopened,
+    client,
+    selective: selectiveDefaults(),
+  })
+  try {
+    await engine.sync()
+    expect(await reopened.get(base.path)).toMatchObject({ versionId: f.change.version_id })
+    expect(await reopened.getMeta('pull-write:file')).toBeNull()
+    expect(await f.fs.installedFile!('installed-receipt', base.path, f.sha)).toBe(false)
+    expect(await f.fs.read(base.path)).toEqual(f.bytes)
+  } finally {
+    await engine.stop()
+  }
+})

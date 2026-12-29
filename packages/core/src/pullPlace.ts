@@ -1934,7 +1934,7 @@ export class PullPlacer {
       // Recovery can preserve an edit at either end of a move or at an
       // in-place destination. A stage prepared against that object cannot
       // install into the now-empty path.
-      await discardPullStage(this.fs, pending.stageId)
+      // Allocation publishes the replacement and transfers the old stage to cleanup.
       stage = await allocate()
     } else if (pending?.stageId !== undefined) {
       try {
@@ -2103,19 +2103,19 @@ export class PullPlacer {
               return false
             }
             if (claimed) {
-              claimed = !(await transact(this.state, async (tx) => {
+              await transact(this.state, async (tx) => {
                 const writes = new PendingPullWrites(tx, this.fs, this.sequenceKnown, this.client)
                 await writes.clear(change.file_id, !!peers?.reconciliationOwner)
-                if ((await writes.stageId(change)) === stage.id) return false
+                if ((await writes.stageId(change)) === stage.id) return
                 if (recreated)
                   await tx.setMeta?.(
                     sourceRecreationKey(change.file_id),
                     JSON.stringify({ base: entry, target })
                   )
                 await tx.setMeta?.(`pull-base:${target}`, null)
-                await tx.setMeta?.('pull-private:' + stage.id, '1')
-                return true
-              }))
+                // clear transferred the stage to durable cleanup. Keep the
+                // private-stage finally block out of that ownership.
+              })
             }
             if (!privateStage) {
               if (recreated)
@@ -2174,7 +2174,7 @@ export class PullPlacer {
         !sealed ||
         !(await this.pending.retain(change.file_id, this.opts.heldStageLimits, this.opts.log))
       ) {
-        await stage.discard()
+        if ((await this.pending.stageId(change)) !== stage.id) await stage.discard()
         await this.pending.clear(change.file_id, !!this.opts.peerPublications?.reconciliationOwner)
       }
       this.opts.log?.(`pull: holding ${target}: ${(error as Error).message}`)

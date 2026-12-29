@@ -141,7 +141,7 @@ export class PendingPullWrites {
     base: StateEntry | null,
     target: string,
     from: string | null,
-    stageId?: string,
+    stageId?: string | null,
     receiptId?: string,
     sourceIdentity?: string,
     moveCompleted?: true,
@@ -161,7 +161,7 @@ export class PendingPullWrites {
       ...(moveCompleted === undefined ? {} : { moveCompleted }),
       ...(this.sequenceKnown ? { seq: change.seq } : {}),
       ...(receiptId === undefined ? {} : { receiptId }),
-      ...(stageId === undefined ? {} : { stageId }),
+      ...(stageId == null ? {} : { stageId }),
       ...(owner === undefined ? {} : { owner }),
       fileId: change.file_id,
       versionId: change.version_id,
@@ -173,8 +173,33 @@ export class PendingPullWrites {
       from,
       base,
     }
+    const transferArtifacts = async (tx: StateStore, previous: PendingPullWrite | null) => {
+      if (!previous) return
+      if (
+        !previous.retiring &&
+        !previous.compatibilityHandoff &&
+        previous.versionId === pending.versionId &&
+        previous.target === pending.target &&
+        previous.wirePath === pending.wirePath &&
+        previous.sha === pending.sha &&
+        previous.size === pending.size &&
+        previous.mtime === pending.mtime
+      ) {
+        if (previous.receiptId !== undefined) pending.receiptId ??= previous.receiptId
+        if (stageId === undefined && previous.stageId !== undefined)
+          pending.stageId ??= previous.stageId
+      }
+      const superseded = {
+        ...previous,
+        receiptId: previous.receiptId === pending.receiptId ? undefined : previous.receiptId,
+        stageId: previous.stageId === pending.stageId ? undefined : previous.stageId,
+      }
+      if (superseded.receiptId || superseded.stageId) await this.enqueueCleanup(tx, superseded)
+    }
     if (connection && base !== null) {
       await transact(this.state, async (tx) => {
+        const previous = await new PendingPullWrites(tx).read(change.file_id, true)
+        await transferArtifacts(tx, previous)
         const handoff = (await currentHeadOwners(tx)).get(change.file_id)
         if (handoff) {
           const restriction = await reconciliationById(tx, change.file_id)
@@ -194,14 +219,13 @@ export class PendingPullWrites {
               ...restriction,
               paths: [...restriction.paths, ...added],
             })
-          await this.retireCompatibilityHandoff(tx, change.file_id)
           await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
           return
         }
-        const previous = await new PendingPullWrites(tx).read(change.file_id)
         pending.restriction =
           previous &&
           !previous.retiring &&
+          !previous.compatibilityHandoff &&
           previous.versionId === change.version_id &&
           previous.from === from &&
           previous.target === target &&
@@ -209,8 +233,8 @@ export class PendingPullWrites {
             ? (previous.restriction ?? crypto.randomUUID())
             : crypto.randomUUID()
         const artifacts = [
-          ...(stageId ? [{ kind: 'stage' as const, id: stageId }] : []),
-          ...(receiptId ? [{ kind: 'receipt' as const, id: receiptId }] : []),
+          ...(pending.stageId ? [{ kind: 'stage' as const, id: pending.stageId }] : []),
+          ...(pending.receiptId ? [{ kind: 'receipt' as const, id: pending.receiptId }] : []),
         ]
         await writeReconciliation(tx, change.file_id, {
           schema: 1,
@@ -235,12 +259,15 @@ export class PendingPullWrites {
         })
         await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
       })
-    } else if ((await this.read(change.file_id, true))?.compatibilityHandoff) {
-      await transact(this.state, async (tx) => {
-        await this.retireCompatibilityHandoff(tx, change.file_id)
-        await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
-      })
-    } else await this.state.setMeta(keyFor(change.file_id), JSON.stringify(pending))
+    } else {
+      const previous = await this.read(change.file_id, true)
+      if (previous?.stageId || previous?.receiptId) {
+        await transact(this.state, async (tx) => {
+          await transferArtifacts(tx, await new PendingPullWrites(tx).read(change.file_id, true))
+          await tx.setMeta!(keyFor(change.file_id), JSON.stringify(pending))
+        })
+      } else await this.state.setMeta(keyFor(change.file_id), JSON.stringify(pending))
+    }
   }
 
   async markMoveCompleted(change: ChangeItem, base: StateEntry | null): Promise<boolean> {
@@ -544,7 +571,7 @@ export class PendingPullWrites {
   async clear(fileId: string, restricted = false): Promise<void> {
     if (await this.refused(fileId)) return
     const pending = restricted ? undefined : await this.read(fileId, true)
-    if (restricted || pending?.restriction || pending?.compatibilityHandoff) {
+    if (restricted || pending?.restriction || pending?.stageId || pending?.receiptId) {
       await transact(this.state, async (tx) => {
         const image = await new PendingPullWrites(
           tx,
@@ -553,7 +580,7 @@ export class PendingPullWrites {
           this.client
         ).read(fileId, true)
         if (image?.restriction) await releaseReconciliation(tx, fileId, image.restriction)
-        await this.retireCompatibilityHandoff(tx, fileId)
+        if (image?.stageId || image?.receiptId) await this.enqueueCleanup(tx, image)
         await tx.setMeta?.(keyFor(fileId), null)
       })
     } else await this.state.setMeta?.(keyFor(fileId), null)
