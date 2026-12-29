@@ -2060,7 +2060,7 @@ it('keeps a live or cleanup owner for receipts and stages across each refresh wr
   async function replay(cut?: string) {
     const clock = new SimScheduler(1)
     let state = new DurableStateStore(clock)
-    const fs = new MemoryFileSystem()
+    const fs: FileSystem = new MemoryFileSystem()
     const discardedStages: string[] = []
     fs.discardStage = async (id) => {
       discardedStages.push(id)
