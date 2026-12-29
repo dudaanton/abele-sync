@@ -14,7 +14,8 @@ async function fixture(
   live = false,
   retiring = false,
   move = false,
-  absent = false
+  absent = false,
+  compatibilityHandoff = false
 ) {
   const fs = new MemoryFileSystem(),
     state = new MemoryStateStore()
@@ -48,12 +49,13 @@ async function fixture(
   const pending = new PendingPullWrites(state, fs)
   if (intent)
     await pending.prepare(change, entry, change.path, change.prev_path, 'stage', 'receipt')
-  if (retiring)
+  if (retiring || compatibilityHandoff)
     await state.setMeta(
       'pull-write:f',
       JSON.stringify({
         ...JSON.parse((await state.getMeta('pull-write:f'))!),
-        retiring: true,
+        ...(retiring ? { retiring: true } : {}),
+        ...(compatibilityHandoff ? { compatibilityHandoff: true } : {}),
       })
     )
   await state.setMeta('pull-evict:f', JSON.stringify(entry))
@@ -144,6 +146,7 @@ const pendingEffects = {
   flushCleanup: true,
   recoverCleanup: true,
   retireCompatibilityHandoff: true,
+  retireRestoreHandoff: true,
   resumeCurrentHeadStage: true,
   retireSupersededHandoff: true,
   retain: true,
@@ -196,6 +199,21 @@ const entries: Record<string, (f: Fixture) => Promise<unknown>> = {
   flushCleanup: (f) => f.pending.flushCleanup(),
   recoverCleanup: (f) => f.pending.recoverCleanup(),
   retireCompatibilityHandoff: (f) => f.pending.retireCompatibilityHandoff(f.state, 'f'),
+  retireRestoreHandoff: (f) =>
+    f.pending.retireRestoreHandoff({
+      schema: 2,
+      connection: 'local',
+      generation: null,
+      revision: 'revision',
+      fileId: f.entry.fileId,
+      paths: [f.entry.path],
+      baseline: null,
+      incoming: null,
+      artifacts: [
+        { kind: 'stage', id: 'stage' },
+        { kind: 'receipt', id: 'receipt' },
+      ],
+    }),
   resumeCurrentHeadStage: (f) => f.pending.resumeCurrentHeadStage(f.change, 'revision'),
   retireSupersededHandoff: (f) => f.pending.retireSupersededHandoff(f.change, 'revision'),
   recoverPending: (f) => recoverPendingPullWrites(f.fs, f.state, ['f'], f.client),
@@ -225,7 +243,8 @@ it.each(Object.keys(entries).flatMap((name) => [false, true].map((live) => ({ na
       live,
       name === 'finishRetirement' || name === 'recoverRetirement',
       name === 'markMoveCompleted' || absent,
-      absent
+      absent,
+      name === 'retireRestoreHandoff'
     )
     expect(await f.placer.refusal(f.change, f.entry)).toBeTruthy()
     await entries[name]!(f)

@@ -630,6 +630,7 @@ export class PendingPullWrites {
 
   /** Retire an obsolete stage only when its private ownership is accounted for. */
   async retireRestoreHandoff(record: ReconciliationRecord): Promise<boolean> {
+    if (await this.refused(record.fileId, [...record.paths])) return false
     const raw = await this.state.getMeta?.(keyFor(record.fileId))
     let pending: PendingPullWrite | null = null
     try {
