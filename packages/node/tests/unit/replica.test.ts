@@ -102,6 +102,95 @@ it('opens a replica with a staged move handed to current-head recovery', async (
   }
 })
 
+it.each([
+  { saved: false, handedOff: false },
+  { saved: true, handedOff: false },
+  { saved: false, handedOff: true },
+  { saved: true, handedOff: true },
+])('reopens a passive staged create twice ($saved, $handedOff)', async ({ saved, handedOff }) => {
+  const dir = await mkdtemp(join(tmpdir(), 'abele-passive-create-'))
+  const options = { dir, key, fetch: async () => Response.json(connection) }
+  const bytes = Uint8Array.of(7)
+  let stageId: string
+  try {
+    const replica = await openNodeReplica(options)
+    try {
+      const stage = await replica.fs.beginAtomicWrite!('current.bin', 2, null)
+      stageId = stage.id
+      await stage.append(0, bytes)
+      const sha = await sha256(bytes)
+      await stage.seal({ sha, size: 1 })
+      await replica.fs.writeAtomic('intermediate.bin', bytes, 1)
+      if (saved) await replica.fs.writeAtomic('current.bin', Uint8Array.of(9), 3)
+      await replica.state.setMeta(
+        'reconciliation-current-head',
+        JSON.stringify([['file', 'claim']])
+      )
+      await replica.state.setMeta(
+        'reconciliation:v1:file:file',
+        JSON.stringify({
+          schema: 2,
+          fileId: 'file',
+          revision: 'claim',
+          connection: 'local',
+          generation: null,
+          paths: handedOff ? ['intermediate.bin', 'current.bin'] : ['intermediate.bin'],
+          baseline: null,
+          incoming: null,
+          artifacts: [],
+        })
+      )
+      await replica.state.setMeta(
+        'reconciliation:v1:path:intermediate.bin',
+        JSON.stringify(['file'])
+      )
+      if (handedOff)
+        await replica.state.setMeta('reconciliation:v1:path:current.bin', JSON.stringify(['file']))
+      await replica.state.setMeta(
+        'pull-write:file',
+        JSON.stringify({
+          format: 2,
+          fileId: 'file',
+          versionId: 'current',
+          seq: 2,
+          wirePath: 'current.bin',
+          target: 'current.bin',
+          from: null,
+          base: null,
+          sha,
+          size: 1,
+          mtime: 2,
+          stageId,
+          ...(handedOff ? { compatibilityHandoff: true } : {}),
+        })
+      )
+    } finally {
+      replica.close()
+    }
+    for (let restart = 0; restart < 2; restart++) {
+      const replica = await openNodeReplica(options)
+      try {
+        expect(await replica.state.getMeta('pull-write:file')).toBeNull()
+        expect(replica.state.metadataKeys('pull-cleanup:')).toEqual([])
+        expect(await replica.state.byFileId('file')).toBeNull()
+        expect(await replica.fs.read('intermediate.bin')).toEqual(bytes)
+        if (saved) expect(await replica.fs.read('current.bin')).toEqual(Uint8Array.of(9))
+        else expect(await replica.fs.stat('current.bin')).toBeNull()
+        expect(
+          JSON.parse((await replica.state.getMeta('reconciliation:v1:file:file'))!)
+        ).toMatchObject({ schema: 2, paths: ['intermediate.bin', 'current.bin'] })
+        const stages = []
+        for await (const stage of replica.fs.listStages!()) stages.push(stage.id)
+        expect(stages).not.toContain(stageId)
+      } finally {
+        replica.close()
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 it('keeps durable state outside the folder and resumes on restart', async () => {
   const root = await mkdtemp(join(tmpdir(), 'abele-state-'))
   const dir = join(root, 'vault'),

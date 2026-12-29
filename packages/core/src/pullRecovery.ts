@@ -257,6 +257,8 @@ export function recoverPullIntents(
 interface PullRecoveryOptions {
   /** Hosts whose startup scanner consumes the durable path restriction directly. */
   omitLegacyMoveGuard?: boolean
+  /** Hosts whose activation gate cannot reopen passive staged handoffs. */
+  retirePassiveStages?: boolean
   absentIntents?: Set<string>
   defer?: (path: string) => boolean
   signal?: AbortSignal
@@ -369,7 +371,30 @@ async function recoverPullWrites(
     }
     try {
       const intent = decodePullIntent(raw, fileId)
-      if (intent.compatibilityHandoff) continue
+      if (intent.compatibilityHandoff) {
+        if (
+          opts.retirePassiveStages &&
+          intent.stageId &&
+          intent.base === null &&
+          intent.from === null &&
+          !intent.rollback &&
+          intent.heldOrder === undefined
+        ) {
+          await transact(state, async (tx) => {
+            const record = await reconciliationById(tx, fileId)
+            if (
+              record?.schema === 2 &&
+              record.generation === (await generationOf(tx)) &&
+              record.revision === (await currentHeadOwners(tx)).get(fileId) &&
+              record.paths.includes(intent.target) &&
+              (await tx.getMeta?.(`pull-write:${fileId}`)) === raw &&
+              !(await readStaged(tx)).some((decision) => decision.file_id === fileId)
+            )
+              await cleanup.retireCompatibilityHandoff(tx, fileId)
+          })
+        }
+        continue
+      }
       const placer = placerFor(intent.seq !== undefined)
       path = intent.wirePath
       protectedPaths.add(path)
@@ -839,7 +864,7 @@ async function recoverPullWrites(
         await saveCurrentHeadOwners(tx, owners)
         if (
           unverifiableIntentImage === undefined &&
-          (intent.stageId ||
+          ((intent.stageId && !(passive && opts.retirePassiveStages)) ||
             ((!peers || peerOwnsDestination) &&
               !opts.omitLegacyMoveGuard &&
               intent.format === undefined &&
@@ -868,6 +893,10 @@ async function recoverPullWrites(
     } catch (error) {
       await failed(error)
     }
+  }
+  if (opts.retirePassiveStages && fileIds.length) {
+    await cleanup.recoverCleanup(false)
+    await cleanup.flushCleanup()
   }
   return report
 }

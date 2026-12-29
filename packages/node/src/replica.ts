@@ -309,6 +309,7 @@ export async function recoverNodeReplica(vault: NodeReplica, held: () => boolean
     .map((key) => key.slice('pull-write:'.length))
   await recoverPullIntents(recoveryDisk, vault.state, pullIds, pullRecoveryClients.get(vault), {
     omitLegacyMoveGuard: true,
+    retirePassiveStages: true,
   })
   pullRecoveryClients.delete(vault)
   await publicationRecovery.get(vault)?.(recoveryDisk)
